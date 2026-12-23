@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 /// would.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LocalManifest {
+    pub name: Option<String>,
     pub version: String,
     pub dependencies: BTreeMap<String, String>,
     pub optional_dependencies: BTreeMap<String, String>,
@@ -25,6 +26,7 @@ pub struct LocalManifest {
     pub os: Vec<String>,
     pub cpu: Vec<String>,
     pub libc: Vec<String>,
+    pub engines: BTreeMap<String, String>,
     pub bin: BTreeMap<String, String>,
 }
 
@@ -85,6 +87,7 @@ impl LocalManifest {
             })
             .unwrap_or_default();
         Self {
+            name: pj.name,
             version: pj.version.unwrap_or_else(|| "0.0.0".to_string()),
             dependencies: pj.dependencies,
             optional_dependencies: pj.optional_dependencies,
@@ -94,6 +97,7 @@ impl LocalManifest {
             os,
             cpu,
             libc,
+            engines: (*pj.engines).clone(),
             bin,
         }
     }
@@ -103,6 +107,7 @@ impl LocalManifest {
         let bundled = meta.bundled_dependencies.as_ref();
         let peers = meta.peer_dependencies_meta.iter();
         Self {
+            name: Some(meta.name.clone()),
             version: meta.version.clone(),
             dependencies: meta.dependencies.clone(),
             optional_dependencies: meta.optional_dependencies.clone(),
@@ -122,6 +127,7 @@ impl LocalManifest {
             os: meta.os.clone(),
             cpu: meta.cpu.clone(),
             libc: meta.libc.clone(),
+            engines: meta.engines.clone(),
             bin: meta.bin.clone(),
         }
     }
@@ -418,11 +424,10 @@ pub(crate) fn dep_path_for(name: &str, version: &str) -> String {
     format!("{name}@{version}")
 }
 
-/// Match specifier prefixes that resolve to a non-registry source
-/// (`file:`, `link:`, `portal:`, `exec:`, or a git URL form). Used
-/// by the resolver to decide whether to dispatch the local/git branch
-/// instead of the normal version-range lookup.
-pub(crate) fn is_non_registry_specifier(s: &str) -> bool {
+/// Whether a specifier names a source other than a registry: `file:`, `link:`,
+/// `portal:`, `exec:`, a bare path, a tarball URL or a git form. Such a package
+/// has no version range and no `latest`.
+pub fn is_non_registry_specifier(s: &str) -> bool {
     if s.starts_with("link:") {
         return true;
     }
@@ -445,7 +450,7 @@ pub(crate) fn is_non_registry_specifier(s: &str) -> bool {
     // `file:` is a local-path prefix only when it *isn't* also a git
     // URL form — parse_git_spec already matched `file://…/repo.git`
     // above, so anything that reaches here is treated as a path.
-    s.starts_with("file:")
+    s.starts_with("file:") || aube_util::pkg::is_path_spec(s)
 }
 
 /// Whether `held`, the source a locked edge lands on, is what `declared` asks for.
@@ -1070,7 +1075,7 @@ mod source_match_tests {
         ] {
             assert_eq!(importer_specifier(value, importer), recorded);
             assert!(
-                aube_util::overrides::records_override(recorded, value, importer),
+                aube_util::overrides::OverrideSelection::CURRENT.records(recorded, value, importer),
                 "{value} from {importer}"
             );
         }

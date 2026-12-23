@@ -276,7 +276,7 @@ async fn run_inner(
     let UpdateSettings {
         ignored: ignored_updates,
         rewrites_specifier: rewrites_specifier_setting,
-    } = resolve_update_settings(&cwd, &manifest)?;
+    } = resolve_update_settings(&cwd, &manifest);
     // Read the lockfile from the project, or fall back to the shared
     // workspace-root one when the project doesn't have its own (the
     // common shape after a fresh `aube install` from the workspace
@@ -331,7 +331,7 @@ async fn run_inner(
 
     // The directory of the lockfile this update writes, and the project's key in it.
     let (resolve_root, resolve_importer) = match crate::dirs::find_workspace_root(&cwd) {
-        Some(ws) if ws.as_path() != cwd.as_path() && resolve_shared_workspace_lockfile(&ws)? => {
+        Some(ws) if ws.as_path() != cwd.as_path() && resolve_shared_workspace_lockfile(&ws) => {
             // `?`, not `.ok()`: the write side runs this same computation
             // with `?` after `package.json` has already been rewritten, so
             // swallowing a failure here only defers the abort to a point
@@ -552,7 +552,7 @@ async fn run_inner(
         let mut handles = Vec::new();
         for key in &manifest_keys_to_update {
             let original = all_specifiers.get(key).map(String::as_str).unwrap_or("");
-            if aube_util::pkg::is_workspace_spec(original) {
+            if keeps_source(original, explicit_specs.contains_key(key)) {
                 continue;
             }
             let real_name = real_names[key].clone();
@@ -857,17 +857,10 @@ async fn run_inner(
             }
             let real_name = &real_names[key];
             let original = all_specifiers.get(key).map(String::as_str).unwrap_or("");
-            if aube_util::pkg::is_workspace_spec(original)
+            if keeps_source(original, explicit_specs.contains_key(key))
                 || aube_util::pkg::is_catalog_spec(original)
                 || preserve_pin.contains(key)
             {
-                continue;
-            }
-            if aube_lockfile::parse_git_spec(original).is_some() {
-                // Git specs carry their own committish; rewriting to
-                // `latest` would route the resolver at the registry
-                // instead of the git source. Symmetric with the guard in
-                // the package.json rewrite loop below.
                 continue;
             }
             // Concrete `<pkg>@<spec>` args inject their own spec as the
@@ -1219,17 +1212,9 @@ async fn run_inner(
             }
             let real_name = &real_names[key];
             let original = all_specifiers.get(key).cloned().unwrap_or_default();
-            if aube_util::pkg::is_workspace_spec(&original)
+            if keeps_source(&original, explicit_specs.contains_key(key))
                 || aube_util::pkg::is_catalog_spec(&original)
             {
-                continue;
-            }
-            if aube_lockfile::parse_git_spec(&original).is_some() {
-                // Git specs (`github:user/repo`, `git+https://…`, bare
-                // `user/repo` shorthand, …) carry their own committish
-                // and have no semver range to bump. Rewriting one to
-                // `^<resolved>` would silently swap the dep for a
-                // registry pin and break install.
                 continue;
             }
             // Cosmetic floor-bump (no `--latest`) only rewrites specs
@@ -1544,8 +1529,7 @@ async fn pick_update_interactively(
         .filter(|key| {
             let spec = specifiers.get(*key).map(String::as_str).unwrap_or("");
             !aube_util::pkg::is_workspace_spec(spec)
-                && !spec.starts_with("link:")
-                && !spec.starts_with("file:")
+                && !aube_resolver::is_non_registry_specifier(spec)
                 && !preserve_pin.contains(key.as_str())
         })
         .collect();
@@ -1826,8 +1810,7 @@ async fn pick_update_rich(
         .filter(|key| {
             let spec = specifiers.get(*key).map(String::as_str).unwrap_or("");
             !aube_util::pkg::is_workspace_spec(spec)
-                && !spec.starts_with("link:")
-                && !spec.starts_with("file:")
+                && !aube_resolver::is_non_registry_specifier(spec)
         })
         .collect();
     if registry_keys.is_empty() {
@@ -1962,7 +1945,7 @@ fn dep_bucket(manifest: &aube_manifest::PackageJson, key: &str) -> &'static str 
     }
 }
 
-fn catalog_name_from_spec(specifier: &str) -> Option<&str> {
+pub(crate) fn catalog_name_from_spec(specifier: &str) -> Option<&str> {
     specifier
         .strip_prefix("catalog:")
         .map(|name| if name.is_empty() { "default" } else { name })
@@ -2021,8 +2004,8 @@ struct UpdateSettings {
 fn resolve_update_settings(
     cwd: &std::path::Path,
     manifest: &aube_manifest::PackageJson,
-) -> miette::Result<UpdateSettings> {
-    with_update_settings_ctx(cwd, |ctx| UpdateSettings {
+) -> UpdateSettings {
+    super::with_settings_ctx(cwd, |ctx| UpdateSettings {
         ignored: ignored_update_dependencies_from_ctx(ctx, manifest),
         rewrites_specifier: aube_settings::resolved::update_rewrites_specifier(ctx),
     })
@@ -2048,37 +2031,6 @@ pub(super) fn ignored_update_dependencies_from_ctx(
     ignored
 }
 
-pub(super) fn with_update_settings_ctx<T>(
-    cwd: &std::path::Path,
-    f: impl FnOnce(&aube_settings::ResolveCtx<'_>) -> T,
-) -> miette::Result<T> {
-    // `pnpm-workspace.yaml` lives at the workspace root, not in
-    // sub-packages. Filtered runs (`update -r`) call us with the
-    // sub-package as cwd, so an unwalked load returns an empty map and
-    // `updateConfig.ignoreDependencies` silently drops every entry.
-    // Discussion #602: zod was in the ignore list yet appeared in the
-    // recursive picker because of this miss. Load root project sources,
-    // then append member project sources so member-local values retain
-    // their normal precedence. Fall back to cwd if no workspace root is
-    // found (single-project case).
-    let yaml_root = crate::dirs::find_workspace_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
-    let mut files = crate::commands::FileSources::load(&yaml_root);
-    if cwd != yaml_root {
-        files.extend_project_sources(cwd);
-    }
-    let raw_workspace = aube_manifest::workspace::load_raw(&yaml_root).unwrap_or_else(|error| {
-        tracing::debug!(
-            %error,
-            workspace_root = %yaml_root.display(),
-            "ignoring invalid workspace config while resolving update settings"
-        );
-        BTreeMap::new()
-    });
-    let env = aube_settings::values::process_env();
-    let ctx = files.ctx(&raw_workspace, env, &[]);
-    Ok(f(&ctx))
-}
-
 async fn run_filtered(
     mut args: UpdateArgs,
     filter: &aube_workspace::selector::EffectiveFilter,
@@ -2096,7 +2048,7 @@ async fn run_filtered(
         install::run_root_preinstall(scripts, &root, args.lockfile_only, "update").await?;
     }
     args.dev_preinstall_already_run = true;
-    let shared_workspace_lockfile = resolve_shared_workspace_lockfile(&root)?;
+    let shared_workspace_lockfile = resolve_shared_workspace_lockfile(&root);
     let root_manifest = if shared_workspace_lockfile {
         Some(super::load_manifest_or_default(&root)?)
     } else {
@@ -2356,8 +2308,8 @@ fn record_recursive_catalog_choices(
     }
 }
 
-fn resolve_shared_workspace_lockfile(cwd: &std::path::Path) -> miette::Result<bool> {
-    with_update_settings_ctx(cwd, aube_settings::resolved::shared_workspace_lockfile)
+fn resolve_shared_workspace_lockfile(cwd: &std::path::Path) -> bool {
+    super::with_settings_ctx(cwd, aube_settings::resolved::shared_workspace_lockfile)
 }
 
 async fn merge_filtered_update_lockfile(
@@ -2415,7 +2367,7 @@ async fn write_update_lockfile(
         super::write_and_log_lockfile(cwd, graph, manifest)?;
         return Ok(());
     };
-    if !resolve_shared_workspace_lockfile(&workspace_root)? {
+    if !resolve_shared_workspace_lockfile(&workspace_root) {
         super::write_and_log_lockfile(cwd, graph, manifest)?;
         return Ok(());
     }
@@ -2845,6 +2797,8 @@ fn rewrite_specifier(
     let range = specifier::range_of(original);
     let operator = match specifier::operator(range) {
         _ if exact => "",
+        // A folder, a tarball or a repository has no operator to keep.
+        _ if names_version && aube_resolver::is_non_registry_specifier(original) => "",
         Some(operator) => operator,
         None if specifier::admits(range, version) => return original.to_string(),
         None if names_version => "",
@@ -2867,6 +2821,14 @@ fn looks_like_exact_version(spec: &str) -> bool {
         return false;
     }
     chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'))
+}
+
+/// Whether an update leaves the source of a dependency declared as `spec` alone.
+/// A workspace project, a folder, a tarball or a git repository has no `latest`;
+/// only a version the command names (`explicit`) replaces one of the last three.
+fn keeps_source(spec: &str, explicit: bool) -> bool {
+    aube_util::pkg::is_workspace_spec(spec)
+        || (!explicit && aube_resolver::is_non_registry_specifier(spec))
 }
 
 /// If `spec` is an exact-version pin (no caret, tilde, range
@@ -2909,8 +2871,8 @@ mod tests {
     fn ignored_update_dependencies(
         cwd: &std::path::Path,
         manifest: &aube_manifest::PackageJson,
-    ) -> miette::Result<BTreeSet<String>> {
-        with_update_settings_ctx(cwd, |ctx| {
+    ) -> BTreeSet<String> {
+        crate::commands::with_settings_ctx(cwd, |ctx| {
             ignored_update_dependencies_from_ctx(ctx, manifest)
         })
     }
@@ -3031,7 +2993,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            ignored_update_dependencies(dir.path(), &manifest).unwrap(),
+            ignored_update_dependencies(dir.path(), &manifest),
             BTreeSet::from(["canonical".to_string()])
         );
     }
@@ -3047,7 +3009,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            ignored_update_dependencies(dir.path(), &manifest).unwrap(),
+            ignored_update_dependencies(dir.path(), &manifest),
             BTreeSet::from(["legacy".to_string()])
         );
     }
@@ -3070,7 +3032,7 @@ mod tests {
         let manifest = aube_manifest::PackageJson::default();
 
         assert_eq!(
-            ignored_update_dependencies(&member, &manifest).unwrap(),
+            ignored_update_dependencies(&member, &manifest),
             BTreeSet::from(["canonical".to_string()])
         );
     }
@@ -3090,7 +3052,7 @@ mod tests {
         let manifest = aube_manifest::PackageJson::default();
 
         assert_eq!(
-            ignored_update_dependencies(&member, &manifest).unwrap(),
+            ignored_update_dependencies(&member, &manifest),
             BTreeSet::from(["member".to_string()])
         );
     }
@@ -3459,6 +3421,7 @@ mod tests {
             ),
             ("npm:real@<2", "2.1.0", "npm:real@^2.1.0", "npm:real@2.1.0"),
             ("npm:real", "2.1.0", "npm:real@^2.1.0", "npm:real@2.1.0"),
+            ("file:./real", "2.1.0", "^2.1.0", "2.1.0"),
         ] {
             let save = |exact, named| rewrite_specifier(declared, "real", resolved, exact, named);
             assert_eq!(save(false, None), latest, "{declared} --latest");

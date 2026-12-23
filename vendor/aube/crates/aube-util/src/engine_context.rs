@@ -24,6 +24,7 @@
 //! runtime analogue of [`AUBE`](crate::identity::AUBE) being the unset
 //! [`Embedder`] fallback.
 
+use crate::pkg::PlainRanges;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -131,6 +132,11 @@ pub struct EngineContext {
     /// typically from `PackageJson::tagged_overrides`.
     pub embedder_overrides: Option<crate::overrides::OverrideMap>,
 
+    /// Where a command that adds an override writes it. A tool that scopes
+    /// [`embedder_overrides`](Self::embedder_overrides) sets the home its scope
+    /// reads, or the new override would never apply.
+    pub overrides_home: OverridesHome,
+
     /// Whether Bun's top-level `trustedDependencies` array contributes to the
     /// lifecycle build allowlist. `true` (default) preserves upstream behavior
     /// — `trustedDependencies` unions into the allowlist. `false` makes
@@ -173,6 +179,18 @@ pub struct EngineContext {
     /// two gates are separate because the files are loaded through different
     /// paths; an embedder may still derive both from the active project identity.
     pub read_branded_pnpm_config: bool,
+
+    /// Which file holds pnpm's settings, where
+    /// [`read_branded_pnpm_config`](Self::read_branded_pnpm_config) reads
+    /// pnpm's files at all. What a command records goes there too. Which builds
+    /// `package.json` approves or turns down counts under every pnpm: see
+    /// `PackageJson::build_policy_objects`.
+    pub pnpm_settings: PnpmSettings,
+
+    /// What a dependency on a plain range gets where the project doesn't set
+    /// `linkWorkspacePackages`. npm, Yarn 1, Bun and pnpm 8 link the workspace
+    /// member that meets it; pnpm 9 and later take the registry's package.
+    pub plain_ranges: PlainRanges,
 
     /// Whether aube reads pnpm's GLOBAL / user-scope pnpm-named config files:
     /// `<configDir>/config.yaml` (pnpm v11's global settings file) and
@@ -267,11 +285,21 @@ pub struct EngineContext {
     /// package manager names it here.
     pub peer_hoisting: PeerHoisting,
 
+    /// Whether a range takes a `latest` it admits although that release is
+    /// deprecated and it admits another that isn't, as in pnpm before 11.28.0 and
+    /// Bun before 1.4.4. npm and later releases of both pass such a `latest` over.
+    pub takes_deprecated_latest: bool,
+
     /// Whether the lockfile takes the SSH address of a hosted Git repository
     /// that only SSH reached, as pnpm 9 to 11 do. pnpm 12 records the HTTPS one
     /// for every machine, for a dependency declared by its SSH address too, and
     /// leaves SSH to Git's `insteadOf`; an embedder mirroring it sets it `false`.
     pub records_ssh_git_remote: bool,
+
+    /// The pnpm the project declares, a version or a range, which decides what
+    /// its workspace yaml may hold: pnpm 12 added `permissions`, `include` and
+    /// `catalog.entries` release by release. `None` reads all of them.
+    pub declared_pnpm: Option<aube_semver::Range>,
 
     /// Whether a run that skips the pnpmfile (`ignorePnpmfile`) leaves the
     /// lockfile's recorded `pnpmfileChecksum` standing, as pnpm 11 does. pnpm
@@ -609,22 +637,51 @@ pub struct ScriptShell {
     pub restore_env_casing: bool,
 }
 
+/// Where a pnpm reads its settings: the `pnpm` object in `package.json`, or
+/// `pnpm-workspace.yaml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PnpmSettings {
+    /// `package.json`: pnpm before 10.5.1.
+    Manifest,
+    /// Both files: later releases of pnpm 10. A setting in `package.json`
+    /// replaces the workspace file's as a whole.
+    ManifestFirst,
+    /// The workspace file: pnpm 11 and later.
+    Workspace,
+}
+
+/// The field a project's package manager reads overrides from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverridesHome {
+    /// `overrides` in `package.json`: npm, Bun, and the engine's own projects.
+    Overrides,
+    /// `resolutions` in `package.json`: Yarn.
+    Resolutions,
+    /// `overrides` among pnpm's settings, in whichever file holds those.
+    PnpmSettings,
+}
+
 impl Default for EngineContext {
     /// Upstream-neutral defaults — an unset context reproduces standalone aube
     /// behavior for every seam.
     fn default() -> Self {
         Self {
             embedder_overrides: None,
+            overrides_home: OverridesHome::Overrides,
             trusted_dependencies_honored: true,
             runtime_downloads: None,
             read_branded_pnpm_config: true,
+            pnpm_settings: PnpmSettings::ManifestFirst,
+            plain_ranges: PlainRanges::Members,
             read_pnpm_global_config: true,
             read_layout_from_workspace_yaml: true,
             read_pnpm_config_env_registry: false,
             npmrc_settings_allowlist: false,
             npmrc_lossy_env: false,
             peer_hoisting: PeerHoisting::Pnpm11,
+            takes_deprecated_latest: false,
             records_ssh_git_remote: true,
+            declared_pnpm: None,
             ignored_pnpmfile_keeps_checksum: true,
             global_pnpmfile_duplicate_hashed: true,
             list_covers_workspace: true,
@@ -657,6 +714,18 @@ impl Default for EngineContext {
             enforce_package_extensions_checksum: false,
             default_script_shell: None,
         }
+    }
+}
+
+impl EngineContext {
+    /// Whether the project's pnpm can be `release` or a later one, which it can
+    /// be where the project declares none.
+    pub fn pnpm_reaches(&self, (major, minor, patch): (u64, u64, u64)) -> bool {
+        let Some(declared) = &self.declared_pnpm else {
+            return true;
+        };
+        aube_semver::Range::parse(&format!(">={major}.{minor}.{patch}"))
+            .is_some_and(|from| declared.intersects(&from))
     }
 }
 
@@ -700,6 +769,25 @@ pub fn update_engine_context(f: impl FnOnce(&mut EngineContext)) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_range_reaches_the_newest_pnpm_it_admits() {
+        for (declared, reaches) in [
+            (None, true),
+            (Some("12.14.0"), false),
+            (Some("12.15.0"), true),
+            (Some("^12.10.0"), true),
+            (Some("~12.14.0"), false),
+            (Some(">=12.12.0 <12.15.0"), false),
+            (Some("11 || 12"), true),
+        ] {
+            let context = EngineContext {
+                declared_pnpm: declared.and_then(aube_semver::Range::parse),
+                ..EngineContext::default()
+            };
+            assert_eq!(context.pnpm_reaches((12, 15, 0)), reaches, "{declared:?}");
+        }
+    }
 
     /// With nothing set, every field is upstream-neutral. This is the
     /// behavior-neutrality contract: an embedder that sets nothing gets aube.

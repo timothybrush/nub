@@ -1,9 +1,10 @@
 //! Workspace-level configuration (`pnpm-workspace.yaml` /
 //! `aube-workspace.yaml`) read + write.
 //!
-//! Split into five submodules:
+//! Split into six submodules:
 //! - [`config`] — typed `WorkspaceConfig`, parsing, in-memory caches,
 //!   and the `config_write_target` rule.
+//! - `document` — pnpm 12's shapes and included files, as those settings.
 //! - [`edits`] — generic yaml/json edit helpers shared by every
 //!   workspace-level mutation.
 //! - [`mutations`] — the domain-specific mutations: `allowBuilds`
@@ -15,9 +16,11 @@
 //! The submodules are private; the public API is re-exported from
 //! this module so callers continue to use `aube_manifest::workspace::X`.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 mod config;
+mod document;
 mod edits;
 mod mutations;
 #[cfg(feature = "workspace-yaml-preserve")]
@@ -26,12 +29,14 @@ mod yaml_render;
 
 pub use config::{
     ConfigWriteTarget, JailBuildPermission, SupportedArchitectures, WorkspaceConfig,
-    config_write_target, load_both, load_key, load_raw, workspace_yaml_existing,
-    workspace_yaml_names, workspace_yaml_target,
+    config_write_target, included_files, load_both, load_key, load_raw, read_workspace_yaml,
+    script_shell_in, workspace_yaml_existing, workspace_yaml_names, workspace_yaml_target,
 };
+pub use document::unenforced_settings;
 pub use edits::{
-    edit_setting_map, edit_workspace_yaml, read_workspace_yaml_string_list, remove_map_entry,
-    remove_setting_entry, set_workspace_yaml_string_list, upsert_map_entry,
+    add_overrides, edit_setting_map, edit_workspace_yaml, extend_manifest_map, extend_pnpm_setting,
+    read_workspace_yaml_string_list, remove_map_entry, remove_setting_entry,
+    set_workspace_yaml_string_list, upsert_map_entry,
 };
 pub use mutations::{
     ALLOW_BUILDS_REVIEW_PLACEHOLDER, add_to_allow_builds, remove_workspace_patched_dependency,
@@ -54,6 +59,45 @@ pub fn find_workspace_root(start: &Path) -> Option<PathBuf> {
                 || (manifest.is_file() && package_json_has_workspaces(&manifest))
         })
         .map(Path::to_path_buf)
+}
+
+/// The nearest ancestor of `start`, or `start` itself, that holds a workspace
+/// yaml. Unlike [`find_workspace_root`], this ignores `package.json#workspaces`:
+/// it is for callers that want what the file says.
+pub fn find_workspace_yaml_root(start: &Path) -> Option<PathBuf> {
+    aube_util::path::project_ancestors(start)
+        .find(|dir| workspace_yaml_existing(dir).is_some())
+        .map(Path::to_path_buf)
+}
+
+/// The catalogs Yarn 4.10 and later keep in `.yarnrc.yml`, in pnpm's shape.
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct YarnCatalogs {
+    #[serde(default)]
+    pub catalog: BTreeMap<String, String>,
+    #[serde(default)]
+    pub catalogs: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+impl YarnCatalogs {
+    /// What the `.yarnrc.yml` in `dir` holds. A missing or unreadable one holds
+    /// none: the rest of the file is Yarn's own.
+    pub fn load(dir: &Path) -> Self {
+        std::fs::read_to_string(dir.join(".yarnrc.yml"))
+            .ok()
+            .and_then(|content| yaml_serde::from_str(&content).ok())
+            .unwrap_or_default()
+    }
+
+    /// The entries of each catalog, `catalog` as `default`.
+    pub fn by_name(self) -> BTreeMap<String, BTreeMap<String, String>> {
+        let mut catalogs = self.catalogs;
+        if !self.catalog.is_empty() {
+            let default = catalogs.entry("default".to_string()).or_default();
+            default.extend(self.catalog);
+        }
+        catalogs
+    }
 }
 
 /// Shape-only check for a `package.json`'s `workspaces` field, skipping the

@@ -200,16 +200,6 @@ pub(super) async fn update_manifest_for_add(
     // decides whether a newly-added dep that already lives in the
     // default workspace catalog gets rewritten to `catalog:` (see
     // `commands::catalogs::decide_add_rewrite`).
-    //
-    // The two settings the workspace yaml owns end-to-end
-    // (`linkWorkspacePackages`, `saveWorkspaceProtocol`) read from
-    // the workspace yaml root so a sub-project's `aube add` honors
-    // the workspace-wide policy declared in
-    // `pnpm-workspace.yaml`/`aube-workspace.yaml`. Everything else
-    // (`tag`, `savePrefix`, `catalogMode`) reads from the project's
-    // own dir so a sub-project's `.npmrc` still wins — switching the
-    // entire context to the workspace root would silently drop those
-    // overrides, since `load_npmrc_entries` doesn't walk up.
     let (
         default_tag,
         default_prefix,
@@ -218,6 +208,8 @@ pub(super) async fn update_manifest_for_add(
         registry_supports_time,
         cache_dir,
         save_types,
+        link_workspace_packages,
+        save_workspace_protocol_setting,
     ) = crate::commands::with_settings_ctx_and_cli(cwd, &opts.setting_overrides, |ctx| {
         let tag = aube_settings::resolved::tag(ctx);
         // `--save-exact` (CLI) OR a resolved `.npmrc`/env `save-exact=true`
@@ -262,33 +254,11 @@ pub(super) async fn update_manifest_for_add(
             registry_supports_time_field,
             cache_dir,
             save_types,
-        )
-    });
-    let workspace_settings_cwd = crate::dirs::find_workspace_yaml_root(cwd)
-        .or_else(|| crate::dirs::find_workspace_root(cwd))
-        .unwrap_or_else(|| cwd.to_path_buf());
-    let (
-        link_workspace_packages,
-        save_workspace_protocol_setting,
-        root_catalog_mode,
-        root_save_types,
-    ) = crate::commands::with_settings_ctx(&workspace_settings_cwd, |ctx| {
-        (
             aube_settings::resolved::link_workspace_packages(ctx),
             aube_settings::resolved::save_workspace_protocol(ctx),
-            aube_settings::resolved::catalog_mode(ctx),
-            aube_settings::resolved::save_types(ctx),
         )
     });
-    // The workspace yaml is read from the root, so a value set there has to
-    // reach a member; the member's own setting wins only when it turns it on.
-    // The flags beat both.
-    let save_types = opts.save_types.unwrap_or(save_types || root_save_types);
-    let catalog_mode = if matches!(catalog_mode, CatalogMode::Manual) {
-        root_catalog_mode
-    } else {
-        catalog_mode
-    };
+    let save_types = opts.save_types.unwrap_or(save_types);
     // Load the workspace catalog map up front — the resolver needs it
     // later, but `catalogMode` consults the default catalog while we
     // build the specifier below. Pass the same map to the resolver to
@@ -309,10 +279,13 @@ pub(super) async fn update_manifest_for_add(
     let client =
         std::sync::Arc::new(crate::commands::make_client(cwd).with_network_mode(opts.network_mode));
     let named_registries = crate::commands::discover_named_registries(cwd);
+    let lockfile_kind =
+        crate::commands::lockfile_kind_for_write(&crate::commands::lockfile_project_dir(cwd))?;
     let entries = ProjectEntries {
         named_registries: &named_registries,
         manifest: &manifest,
         catalogs: &workspace_catalogs,
+        links_directories: crate::commands::install::links_bare_directories(Some(lockfile_kind)),
     };
     let mut parsed: Vec<_> = packages
         .iter()
@@ -537,8 +510,7 @@ pub(super) async fn update_manifest_for_add(
         // pinned) or a registry-form specifier per the resolved
         // `saveWorkspaceProtocol` setting and the per-invocation
         // override; the resolver picks the local copy regardless of
-        // the form because it already prefers workspace siblings on
-        // bare semver ranges.
+        // the form, because the same setting links plain ranges.
         if let Some(version) = spec.linked_workspace_version.as_deref() {
             apply_linked_workspace_to_manifest(
                 &mut manifest,
@@ -1132,8 +1104,8 @@ pub(super) fn collect_workspace_versions(cwd: &Path) -> std::collections::HashMa
 /// - rolling: `workspace:^` (or `~`/`*` per `savePrefix`)
 /// - true: `workspace:<prefix><version>` (e.g. `workspace:^1.2.3`)
 /// - false: `<prefix><version>` (e.g. `^1.2.3`) — the manifest looks
-///   like a registry dep but the resolver still links the local copy
-///   because aube prefers workspace siblings on bare semver ranges.
+///   like a registry dep but the resolver still links the local copy,
+///   because the same setting links plain ranges.
 ///
 /// Mirrors the duplicate-section scrub from the registry path so a
 /// follow-up `aube add` after a previous `--save-dev` add overwrites

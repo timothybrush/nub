@@ -19,15 +19,14 @@ pub use detect::{
 };
 pub use drift::DriftStatus;
 pub use io::{
-    Error, LockfileKind, ParseOptions, PlainRangeLinks, active_lockfile_has_conflict_markers,
-    aube_lock_filename, build_canonical_map, detect_existing_lockfile_kind, lockfile_to_read,
-    parse_for_import, parse_json, parse_lockfile, parse_lockfile_with_kind,
-    parse_lockfile_with_kind_and_options, pnpm_lock_filename, read_lockfile,
-    records_trusted_dependencies, rewrite_lockfile_as, sync_trusted_dependencies, write_lockfile,
-    write_lockfile_as, write_lockfile_preserving_existing,
+    Error, LockfileKind, ParseOptions, aube_lock_filename, build_canonical_map,
+    detect_existing_lockfile_kind, lockfile_to_read, parse_for_import, parse_json, parse_lockfile,
+    parse_lockfile_with_kind, parse_lockfile_with_kind_and_options, pnpm_lock_filename,
+    read_lockfile, records_trusted_dependencies, rewrite_lockfile_as, sync_trusted_dependencies,
+    write_lockfile, write_lockfile_as, write_lockfile_preserving_existing,
 };
 pub(crate) use io::{atomic_write_lockfile, current_git_branch};
-pub use merge::{MergeReport, merge_branch_lockfiles};
+pub use merge::{MergeReport, merge_branch_lockfiles, merge_conflicted_lockfile};
 pub use override_blocks::{Projects, project_blocks, project_ident, without_peers};
 pub use source::{
     GitSource, HostedGit, HostedGitHost, LocalSource, RemoteTarballSource, git_commits_match,
@@ -38,6 +37,7 @@ pub use source::{
 pub(crate) const EXTRA_PRESERVE_TARBALL_URL: &str = "__aube_preserve_tarball_url";
 
 use aube_util::overrides::OverrideMap;
+use aube_util::pkg::PlainRanges;
 use smallvec::SmallVec;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -293,6 +293,20 @@ pub struct LockfileSettings {
     /// pnpm's `exclude-links-from-lockfile` — not yet honored by aube
     /// but round-tripped for lockfile compatibility.
     pub exclude_links_from_lockfile: bool,
+    /// pnpm's `dedupePeers`: peer suffixes name each peer without its own peers.
+    /// pnpm refuses a frozen install when the lockfile and the project disagree.
+    pub dedupe_peers: bool,
+    /// pnpm's `peersSuffixMaxLength`: a longer peer suffix is written as a hash.
+    /// Compared as `dedupe_peers` is.
+    pub peers_suffix_max_length: u64,
+    /// pnpm's `injectWorkspacePackages`: a project gets a copy of another one it
+    /// depends on, with peers of its own, where the two would differ. Compared as
+    /// `dedupe_peers` is. This engine always links the projects, so
+    /// `write_lockfile_with` says when the header keeps the line.
+    pub inject_workspace_packages: bool,
+    /// What pnpm 12 adds under `lockfile.includeResolutionSettings`, all of it or
+    /// nothing. With that on, pnpm refuses a frozen install when one differs.
+    pub resolution: Option<ResolutionSettings>,
     /// pnpm's `lockfile-include-tarball-url` — when true the writer
     /// emits the full registry tarball URL in each package's
     /// `resolution.tarball:` field alongside `integrity:`. Makes the
@@ -308,9 +322,25 @@ impl Default for LockfileSettings {
         Self {
             auto_install_peers: true,
             exclude_links_from_lockfile: false,
+            dedupe_peers: false,
+            peers_suffix_max_length: 1000,
+            inject_workspace_packages: false,
+            resolution: None,
             lockfile_include_tarball_url: false,
         }
     }
+}
+
+/// See [`LockfileSettings::resolution`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolutionSettings {
+    /// Recorded for pnpm alone, which then dedupes on every resolve.
+    pub auto_dedupe: bool,
+    /// Recorded for pnpm alone, as nothing here makes copies of a project.
+    pub dedupe_injected_deps: bool,
+    pub dedupe_peer_dependents: bool,
+    /// `linkWorkspacePackages`.
+    pub plain_ranges: PlainRanges,
 }
 
 /// A direct dependency of a workspace importer.
@@ -965,15 +995,14 @@ impl LockedPackage {
             .unwrap_or_default()
     }
 
-    /// Repository-wide approval key for a Git-backed package source.
-    ///
-    /// Unlike [`Self::source_approval_key`], this deliberately omits the
-    /// resolved commit. It is only used for an explicit `allowBuilds`
-    /// `git+<repository>` rule, never for package-name approval.
-    pub fn git_repository_approval_key(&self) -> Option<String> {
-        self.local_source
-            .as_ref()?
-            .git_repository_approval_key(self.registry_name())
+    /// The names a build rule can give this package. One from outside the
+    /// registry goes by its own name and by the one the project installs it as.
+    /// An `npm:` alias goes by the registry's name alone, or it could borrow
+    /// another package's approval.
+    pub fn build_rule_names(&self) -> impl Iterator<Item = &str> {
+        let installed_as =
+            (self.local_source.is_some() && self.alias_of.is_some()).then_some(self.name.as_str());
+        std::iter::once(self.registry_name()).chain(installed_as)
     }
 
     /// Declared peer ranges with pnpm's meta-only peers folded in as `*`.
@@ -1152,7 +1181,7 @@ mod locked_package_tests {
         }));
 
         assert_eq!(
-            pkg.git_repository_approval_key(),
+            pkg.local_source.unwrap().git_repository_approval_key("pkg"),
             Some("pkg@git+https://github.com/acme/pkg.git".to_string())
         );
     }
@@ -1167,7 +1196,7 @@ mod locked_package_tests {
             git_hosted: true,
         }));
         assert_eq!(
-            pkg.git_repository_approval_key(),
+            pkg.local_source.unwrap().git_repository_approval_key("pkg"),
             Some("pkg@git+https://github.com/acme/pkg.git".to_string())
         );
 
@@ -1176,7 +1205,10 @@ mod locked_package_tests {
             integrity: String::new(),
             git_hosted: false,
         }));
-        assert_eq!(pkg.git_repository_approval_key(), None);
+        assert_eq!(
+            pkg.local_source.unwrap().git_repository_approval_key("pkg"),
+            None
+        );
     }
 
     #[test]
@@ -1214,7 +1246,7 @@ mod locked_package_tests {
             (
                 pkg.source_approval_key(),
                 pkg.source_approval_keys(),
-                pkg.git_repository_approval_key(),
+                pkg.local_source.unwrap().git_repository_approval_key("pkg"),
             )
         };
         assert_eq!(keys(git("me:token@")), keys(git("")));
@@ -1232,7 +1264,7 @@ mod locked_package_tests {
         }));
 
         assert_eq!(
-            pkg.git_repository_approval_key(),
+            pkg.local_source.unwrap().git_repository_approval_key("pkg"),
             Some("pkg@git+ssh://git@github.com/acme/pkg.git".to_string())
         );
     }
@@ -1823,6 +1855,17 @@ impl LockfileGraph {
                 dep.dep_path.clone_from(new);
             }
         }
+    }
+
+    /// The keys of the copies that projects of the workspace have of one another.
+    pub(crate) fn project_copies(&self) -> impl Iterator<Item = &String> {
+        self.packages.iter().filter_map(|(key, pkg)| {
+            let Some(LocalSource::Directory(dir)) = &pkg.local_source else {
+                return None;
+            };
+            let copied = self.importers.contains_key(&*dir.to_string_lossy());
+            copied.then_some(key)
+        })
     }
 
     /// Overlay per-package metadata fields from `prior` onto `self`

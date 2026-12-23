@@ -41,10 +41,8 @@ impl Resolver {
     ///
     /// `manifests` is a list of (importer_path, PackageJson) — e.g. (".", root), ("packages/app", app).
     /// `workspace_packages` maps package name → version. Used both for
-    /// explicit `workspace:` protocol resolution and for yarn/npm/bun
-    /// style linkage where a bare semver range on a workspace-package
-    /// name resolves to the local copy when its version satisfies the
-    /// range.
+    /// explicit `workspace:` protocol resolution and for a bare semver range
+    /// that a member meets, where [`Self::with_plain_ranges`] links those.
     pub async fn resolve_workspace(
         &mut self,
         manifests: &[(String, PackageJson)],
@@ -104,6 +102,14 @@ impl Resolver {
             .await
     }
 
+    /// `spec`, with `link:` or `file:` in front when it is a bare path.
+    fn with_path_protocol(&self, spec: String) -> String {
+        if !aube_util::pkg::is_path_spec(&spec) || aube_lockfile::parse_git_spec(&spec).is_some() {
+            return spec;
+        }
+        aube_util::pkg::path_protocol(&spec, self.linked_paths).to_string() + &spec
+    }
+
     /// Is `(name, range)` safe to speculatively prefetch against the
     /// registry?
     ///
@@ -119,7 +125,7 @@ impl Resolver {
         range: &str,
         workspace_packages: &HashMap<String, String>,
     ) -> bool {
-        let workspace_hit = self.unlinked_workspace_root.as_deref() != Some(name)
+        let workspace_hit = self.links_plain_range(name)
             && workspace_packages
                 .get(name)
                 .is_some_and(|ws_v| version_satisfies(ws_v, range));
@@ -131,6 +137,12 @@ impl Resolver {
             && parse_named_registry_spec(range, name, &self.named_registries).is_none()
             && !self.overrides.contains_key(name)
             && !workspace_hit
+    }
+
+    /// Whether a plain range that the project `name` meets links it.
+    pub(crate) fn links_plain_range(&self, name: &str) -> bool {
+        let root = self.workspace_root_name.as_deref() == Some(name);
+        self.plain_ranges.link(root)
     }
 
     /// Whether an override decides `name`, for which the project at `path` asks
@@ -254,10 +266,13 @@ impl Resolver {
             settings: aube_lockfile::LockfileSettings {
                 auto_install_peers: self.auto_install_peers,
                 exclude_links_from_lockfile: self.exclude_links_from_lockfile,
+                dedupe_peers: self.dedupe_peers,
+                peers_suffix_max_length: self.peers_suffix_max_length as u64,
                 // Tarball-URL recording is a lockfile-writer concern; the
                 // resolver never populates URLs itself. Install flips this
                 // on after the graph is built when the setting is active.
                 lockfile_include_tarball_url: false,
+                ..self.recorded_settings.clone()
             },
             // Stamp the pnpm-canonical override values into the output graph so
             // the writer and the next install's drift check see the same shape.

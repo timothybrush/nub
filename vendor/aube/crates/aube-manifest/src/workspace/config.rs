@@ -6,7 +6,9 @@
 //! workspace-level mutation should land in `package.json` or the
 //! workspace yaml).
 
+use super::document::Document;
 use crate::UpdateConfig;
+use aube_util::PnpmSettings;
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -31,16 +33,35 @@ pub fn workspace_yaml_names() -> Vec<&'static str> {
     names
 }
 
-fn find_and_read(project_dir: &Path) -> Result<Option<(PathBuf, String)>, crate::Error> {
-    for name in workspace_yaml_names().iter().copied() {
-        let path = project_dir.join(name);
-        if path.exists() {
-            let content =
-                std::fs::read_to_string(&path).map_err(|e| crate::Error::Io(path.clone(), e))?;
-            return Ok(Some((path, content)));
-        }
-    }
-    Ok(None)
+/// The workspace yaml's path, its settings as YAML text, and the files it
+/// includes.
+fn find_and_read(
+    project_dir: &Path,
+) -> Result<Option<(PathBuf, String, Vec<Stamp>)>, crate::Error> {
+    let Some(path) = workspace_yaml_existing(project_dir) else {
+        return Ok(None);
+    };
+    let content = std::fs::read_to_string(&path).map_err(|e| crate::Error::Io(path.clone(), e))?;
+    let Some(document) = Document::in_new_shapes(&path, &content)? else {
+        return Ok(Some((path, content, Vec::new())));
+    };
+    let settings = yaml_serde::to_string(&document.settings()?)
+        .map_err(|e| crate::Error::YamlParse(path.clone(), e.to_string()))?;
+    let included = document.included().cloned().collect();
+    Ok(Some((path, settings, included)))
+}
+
+/// The settings of the workspace yaml at `path`, empty when there is none.
+pub fn read_workspace_yaml(path: &Path) -> Result<yaml_serde::Mapping, crate::Error> {
+    Document::read(path)?.settings()
+}
+
+/// The files the workspace yaml of `project_dir` includes. One that can't be
+/// read is left to the caller that loads the settings.
+pub fn included_files(project_dir: &Path) -> Vec<PathBuf> {
+    let found = find_and_read(project_dir).ok().flatten();
+    let included = found.map(|(_, _, included)| included).unwrap_or_default();
+    included.into_iter().map(|(path, ..)| path).collect()
 }
 
 /// Extra privileges granted to one package pattern under `jailBuilds`.
@@ -443,6 +464,11 @@ pub struct WorkspaceConfig {
     #[serde(default, rename = "neverBuiltDependencies")]
     pub never_built_dependencies: Vec<String>,
 
+    /// The builds the user turned down in pnpm 10's `approve-builds`. An
+    /// approval anywhere outranks an entry here.
+    #[serde(default, rename = "ignoredBuiltDependencies")]
+    pub ignored_built_dependencies: Vec<String>,
+
     /// Maximum number of dep lifecycle scripts running in parallel
     /// during the post-link `allowBuilds` phase. Defaults to 5 when
     /// unset. Mirrors pnpm's `childConcurrency` setting.
@@ -592,8 +618,8 @@ pub struct WorkspaceConfig {
     #[serde(default)]
     pub dedupe_peer_dependents: Option<bool>,
 
-    /// Emit peer suffixes as `(version)` instead of `(name@version)`
-    /// in the lockfile. Default: false.
+    /// Leave the peers of peers out of the peer suffixes in the lockfile.
+    /// Default: false.
     #[serde(default)]
     pub dedupe_peers: Option<bool>,
 
@@ -777,68 +803,118 @@ impl WorkspaceConfig {
     /// resolution, catalog cleanup, jail-builds, and write-target
     /// picking all hit this 4-8× per command with the same cwd.
     pub fn load(project_dir: &Path) -> Result<Self, crate::Error> {
-        TYPED_CACHE.get_or_read(project_dir, || Self::load_uncached(project_dir))
-    }
-
-    fn load_uncached(project_dir: &Path) -> Result<Self, crate::Error> {
-        let Some((path, content)) = find_and_read(project_dir)? else {
-            return Ok(Self::default());
-        };
-        if content.trim().is_empty() {
-            return Ok(Self::default());
-        }
-        crate::parse_yaml(&path, content)
+        TYPED_CACHE.get_or_read(project_dir)
     }
 }
 
+/// The settings the engine takes from either file of a pnpm project. The lists
+/// of builds that may run are left out: those count wherever they are.
+const IN_EITHER_FILE: [&str; 9] = [
+    "allowUnusedPatches",
+    "allowedDeprecatedVersions",
+    "ignoredOptionalDependencies",
+    "overrides",
+    "packageExtensions",
+    "patchedDependencies",
+    "peerDependencyRules",
+    "supportedArchitectures",
+    "updateConfig",
+];
+
+/// Parse the workspace yaml, without what `package.json` gives in its place.
+/// No lookup joins the two files after this, so none can get the order wrong.
+fn parse<T: serde::de::DeserializeOwned>(
+    project_dir: &Path,
+    path: &Path,
+    content: String,
+) -> Result<T, crate::Error> {
+    let mut given = IN_EITHER_FILE.to_vec();
+    given.retain(|name| content.contains(name));
+    if given.is_empty() || !manifest_settings_are_read() {
+        return crate::parse_yaml(path, content);
+    }
+    let manifest = crate::PackageJson::from_path(&project_dir.join("package.json"));
+    given.retain(|name| manifest.as_ref().is_ok_and(|m| m.gives_pnpm_setting(name)));
+    let mut value: yaml_serde::Value = crate::parse_yaml(path, content.clone())?;
+    if let Some(settings) = value.as_mapping_mut() {
+        for name in given {
+            settings.shift_remove(name);
+        }
+    }
+    yaml_serde::from_value(value).map_err(|e| crate::Error::parse_yaml_err(path, content, &e))
+}
+
 /// What was read from each project's workspace yaml, for as long as that file
-/// stays as it was. A command can write the yaml after a setting was looked up
-/// in it (`nub pm use` creates one), so an answer that outlived the file would
-/// hide the members and catalogs just written.
-struct FileCache<T>(LazyLock<Mutex<FileCacheEntries<T>>>);
+/// and `package.json` stay as they were, and the files the yaml includes. A
+/// command can write any of them after a setting was looked up (`nub pm use`
+/// creates the yaml), so an answer that outlived the files would hide the
+/// members and catalogs just written.
+struct FileCache<T>(LazyLock<Mutex<HashMap<PathBuf, Cached<T>>>>);
 
-type FileCacheEntries<T> = HashMap<PathBuf, (Option<Stamp>, T)>;
+#[derive(Clone)]
+struct Cached<T> {
+    files: [Option<Stamp>; 2],
+    included: Vec<Stamp>,
+    value: T,
+}
 
-/// Which file answered, its size and its last write; `None` for no file.
-type Stamp = (PathBuf, u64, Option<SystemTime>);
+/// Which file answered, its size and its last write.
+pub(super) type Stamp = (PathBuf, u64, Option<SystemTime>);
 
 static TYPED_CACHE: FileCache<WorkspaceConfig> = FileCache::new();
 static RAW_CACHE: FileCache<BTreeMap<String, yaml_serde::Value>> = FileCache::new();
 
-fn stamp(project_dir: &Path) -> Option<Stamp> {
-    workspace_yaml_names().iter().find_map(|name| {
-        let path = project_dir.join(name);
-        let meta = std::fs::metadata(&path).ok()?;
-        Some((path, meta.len(), meta.modified().ok()))
-    })
+/// Of the workspace yaml and `package.json`; `None` for no file.
+fn stamps(project_dir: &Path) -> [Option<Stamp>; 2] {
+    let stamp = |name: &str| stamp_file(&project_dir.join(name));
+    let yaml = workspace_yaml_names().iter().find_map(|name| stamp(name));
+    [yaml, stamp("package.json")]
 }
 
-impl<T: Clone> FileCache<T> {
+pub(super) fn stamp_file(path: &Path) -> Option<Stamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((path.to_path_buf(), meta.len(), meta.modified().ok()))
+}
+
+impl<T: Clone + Default + serde::de::DeserializeOwned> FileCache<T> {
     const fn new() -> Self {
         Self(LazyLock::new(Default::default))
     }
 
-    fn get_or_read(
-        &self,
-        project_dir: &Path,
-        read: impl FnOnce() -> Result<T, crate::Error>,
-    ) -> Result<T, crate::Error> {
+    fn get_or_read(&self, project_dir: &Path) -> Result<T, crate::Error> {
         // Taken before the read, so a write in between is seen next time.
-        let now = stamp(project_dir);
+        let files = stamps(project_dir);
         if let Ok(cache) = self.0.lock()
-            && let Some((then, value)) = cache.get(project_dir)
-            && *then == now
+            && let Some(cached) = cache.get(project_dir)
+            && cached.files == files
+            && (cached.included.iter()).all(|then| stamp_file(&then.0).as_ref() == Some(then))
         {
-            return Ok(value.clone());
+            return Ok(cached.value.clone());
         }
-        let value = read()?;
-        self.insert(project_dir, now, value.clone());
+        let (value, included) = match find_and_read(project_dir)? {
+            Some((path, content, included)) if !content.trim().is_empty() => {
+                (parse(project_dir, &path, content)?, included)
+            }
+            _ => (T::default(), Vec::new()),
+        };
+        self.insert(project_dir, files, included, &value);
         Ok(value)
     }
 
-    fn insert(&self, project_dir: &Path, stamp: Option<Stamp>, value: T) {
+    fn insert(
+        &self,
+        project_dir: &Path,
+        files: [Option<Stamp>; 2],
+        included: Vec<Stamp>,
+        value: &T,
+    ) {
         if let Ok(mut cache) = self.0.lock() {
-            cache.insert(project_dir.to_path_buf(), (stamp, value));
+            let cached = Cached {
+                files,
+                included,
+                value: value.clone(),
+            };
+            cache.insert(project_dir.to_path_buf(), cached);
         }
     }
 
@@ -869,15 +945,28 @@ pub(super) fn invalidate_cache(project_dir: &Path) {
 /// Memoized, because settings lookups all along a command ask for the same
 /// directory; [`load_both`] fills the same cache.
 pub fn load_raw(project_dir: &Path) -> Result<BTreeMap<String, yaml_serde::Value>, crate::Error> {
-    RAW_CACHE.get_or_read(project_dir, || {
-        let Some((path, content)) = find_and_read(project_dir)? else {
-            return Ok(BTreeMap::new());
-        };
-        if content.trim().is_empty() {
-            return Ok(BTreeMap::new());
-        }
-        crate::parse_yaml(&path, content)
-    })
+    let mut raw = RAW_CACHE.get_or_read(project_dir)?;
+    resolve_script_shell(&mut raw, project_dir);
+    Ok(raw)
+}
+
+fn resolve_script_shell(raw: &mut BTreeMap<String, yaml_serde::Value>, dir: &Path) {
+    if let Some(yaml_serde::Value::String(shell)) = raw.get_mut("scriptShell") {
+        *shell = script_shell_in(dir, shell);
+    }
+}
+
+/// The `scriptShell` a workspace yaml in `dir` names. A path starts at `dir`, as
+/// in pnpm 11 and 12, for scripts run in every member and dependency; a bare
+/// name is a command for `PATH`. pnpm 10 joins nothing, so there a path works
+/// only for a script of the root's own.
+pub fn script_shell_in(dir: &Path, shell: &str) -> String {
+    if Path::new(shell).has_root() || !shell.contains(['/', '\\']) {
+        return shell.to_string();
+    }
+    aube_util::path::normalize_lexical(&dir.join(shell))
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// One top-level key of the workspace yaml, `None` when it is absent or null.
@@ -908,21 +997,20 @@ pub fn load_key<T: serde::de::DeserializeOwned>(
 pub fn load_both(
     project_dir: &Path,
 ) -> Result<(WorkspaceConfig, BTreeMap<String, yaml_serde::Value>), crate::Error> {
-    let now = stamp(project_dir);
-    let Some((path, content)) = find_and_read(project_dir)? else {
-        RAW_CACHE.insert(project_dir, now, BTreeMap::new());
+    let now = stamps(project_dir);
+    let Some((path, content, included)) =
+        find_and_read(project_dir)?.filter(|(_, content, _)| !content.trim().is_empty())
+    else {
+        RAW_CACHE.insert(project_dir, now, Vec::new(), &BTreeMap::new());
         return Ok((WorkspaceConfig::default(), BTreeMap::new()));
     };
-    if content.trim().is_empty() {
-        RAW_CACHE.insert(project_dir, now, BTreeMap::new());
-        return Ok((WorkspaceConfig::default(), BTreeMap::new()));
-    }
-    let value: yaml_serde::Value = crate::parse_yaml(&path, content.clone())?;
+    let value: yaml_serde::Value = parse(project_dir, &path, content.clone())?;
     let typed: WorkspaceConfig = yaml_serde::from_value(value.clone())
         .map_err(|e| crate::Error::parse_yaml_err(&path, content.clone(), &e))?;
-    let raw: BTreeMap<String, yaml_serde::Value> = yaml_serde::from_value(value)
+    let mut raw: BTreeMap<String, yaml_serde::Value> = yaml_serde::from_value(value)
         .map_err(|e| crate::Error::parse_yaml_err(&path, content, &e))?;
-    RAW_CACHE.insert(project_dir, now, raw.clone());
+    resolve_script_shell(&mut raw, project_dir);
+    RAW_CACHE.insert(project_dir, now, included, &raw);
     Ok((typed, raw))
 }
 
@@ -987,20 +1075,50 @@ pub enum ConfigWriteTarget {
     WorkspaceYaml(PathBuf),
 }
 
+/// Whether this is a pnpm project whose pnpm reads settings from `package.json`.
+fn manifest_settings_are_read() -> bool {
+    let ctx = aube_util::engine_context();
+    ctx.read_branded_pnpm_config && ctx.pnpm_settings != PnpmSettings::Workspace
+}
+
 /// Pick which file a workspace-level config write should mutate. Pure
 /// file-existence rule: when the workspace yaml exists, write there
 /// (the pnpm v10+ canonical home, where YAML comments can document
 /// each entry); otherwise write to `package.json`. We deliberately do
 /// not introspect contents — a project with a workspace yaml gets all
 /// its workspace-level config there even when prior entries lived in
-/// `package.json`.
+/// `package.json`. Under a pnpm that reads no settings from `package.json` the
+/// workspace yaml is the only home, and the write creates it, as that pnpm does.
 ///
 /// Used by every aube command that mutates a setting which can live in
 /// either file (`aube patch-commit`, `aube patch-remove`,
 /// `aube approve-builds`, install-time auto-deny seeding, …).
 pub fn config_write_target(project_dir: &Path) -> ConfigWriteTarget {
+    let ctx = aube_util::engine_context();
     match workspace_yaml_existing(project_dir) {
         Some(path) => ConfigWriteTarget::WorkspaceYaml(path),
+        None if ctx.read_branded_pnpm_config && ctx.pnpm_settings == PnpmSettings::Workspace => {
+            ConfigWriteTarget::WorkspaceYaml(workspace_yaml_target(project_dir))
+        }
         None => ConfigWriteTarget::PackageJson,
     }
+}
+
+/// [`config_write_target`] for the map `name` in a pnpm project: the file its
+/// pnpm takes the map from. Before 10.5.1 that is `package.json`, although a
+/// workspace has the yaml for its members and may hold a map there.
+pub(super) fn pnpm_setting_target(
+    project_dir: &Path,
+    name: &str,
+) -> Result<ConfigWriteTarget, crate::Error> {
+    let manifest = project_dir.join("package.json");
+    if manifest_settings_are_read() && manifest.exists() {
+        let manifest = crate::PackageJson::from_path(&manifest)?;
+        if aube_util::engine_context().pnpm_settings == PnpmSettings::Manifest
+            || manifest.gives_pnpm_setting(name)
+        {
+            return Ok(ConfigWriteTarget::PackageJson);
+        }
+    }
+    Ok(config_write_target(project_dir))
 }
