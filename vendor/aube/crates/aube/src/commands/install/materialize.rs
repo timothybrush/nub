@@ -261,29 +261,23 @@ pub(super) fn materialize_channel() -> MaterializeChannel {
     (tx, rx)
 }
 
-/// Spawn the GVS-prewarm consumer with the given inputs and rx.
-/// Centralizes the JoinHandle type + tokio::spawn boilerplate.
+/// Spawn the GVS-prewarm consumer of `rx`, which starts once `cleared` says that
+/// the lockfile's versions have passed their check: nothing is written into the
+/// project before that. If they don't, or while a virtual-store mode reset is
+/// pending, it only drains `rx`. The prewarm would write into the old tree the
+/// reset is about to delete (through its symlinks into the shared store, in the
+/// GVS-on → off direction). The link phase materializes serially instead and
+/// computes the graph hashes itself.
 pub(super) fn spawn_gvs_prewarm(
-    inputs: GvsPrewarmInputs,
-    rx: tokio::sync::mpsc::Receiver<(String, aube_store::PackageIndex)>,
-) -> MaterializeJoinHandle {
-    tokio::spawn(run_gvs_prewarm_materializer(inputs, rx))
-}
-
-/// [`spawn_gvs_prewarm`], or a consumer that only drains `rx` while a
-/// virtual-store mode reset is pending: the prewarm would write into the old
-/// tree the reset is about to delete (through its symlinks into the shared
-/// store, in the GVS-on → off direction). The link phase materializes
-/// serially instead and computes the graph hashes itself.
-pub(super) fn spawn_gvs_prewarm_unless_reset_pending(
     reset_pending: bool,
+    cleared: impl Future<Output = bool> + Send + 'static,
     inputs: GvsPrewarmInputs,
     mut rx: tokio::sync::mpsc::Receiver<(String, aube_store::PackageIndex)>,
 ) -> MaterializeJoinHandle {
-    if !reset_pending {
-        return spawn_gvs_prewarm(inputs, rx);
-    }
     tokio::spawn(async move {
+        if !reset_pending && cleared.await {
+            return run_gvs_prewarm_materializer(inputs, rx).await;
+        }
         while rx.recv().await.is_some() {}
         Ok((aube_linker::LinkStats::default(), None))
     })
@@ -428,7 +422,7 @@ pub(super) async fn run_gvs_prewarm_materializer(
         if pkg.local_source.is_some() {
             continue;
         }
-        let canonical = pkg.spec_key();
+        let canonical = pkg.source_key();
         if canonical != *dep_path {
             canonical_to_contextualized
                 .entry(canonical)
@@ -436,6 +430,9 @@ pub(super) async fn run_gvs_prewarm_materializer(
                 .insert(dep_path.clone());
         }
     }
+    canonical_to_contextualized.retain(|_, dep_paths| {
+        super::index_remap::share_an_archive(dep_paths.iter().map(|it| &graph.packages[it]))
+    });
 
     // Packages whose graph hash folds in a content fingerprint — every
     // globally-shareable source dep (git / remote tarball) plus all of
@@ -622,7 +619,7 @@ async fn run_aube_dir_materializer(
         if pkg.local_source.is_some() {
             continue;
         }
-        let canonical = pkg.spec_key();
+        let canonical = pkg.source_key();
         if canonical != *dep_path {
             canonical_to_contextualized
                 .entry(canonical)
@@ -630,6 +627,9 @@ async fn run_aube_dir_materializer(
                 .insert(dep_path.clone());
         }
     }
+    canonical_to_contextualized.retain(|_, dep_paths| {
+        super::index_remap::share_an_archive(dep_paths.iter().map(|it| &graph.packages[it]))
+    });
 
     let linker = std::sync::Arc::new(linker);
     /*

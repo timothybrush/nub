@@ -15,7 +15,7 @@
 use aube_manifest::PackageJson;
 use aube_util::overrides::{Above, Blocks, OverrideRule, OverrideSelection};
 use aube_util::pkg::{
-    PlainRanges, WorkspaceSpec, parse_workspace_spec, range_binds_member, split_name_spec,
+    NpmSpec, PlainRanges, WorkspaceSpec, parse_npm_spec, parse_workspace_spec, range_binds_member,
 };
 use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -229,15 +229,10 @@ impl Siblings<'_> {
 
     /// `spec`, or the catalog entry it refers to.
     fn through_catalog<'s>(&'s self, name: &str, spec: &'s str) -> Option<&'s str> {
-        let Some(catalog) = spec.strip_prefix("catalog:") else {
-            return Some(spec);
-        };
-        let catalog = if catalog.is_empty() {
-            "default"
-        } else {
-            catalog
-        };
-        Some(self.linking.catalogs.get(catalog)?.get(name)?)
+        match aube_util::pkg::is_catalog_spec(spec) {
+            true => aube_manifest::catalogs::catalog_range(spec, name, &self.linking.catalogs),
+            false => Some(spec),
+        }
     }
 
     /// The project a spec for `name` stands for, a relative path starting at `dir`.
@@ -250,13 +245,14 @@ impl Siblings<'_> {
                 if let Some(path) = local_path(spec) {
                     return self.at(dir, path);
                 }
-                match spec.strip_prefix("npm:").map(split_name_spec) {
+                match parse_npm_spec(spec) {
                     // An alias of another package is that package's, whatever
                     // sibling its key happens to name.
-                    Some((target, range)) if target == name => {
+                    Some(NpmSpec::Alias { name: target, .. }) if target != name => None,
+                    Some(NpmSpec::Alias { range, .. }) => {
                         self.named(name, range.unwrap_or("latest"), false)
                     }
-                    Some(_) => None,
+                    Some(NpmSpec::Range(range)) => self.named(name, range, false),
                     None => self.named(name, spec, false),
                 }
             }

@@ -347,7 +347,7 @@ pub fn pin(spec: &str, cwd: &Path) -> Result<PinResult> {
     // beside a node entry there would change nothing the next run resolves.
     // Edit the entry the chain actually reads instead.
     if dev_engines_node_entry(&dir.join("package.json")) {
-        return pin_dev_engines(spec, cwd);
+        return pin_dev_engines(spec, &dir);
     }
 
     // Reject only obvious garbage — a pin legitimately holds aliases (`lts`, `22`),
@@ -371,10 +371,7 @@ pub fn pin(spec: &str, cwd: &Path) -> Result<PinResult> {
 /// entry named `node`. An unreadable or non-JSON manifest counts as no entry, so
 /// `pin` falls back to the pin file rather than failing on someone else's syntax.
 fn dev_engines_node_entry(manifest: &Path) -> bool {
-    let Ok(raw) = std::fs::read_to_string(manifest) else {
-        return false;
-    };
-    let Ok(json) = serde_json::from_str::<serde_json::Value>(crate::strip_utf8_bom(&raw)) else {
+    let Ok(json) = crate::package_json::load::<serde_json::Value>(manifest) else {
         return false;
     };
     match json.get("devEngines").and_then(|d| d.get("runtime")) {
@@ -396,7 +393,7 @@ fn is_node_entry(entry: &serde_json::Value) -> bool {
 /// A comma-joined range is written in npm's spelling (`>=22, <25` becomes
 /// `>=22 <25`): npm rejects the comma, then fails every command in the project
 /// with `EBADDEVENGINES`.
-fn pin_dev_engines(spec: &str, cwd: &Path) -> Result<PinResult> {
+fn pin_dev_engines(spec: &str, dir: &Path) -> Result<PinResult> {
     let spec = match VersionPin::parse_allowing_ranges(spec) {
         Ok(VersionPin::Alias(_)) => bail!(
             "nub node pin: \"{spec}\" is an alias, and this project pins Node in \
@@ -406,7 +403,7 @@ fn pin_dev_engines(spec: &str, cwd: &Path) -> Result<PinResult> {
         Ok(_) => spec.to_string(),
         Err(_) => bail!("nub node pin: \"{spec}\" is not a valid Node version or range"),
     };
-    let path = crate::pm::resolve::edit_root_manifest(cwd, |obj| {
+    let path = crate::pm::resolve::edit_root_manifest(dir, |obj| {
         let Some(runtime) = obj.get_mut("devEngines").and_then(|d| d.get_mut("runtime")) else {
             return;
         };

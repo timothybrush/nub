@@ -2,9 +2,10 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{OnceLock, RwLock};
 
+use aube_registry::RegistryPackage;
 use aube_registry::client::RegistryClient;
 use aube_registry::config::NpmConfig;
-use miette::{Context, IntoDiagnostic, miette};
+use miette::{Context, miette};
 
 use super::{CatalogMap, config, install};
 
@@ -16,6 +17,7 @@ use super::{CatalogMap, config, install};
 /// context struct through every command signature.
 static GLOBAL_FROZEN: OnceLock<Option<install::FrozenOverride>> = OnceLock::new();
 static GLOBAL_VIRTUAL_STORE: OnceLock<install::GlobalVirtualStoreFlags> = OnceLock::new();
+static GLOBAL_NETWORK_MODE: OnceLock<aube_registry::NetworkMode> = OnceLock::new();
 static SKIP_AUTO_INSTALL_ON_PM_MISMATCH: AtomicBool = AtomicBool::new(false);
 pub(crate) const GVS_REGISTRY_NAMESPACE_VERSION: &str = "v1";
 
@@ -126,6 +128,15 @@ pub(crate) fn set_global_frozen_override(flags: Option<install::FrozenOverride>)
     let _ = GLOBAL_FROZEN.set(flags);
 }
 
+pub(crate) fn set_global_network_mode(mode: aube_registry::NetworkMode) {
+    let _ = GLOBAL_NETWORK_MODE.set(mode);
+}
+
+/// What `--offline` and `--prefer-offline` ask of this process.
+pub(crate) fn global_network_mode() -> aube_registry::NetworkMode {
+    GLOBAL_NETWORK_MODE.get().copied().unwrap_or_default()
+}
+
 pub(crate) fn set_global_virtual_store_flags(flags: install::GlobalVirtualStoreFlags) {
     let _ = GLOBAL_VIRTUAL_STORE.set(flags);
 }
@@ -176,7 +187,7 @@ impl FileSources {
             project_config_settings: aube_util::engine_context().project_config_settings.clone(),
             user_aube_config: config::load_user_aube_config_entries(),
             project_aube_config: config::load_project_aube_config_entries(cwd),
-            global_config_yaml: load_global_config_yaml(),
+            global_config_yaml: super::load_global_config_yaml(),
         }
     }
 
@@ -190,7 +201,7 @@ impl FileSources {
             project_config_settings: Vec::new(),
             user_aube_config: config::load_user_aube_config_entries(),
             project_aube_config: Vec::new(),
-            global_config_yaml: load_global_config_yaml(),
+            global_config_yaml: super::load_global_config_yaml(),
         }
     }
 
@@ -216,47 +227,13 @@ impl FileSources {
     }
 }
 
-/// Load pnpm's global `config.yaml` (`<configDir>/config.yaml`, pnpm
-/// v11) into the raw `pnpm-workspace.yaml`-shaped map the settings
-/// resolver reads through its `*_from_workspace_yaml` helpers.
-///
-/// `configDir` is pnpm's per-OS config directory
-/// ([`aube_util::env::pnpm_config_dir`]) — `$XDG_CONFIG_HOME/pnpm`, else
-/// macOS `~/Library/Preferences/pnpm`, Windows
-/// `%LOCALAPPDATA%\pnpm\config`, Linux `~/.config/pnpm`.
-///
-/// `config.yaml` is a pnpm-NAMED GLOBAL file, so it is gated by the
-/// GLOBAL-scope posture `engine_context().read_pnpm_global_config` — NOT
-/// the project-derived `read_branded_pnpm_config`. The embedding host decides
-/// that posture from its identity policy; it may enable this tier for a
-/// particular pnpm major while keeping it inert for other project identities. A
-/// missing/empty/unparseable file is also an empty map — global config is
-/// best-effort and must never fail a command.
-pub fn load_global_config_yaml() -> std::collections::BTreeMap<String, yaml_serde::Value> {
-    let empty = std::collections::BTreeMap::new;
-    if !aube_util::engine_context().read_pnpm_global_config {
-        return empty();
-    }
-    let Some(config_dir) = aube_util::env::pnpm_config_dir() else {
-        return empty();
-    };
-    let path = config_dir.join("config.yaml");
-    let Ok(content) = std::fs::read_to_string(&path) else {
-        return empty();
-    };
-    if content.trim().is_empty() {
-        return empty();
-    }
-    aube_manifest::parse_yaml(&path, content).unwrap_or_else(|_| empty())
-}
-
 /// Compute the `FrozenMode` a chained install (`add`, `remove`,
 /// `update`, `ensure_installed`, …) should use, taking into account
 /// the process-wide global `--frozen-lockfile` flags and falling back
 /// to the given default when none was set on the command line.
 pub(crate) fn chained_frozen_mode(default: install::FrozenMode) -> install::FrozenMode {
     match global_frozen_override() {
-        Some(ovr) => install::FrozenMode::from_override(Some(ovr), None, false),
+        Some(ovr) => install::FrozenMode::from_override(Some(ovr), false),
         None => default,
     }
 }
@@ -269,6 +246,7 @@ pub(crate) fn ensure_registry_auth_for_package(
     if client.has_resolved_auth_for_package(registry_url, package_name) {
         Ok(())
     } else {
+        let registry_url = aube_util::url::redact_url(registry_url);
         let login_cmd = aube_util::cmd("login");
         let login_hint = package_name
             .split_once('/')
@@ -313,7 +291,7 @@ pub(crate) fn open_store_with_ctx(
     let store = open_store_for_maintenance_with_ctx(cwd, ctx)?;
     store
         .prepare_for_write()
-        .into_diagnostic()
+        .map_err(miette::Report::new)
         .wrap_err("failed to prepare store for writing")?;
     Ok(store)
 }
@@ -672,14 +650,30 @@ pub(crate) fn lockfile_kind_for_write_with_ctx(
 /// `--fetch-retries`, and `--fetch-retry-{factor,mintimeout,maxtimeout}`
 /// flags before any command runs.
 pub(crate) fn make_client(cwd: &std::path::Path) -> aube_registry::client::RegistryClient {
-    let config = load_npm_config(cwd);
+    let mut config = load_npm_config(cwd);
+    // Where `registry` is set to nothing, Bun and Yarn 1 ask their default one. The
+    // others stop.
+    let context = aube_util::engine_context();
+    if config.registry == "/" && (context.read_bun_config || context.yarn_is_classic) {
+        config.registry = "https://registry.npmjs.org/".to_string();
+    }
     tracing::debug!("registry: {}", config.registry);
     for (scope, url) in &config.scoped_registries {
         tracing::debug!("scoped registry: {scope} -> {url}");
     }
     let policy = resolve_fetch_policy(cwd);
     aube_registry::client::RegistryClient::from_config_with_policy(config, policy)
-        .with_named_registries(super::discover_named_registries(cwd).into_values())
+        .with_network_mode(global_network_mode())
+        .with_named_registries(context.named_registries.clone())
+}
+
+/// `locked` as its registry is asked for it. Fails for one from a registry that the
+/// project doesn't declare.
+pub(crate) fn locked_package(
+    client: &aube_registry::client::RegistryClient,
+    locked: &aube_lockfile::LockedPackage,
+) -> miette::Result<RegistryPackage> {
+    Ok(client.package(locked.registry_name(), locked.named_registry())?)
 }
 
 /// The packages in `graph` that `cwd`'s dependencies ask a named registry for and
@@ -687,25 +681,27 @@ pub(crate) fn make_client(cwd: &std::path::Path) -> aube_registry::client::Regis
 pub(crate) fn misplaced_packages<'a>(
     cwd: &std::path::Path,
     graph: &'a aube_lockfile::LockfileGraph,
-) -> Vec<aube_resolver::MisplacedPackage<'a>> {
-    let registries = super::discover_named_registries(cwd);
-    if registries.is_empty() {
+) -> Vec<aube_lockfile::AskedPackage<'a>> {
+    let context = aube_util::engine_context();
+    if graph.asked_packages(&context.named_registries).is_empty() {
         return Vec::new();
     }
-    let client = std::cell::LazyCell::new(|| make_client(cwd));
-    aube_resolver::misplaced_packages(graph, &registries, |name, url| {
-        client.is_pinned_elsewhere(name, url)
-    })
+    aube_resolver::misplaced_packages(graph, &make_client(cwd))
 }
 
-/// Refuse a lockfile that an install must take as it is while it holds
-/// [`misplaced_packages`]. The named registry is asked for each, since one that
-/// hands out addresses of the configured registry leaves the same traces.
+/// Refuse a lockfile that an install must take as it is while it holds a package of a
+/// registry that the project doesn't declare, or [`misplaced_packages`]. The named
+/// registry is asked for each of those, since one that hands out addresses of the
+/// configured registry leaves the same traces.
 pub(crate) async fn refuse_misplaced_packages(
     cwd: &std::path::Path,
     graph: &aube_lockfile::LockfileGraph,
     network_mode: aube_registry::NetworkMode,
 ) -> miette::Result<()> {
+    let context = aube_util::engine_context();
+    if let Some(locked) = graph.undeclared_packages(&context.named_registries).next() {
+        locked_package(&make_client(cwd), locked)?;
+    }
     let misplaced = misplaced_packages(cwd, graph);
     if misplaced.is_empty() {
         return Ok(());
@@ -713,16 +709,16 @@ pub(crate) async fn refuse_misplaced_packages(
     let client = make_client(cwd).with_network_mode(network_mode);
     let cache_dir = super::packument_cache_dir_for_cwd(cwd);
     for package in misplaced {
-        let aube_resolver::MisplacedPackage {
+        let aube_lockfile::AskedPackage {
             dependency,
             specifier,
             registry,
             locked,
         } = package;
         let (name, version) = (locked.registry_name(), &locked.version);
-        client.record_named_route(name.to_string(), registry.clone());
-        let registry = aube_util::url::redact_url(&registry);
-        let problem = match client.fetch_packument_cached(name, &cache_dir).await {
+        let address = aube_util::url::redact_url(&registry.url);
+        let asked = RegistryPackage::named(name, registry);
+        let problem = match client.fetch_packument_cached(&asked, &cache_dir).await {
             Ok(packument) => {
                 let version = packument.versions.get(version);
                 match version.and_then(|it| it.dist.as_ref()?.integrity.as_ref()) {
@@ -736,39 +732,40 @@ pub(crate) async fn refuse_misplaced_packages(
         };
         return Err(miette!(
             code = aube_codes::errors::ERR_AUBE_OUTDATED_LOCKFILE,
-            "lockfile is out of date with package.json: {dependency} is locked to {name}@{version}, but {specifier} asks {registry} for it, which {problem}\n\
+            "lockfile is out of date with package.json: {dependency} is locked to {name}@{version}, but {specifier} asks {address} for it, which {problem}\n\
              help: run without --frozen-lockfile to update the lockfile"
         ));
     }
     Ok(())
 }
 
-/// [`make_client`] for a command that reads the packages of `specs`, the
-/// project's dependencies by key and spec. One that a spec asks one of the
-/// project's `namedRegistries` for is only asked of that registry.
-pub(crate) fn make_client_for<'a>(
-    cwd: &std::path::Path,
-    specs: impl IntoIterator<Item = (&'a str, &'a str)>,
-) -> aube_registry::client::RegistryClient {
-    let client = make_client(cwd);
-    let registries = super::discover_named_registries(cwd);
-    if registries.is_empty() {
-        return client;
-    }
-    let catalogs = super::discover_catalogs(cwd).unwrap_or_default();
-    for (key, spec) in specs {
-        let entry = spec.strip_prefix("catalog:").and_then(|name| {
-            let name = if name.is_empty() { "default" } else { name };
-            catalogs.get(name)?.get(key)
-        });
-        let spec = entry.map_or(spec, String::as_str);
-        if let Some((registry, package, _)) =
-            aube_resolver::parse_named_registry_spec(spec, key, &registries)
-        {
-            client.record_named_route(package.unwrap_or_else(|| key.to_string()), registry);
+/// The packages that a project's dependencies ask one of its `namedRegistries` for, by
+/// their specifiers or their catalog entries'.
+pub(crate) struct NamedRequests {
+    catalogs: super::CatalogMap,
+    client: std::sync::Arc<aube_registry::client::RegistryClient>,
+}
+
+impl NamedRequests {
+    pub(crate) fn new(
+        cwd: &std::path::Path,
+        client: &std::sync::Arc<aube_registry::client::RegistryClient>,
+    ) -> Self {
+        let catalogs = (!client.named_registries().is_empty())
+            .then(|| super::discover_catalogs(cwd).unwrap_or_default());
+        Self {
+            catalogs: catalogs.unwrap_or_default(),
+            client: client.clone(),
         }
     }
-    client
+
+    /// `None` for a dependency that asks the configured registry.
+    pub(crate) fn get(&self, key: &str, spec: &str) -> Option<RegistryPackage> {
+        let entry = aube_util::pkg::catalog_name(spec)
+            .and_then(|catalog| self.catalogs.get(catalog)?.get(key));
+        let spec = entry.map_or(spec, String::as_str);
+        self.client.named_request(key, spec).map(|(it, _)| it)
+    }
 }
 
 /// Run the pnpmfile `preResolution` hook before the resolver walks
@@ -833,6 +830,53 @@ pub(crate) async fn run_pnpmfile_pre_resolution(
         .wrap_err("pnpmfile preResolution hook failed")
 }
 
+/// The pnpmfile's hooks around the resolve of a command that rewrites the lockfile
+/// itself. A lockfile records the pnpmfile's checksum, so whoever writes one must
+/// have run its hooks: the install that follows takes it as current and runs none.
+pub(crate) struct ResolveHooks {
+    paths: Vec<std::path::PathBuf>,
+    forwarders: Vec<crate::pnpmfile::ReadPackageForwarder>,
+}
+
+impl ResolveHooks {
+    /// Runs `preResolution`, and gives `resolver` the `readPackage` hook.
+    pub(crate) async fn attach(
+        mut resolver: aube_resolver::Resolver,
+        cwd: &Path,
+        flags: &crate::pnpmfile::PnpmfileFlags,
+        locked: Option<&aube_lockfile::LockfileGraph>,
+        manifest: &aube_manifest::PackageJson,
+    ) -> miette::Result<(aube_resolver::Resolver, Self)> {
+        let paths = flags.resolve(cwd)?.ordered();
+        // The importer ids count only when there is no lockfile at all, where an
+        // empty list means the root.
+        run_pnpmfile_pre_resolution(&paths, cwd, locked, manifest, &[]).await?;
+        let host = crate::pnpmfile::ReadPackageHostChain::spawn(&paths, cwd)
+            .await
+            .wrap_err("failed to start pnpmfile readPackage host")?;
+        let mut forwarders = Vec::new();
+        if let Some((host, forwarded)) = host {
+            resolver = resolver.with_read_package_hook(Box::new(host));
+            forwarders = forwarded;
+        }
+        Ok((resolver, Self { paths, forwarders }))
+    }
+
+    /// Runs `afterAllResolved` on `graph`. The `readPackage` hosts end with the
+    /// `resolver`, which flushes their logs ahead of this hook's.
+    pub(crate) async fn finish(
+        self,
+        resolver: aube_resolver::Resolver,
+        cwd: &Path,
+        manifest: &aube_manifest::PackageJson,
+        graph: &mut aube_lockfile::LockfileGraph,
+    ) -> miette::Result<()> {
+        drop(resolver);
+        crate::pnpmfile::ReadPackageHostChain::drain_forwarders(self.forwarders).await;
+        crate::pnpmfile::run_after_all_resolved_chain(&self.paths, cwd, manifest, graph).await
+    }
+}
+
 /// Build the standard resolver used by add/remove/update/dedupe/audit.
 /// Internally routes through install's `configure_resolver` so every
 /// setting `aube install` plumbs — `supportedArchitectures`,
@@ -872,11 +916,8 @@ pub(crate) fn build_resolver(
         .into_iter()
         .collect();
     let ctx = files.ctx(&raw_workspace, env, &cli);
-    // `add`/`update`/`dedupe`/`audit` route `<alias>:<spec>` deps the same as
-    // install; empty under any non-pnpm posture.
-    let named_registries = super::discover_named_registries(cwd);
     let dependency_policy = install::resolve_dependency_policy(manifest, &ctx)?;
-    Ok(install::configure_resolver(
+    install::configure_resolver(
         aube_resolver::Resolver::new(std::sync::Arc::new(make_client(cwd))),
         cwd,
         manifest,
@@ -884,7 +925,6 @@ pub(crate) fn build_resolver(
             settings_ctx: &ctx,
             workspace_config: &ws_config,
             workspace_catalogs: &catalogs,
-            named_registries: &named_registries,
             minimum_release_age_override: None,
             target_lockfile_kind: Some(target_lockfile_kind),
             dependency_policy,
@@ -894,11 +934,12 @@ pub(crate) fn build_resolver(
             // and these commands need to observe `latest` exactly as
             // it stands right now (pnpm_update.bats simulates this by
             // mutating `dist-tags` between commands). The abbreviated
-            // cache stays on either way.
-            cache_full_packuments: false,
+            // cache stays on either way. `--offline` and `--prefer-offline`
+            // ask for what the cache has.
+            cache_full_packuments: global_network_mode() != aube_registry::NetworkMode::Online,
         },
         None,
-    ))
+    )
 }
 
 /// Declaration-aware lockfile-kind resolution for `cwd`, collapsed to

@@ -45,6 +45,7 @@ pub const WARN_AUBE_INVALID_BUNDLED_PACKAGE_EXTENSION: &str =
     "WARN_AUBE_INVALID_BUNDLED_PACKAGE_EXTENSION";
 pub const WARN_AUBE_INVALID_MINIMUM_RELEASE_AGE_EXCLUDE: &str =
     "WARN_AUBE_INVALID_MINIMUM_RELEASE_AGE_EXCLUDE";
+pub const WARN_AUBE_RELEASE_AGE_MISSING_TIME: &str = "WARN_AUBE_RELEASE_AGE_MISSING_TIME";
 pub const WARN_AUBE_OVERRIDE_MISSING_DEP: &str = "WARN_AUBE_OVERRIDE_MISSING_DEP";
 pub const WARN_AUBE_OVERRIDE_DOLLAR_REF_DEPRECATED: &str =
     "WARN_AUBE_OVERRIDE_DOLLAR_REF_DEPRECATED";
@@ -115,6 +116,7 @@ pub const WARN_AUBE_LOCKFILE_CONFLICT_MARKERS: &str = "WARN_AUBE_LOCKFILE_CONFLI
 pub const WARN_AUBE_LOCKFILE_IGNORED: &str = "WARN_AUBE_LOCKFILE_IGNORED";
 pub const WARN_AUBE_YARN_BERRY_UNSUPPORTED: &str = "WARN_AUBE_YARN_BERRY_UNSUPPORTED";
 #[rustfmt::skip] pub const WARN_AUBE_LOCKFILE_CONVERSION_INCOMPLETE: &str = "WARN_AUBE_LOCKFILE_CONVERSION_INCOMPLETE";
+pub const WARN_AUBE_GIT_COMMIT_GONE: &str = "WARN_AUBE_GIT_COMMIT_GONE";
 #[rustfmt::skip] pub const WARN_AUBE_YARN_ONE_VERSION_PER_RANGE: &str = "WARN_AUBE_YARN_ONE_VERSION_PER_RANGE";
 #[rustfmt::skip] pub const WARN_AUBE_LOCKFILE_UNSUPPORTED_SOURCE: &str = "WARN_AUBE_LOCKFILE_UNSUPPORTED_SOURCE";
 pub const WARN_AUBE_LOCKFILE_MALFORMED_PEER_SUFFIX: &str =
@@ -144,6 +146,7 @@ pub const WARN_AUBE_OSV_MIRROR_REFRESH_FAILED: &str = "WARN_AUBE_OSV_MIRROR_REFR
 pub const WARN_AUBE_OSV_BLOOM_REFRESH_FAILED: &str = "WARN_AUBE_OSV_BLOOM_REFRESH_FAILED";
 pub const WARN_AUBE_SECURITY_SCANNER_FINDING: &str = "WARN_AUBE_SECURITY_SCANNER_FINDING";
 pub const WARN_AUBE_PACKAGE_FROM_WRONG_REGISTRY: &str = "WARN_AUBE_PACKAGE_FROM_WRONG_REGISTRY";
+pub const WARN_AUBE_NAMED_REGISTRIES_MERGED: &str = "WARN_AUBE_NAMED_REGISTRIES_MERGED";
 
 // ── linker ──────────────────────────────────────────────────────────
 #[rustfmt::skip] pub const WARN_AUBE_BIN_SHIM_NAME_IS_INTERPRETER: &str = "WARN_AUBE_BIN_SHIM_NAME_IS_INTERPRETER";
@@ -155,6 +158,7 @@ pub const WARN_AUBE_RUNTIME_MISE_FALLBACK: &str = "WARN_AUBE_RUNTIME_MISE_FALLBA
 
 // ── pack / publish ──────────────────────────────────────────────────
 #[rustfmt::skip] pub const WARN_AUBE_BUNDLED_DEPENDENCY_NOT_INSTALLED: &str = "WARN_AUBE_BUNDLED_DEPENDENCY_NOT_INSTALLED";
+#[rustfmt::skip] pub const WARN_AUBE_PUBLISH_REGISTRY_OVERRULED: &str = "WARN_AUBE_PUBLISH_REGISTRY_OVERRULED";
 
 /// Stable category labels that group codes in the generated docs.
 /// Public so the docs generator can iterate them deterministically.
@@ -371,6 +375,12 @@ pub const ALL: &[CodeMeta] = &[
         name: WARN_AUBE_INVALID_MINIMUM_RELEASE_AGE_EXCLUDE,
         category: category::SETTINGS_CONFIG,
         description: "A `minimumReleaseAgeExclude` entry was malformed and skipped.",
+        exit_code: None,
+    },
+    CodeMeta {
+        name: WARN_AUBE_RELEASE_AGE_MISSING_TIME,
+        category: category::SETTINGS_CONFIG,
+        description: "A registry keeps no publish times, so versions from it passed `minimumReleaseAge` or `trustPolicy` unchecked.",
         exit_code: None,
     },
     CodeMeta {
@@ -676,6 +686,12 @@ pub const ALL: &[CodeMeta] = &[
         exit_code: None,
     },
     CodeMeta {
+        name: WARN_AUBE_GIT_COMMIT_GONE,
+        category: category::LOCKFILE,
+        description: "A git dependency's repository no longer has the commit the lockfile holds, as after a force-push. The dependency was resolved again from its declared branch, tag or range.",
+        exit_code: None,
+    },
+    CodeMeta {
         name: WARN_AUBE_YARN_ONE_VERSION_PER_RANGE,
         category: category::LOCKFILE,
         description: "Converting to a Yarn v1 `yarn.lock` met one range locked to two versions. Yarn v1 locks a range once, so every dependent gets the first.",
@@ -787,6 +803,12 @@ pub const ALL: &[CodeMeta] = &[
         description: "The lockfile held a package from the configured registry for a dependency that asks one of the `namedRegistries` for it. It was resolved again from the registry that the dependency names. Or an npm workspace had a registry's package, in the lockfile or in `node_modules`, for one of its members, which was linked instead. An install that ran before may have put the wrong package into `node_modules`.",
         exit_code: None,
     },
+    CodeMeta {
+        name: WARN_AUBE_NAMED_REGISTRIES_MERGED,
+        category: category::SUPPLY_CHAIN,
+        description: "Two packages of one name and version were wanted, one from an entry of `namedRegistries` and one from another registry. The lockfile of pnpm before 11.20 can't tell them apart, so every dependent gets the one from the named registry. pnpm 11.20 and later keep both.",
+        exit_code: None,
+    },
     // Linker
     CodeMeta {
         name: WARN_AUBE_BIN_SHIM_NAME_IS_INTERPRETER,
@@ -818,6 +840,12 @@ pub const ALL: &[CodeMeta] = &[
         name: WARN_AUBE_BUNDLED_DEPENDENCY_NOT_INSTALLED,
         category: category::PACK_PUBLISH,
         description: "`bundleDependencies` names packages that are not installed. The tarball is written without them.",
+        exit_code: None,
+    },
+    CodeMeta {
+        name: WARN_AUBE_PUBLISH_REGISTRY_OVERRULED,
+        category: category::PACK_PUBLISH,
+        description: "`publishConfig` or the configuration sets a registry for the package's scope, so `aube publish` sends the package there and not to the one in `--registry`.",
         exit_code: None,
     },
 ];

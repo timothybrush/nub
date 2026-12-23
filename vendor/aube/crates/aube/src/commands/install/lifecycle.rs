@@ -29,6 +29,10 @@ pub(crate) async fn run_importer_lifecycle(
     if !scripts.project_hooks() || !manifest.scripts.contains_key(script_name) {
         return Ok(());
     }
+    debug_assert!(
+        aube_scripts::script_settings_are_set(),
+        "{script_name} would run without its project's settings"
+    );
     let label = if importer_path == "." {
         "root"
     } else {
@@ -117,7 +121,7 @@ pub(super) async fn run_link_lifecycle_scripts(
         }
         let target = project_dir.join(path);
         let manifest_path = target.join("package.json");
-        let Ok(content) = std::fs::read_to_string(&manifest_path) else {
+        let Ok(content) = aube_util::package_json::read(&manifest_path) else {
             continue;
         };
         let mut manifest = aube_manifest::PackageJson::parse(&manifest_path, content)
@@ -319,6 +323,10 @@ pub(super) async fn run_root_lifecycle_script(
     if !scripts.project_hooks() || !manifest.scripts.contains_key(script_name) {
         return Ok(());
     }
+    debug_assert!(
+        aube_scripts::script_settings_are_set(),
+        "{script_name} would run without its project's settings"
+    );
     tracing::debug!("Running {script_name} script...");
     aube_scripts::run_root_script_by_name(project_dir, modules_dir_name, manifest, script_name)
         .await
@@ -802,7 +810,7 @@ pub(crate) async fn run_dep_lifecycle_scripts(
                 pkg.name,
                 package_dir.display()
             );
-            unbuilt.push(pkg.source_approval_key().unwrap_or_else(|| pkg.spec_key()));
+            unbuilt.push(pkg.build_key());
             continue;
         };
         if unchanged && build_ended(&package_dir, &pkg.name)? {
@@ -849,7 +857,7 @@ pub(crate) async fn run_dep_lifecycle_scripts(
         // the user sees the real problem instead of a silently
         // skipped `node-gyp rebuild` or similar.
         let pkg_json_path = readable_dir.join("package.json");
-        let pkg_json_content = match std::fs::read_to_string(&pkg_json_path) {
+        let pkg_json_content = match aube_util::package_json::read(&pkg_json_path) {
             Ok(s) => s,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => {
@@ -1917,7 +1925,7 @@ pub(super) fn unreviewed_dep_builds(
             continue;
         }
         let pkg_json_path = package_dir.join("package.json");
-        let pkg_json_content = match std::fs::read_to_string(&pkg_json_path) {
+        let pkg_json_content = match aube_util::package_json::read(&pkg_json_path) {
             Ok(s) => s,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => {
@@ -1939,7 +1947,7 @@ pub(super) fn unreviewed_dep_builds(
                 )
             })?;
         if aube_scripts::has_dep_lifecycle_work(&package_dir, &dep_manifest) {
-            let spec_key = pkg.source_approval_key().unwrap_or_else(|| pkg.spec_key());
+            let spec_key = pkg.build_key();
             if floor.deferred_by_missing_vetting(pkg, &graph.times) {
                 deferred.push(spec_key.clone());
             }

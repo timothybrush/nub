@@ -32,6 +32,9 @@ pub(crate) enum NpmrcSource {
     /// `~/.config/pnpm/auth.ini`. pnpm's global auth file. Trusted
     /// (same filesystem scope as the user `.npmrc`).
     PnpmAuth,
+    /// `~/.config/pnpm/config.yaml`, pnpm's global settings. Trusted like the
+    /// `auth.ini` beside it.
+    PnpmConfigYaml,
     /// `<project>/.npmrc`. Committed alongside the project and
     /// therefore attacker controlled when the project came from a
     /// hostile clone.
@@ -68,6 +71,7 @@ impl NpmrcSource {
                 | Self::User
                 | Self::UserSynthetic
                 | Self::PnpmAuth
+                | Self::PnpmConfigYaml
                 | Self::UserNpmrcAuthFile
                 | Self::Env
         )
@@ -144,6 +148,9 @@ pub struct NpmConfig {
     /// per-registry `//host/:always-auth` on [`AuthConfig::always_auth`]
     /// takes precedence for that host. Defaults to `false`.
     pub always_auth: bool,
+    /// npm's `replace-registry-host`. Read where
+    /// [`replaces_registry_host`](aube_util::EngineContext::replaces_registry_host).
+    pub replace_registry_host: super::ReplaceRegistryHost,
 }
 
 /// Authentication for a specific registry.
@@ -206,6 +213,7 @@ impl Default for NpmConfig {
             ca: Vec::new(),
             npmrc_proxy: None,
             always_auth: false,
+            replace_registry_host: Default::default(),
         }
     }
 }

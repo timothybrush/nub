@@ -71,6 +71,14 @@ pub fn is_path_spec(spec: &str) -> bool {
     }
 }
 
+/// Whether `spec`, which is no version and no range, can name a dist-tag. npm and
+/// pnpm take one that `encodeURIComponent` leaves as it is, so nothing with a
+/// protocol, a slash or a range's `^` in it.
+pub fn is_tag_name(spec: &str) -> bool {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-_.!~*'()".contains(c);
+    !spec.is_empty() && !spec.starts_with('.') && spec.chars().all(plain)
+}
+
 /// The protocol a bare path stands for. A tarball is always `file:`. A directory
 /// is `link:` to pnpm, which `links_directories` says, and `file:` to npm, Yarn
 /// and Bun.
@@ -179,6 +187,24 @@ impl PlainRanges {
     }
 }
 
+/// Whose rule weighs a member that [`PlainRanges`] links against the registry:
+/// which of the two a dependency gets when both meet its range.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MemberPick {
+    /// The member, as in npm, Yarn 1 and Bun.
+    #[default]
+    Member,
+    /// pnpm 10 and earlier: the newer of the two, and the member on a tie. A
+    /// registry version that the lockfile holds for the project stays. A
+    /// `workspace:` range takes the member whatever its version.
+    Pnpm10,
+    /// pnpm 11: weighs the version in the lockfile again as well.
+    Pnpm11,
+    /// pnpm 12: as pnpm 10, but `add` takes the member without asking the
+    /// registry, and a `workspace:` range has to admit it.
+    Pnpm12,
+}
+
 /// Whether an importer's dependency on a workspace member's name gets the
 /// member, rather than the registry's package. `workspace` says the range
 /// followed the `workspace:` protocol, and `satisfies` whether the member's
@@ -211,6 +237,35 @@ pub fn workspace_alias_target(spec: &str) -> Option<&str> {
         Some(WorkspaceSpec::Alias { name, .. }) => Some(name),
         _ => None,
     }
+}
+
+/// What follows `npm:` in a specifier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NpmSpec<'a> {
+    /// `npm:<name>[@<range>]`: another package under the dependency's name.
+    Alias {
+        name: &'a str,
+        range: Option<&'a str>,
+    },
+    /// `npm:<range>`: the package the dependency is named after, as Yarn 2 and later
+    /// read and write it, and by now Bun and pnpm.
+    Range(&'a str),
+}
+
+/// Read the specifier of a dependency, an override's value or the range in its selector
+/// as [`NpmSpec`]. `None` without `npm:`.
+///
+/// `7.5.4` is a valid package name too. A range that starts with a letter (`x`, `v8`)
+/// stays a name, since such packages exist.
+pub fn parse_npm_spec(spec: &str) -> Option<NpmSpec<'_>> {
+    let spec = spec.strip_prefix("npm:")?;
+    if !spec.starts_with(|c: char| c.is_ascii_alphabetic())
+        && aube_semver::Range::parse(spec).is_some()
+    {
+        return Some(NpmSpec::Range(spec));
+    }
+    let (name, range) = split_name_spec(spec);
+    Some(NpmSpec::Alias { name, range })
 }
 
 pub fn split_name_spec(input: &str) -> (&str, Option<&str>) {
@@ -266,6 +321,26 @@ mod tests {
         assert_eq!(catalog_name("catalog:"), Some("default"));
         assert_eq!(catalog_name("catalog:old"), Some("old"));
         assert_eq!(catalog_name("cat:foo"), None);
+    }
+
+    #[test]
+    fn a_range_behind_npm_is_told_from_the_name_of_a_package() {
+        for range in ["7.5.4", "^7.5.3", "7", "7.x", ">=7 <8", "^6 || ^7", "*"] {
+            let spec = format!("npm:{range}");
+            assert_eq!(parse_npm_spec(&spec), Some(NpmSpec::Range(range)));
+        }
+        for (spec, name, range) in [
+            ("npm:tool", "tool", None),
+            ("npm:tool@^1.0.0", "tool", Some("^1.0.0")),
+            ("npm:@acme/tool", "@acme/tool", None),
+            ("npm:@acme/tool@next", "@acme/tool", Some("next")),
+            ("npm:latest", "latest", None),
+            ("npm:x", "x", None),
+            ("npm:v8", "v8", None),
+        ] {
+            assert_eq!(parse_npm_spec(spec), Some(NpmSpec::Alias { name, range }));
+        }
+        assert_eq!(parse_npm_spec("^7.5.3"), None);
     }
 
     #[test]

@@ -1,8 +1,10 @@
 use super::dep_path::{
-    dep_path_tail, parse_dep_path, peerless_dep_path, rewrite_peer_suffix, strip_patch_hash_suffix,
-    version_to_dep_path,
+    dep_path_tail, mark_patched_peers, parse_dep_path, peerless_dep_path, remove_suffix,
+    rewrite_peer_suffix, version_to_dep_path, with_patch_hash,
 };
 use super::format::to_pnpm_yaml;
+use super::project_fields::{DEPENDENCIES_META, LINK_DIRECTORY, PUBLISH_DIRECTORY};
+use crate::patch_groups::PatchResolveError;
 use crate::{
     DepType, Error, LocalSource, LockedPackage, LockfileGraph, LockfileSettings, link_from_importer,
 };
@@ -12,51 +14,37 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::Path;
 
-/// Serialized form of one `patchedDependencies:` entry. pnpm 9+ writes
+/// Serialized form of one `patchedDependencies:` entry. pnpm 9 and 10 write
 /// a `{ hash, path }` mapping (`is-odd@3.0.1:\n  hash: dcac…\n  path:
 /// patches/is-odd@3.0.1.patch`) and a frozen install compares the whole
 /// object against the resolved manifest/workspace declaration — a bare
 /// hash scalar or a hash-only object is rejected with
 /// `ERR_PNPM_LOCKFILE_CONFIG_MISMATCH`. So we emit the full object
-/// whenever we know the path. `HashOnly` is the degenerate fallback for
+/// whenever we know the path, except where the project's pnpm writes the bare
+/// hash ([`patches_record_path`](aube_util::EngineContext::patches_record_path)).
+/// `HashOnly` is the degenerate fallback for
 /// a graph parsed from a pnpm lockfile (which discards the path) and
 /// re-emitted without re-resolving the patch from disk; a real install
 /// always resolves the path first via `record_patches_on_graph`, so the
-/// `{ hash, path }` form is what ships. `PathOnly` covers a hash-less
+/// `{ hash, path }` form is what ships. A bare path is a hash-less
 /// selector (a bun.lock conversion that never computed the sha256).
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
 enum WritablePatchedDependency {
     HashAndPath { hash: String, path: String },
     HashOnly { hash: String },
-    PathOnly(String),
-}
-
-/// Stamp pnpm's `(patch_hash=<hash>)` marker onto a dep-path tail or
-/// snapshots key. pnpm places the patch identity immediately after the
-/// version, before any peer-context suffix:
-/// `1.0.0(patch_hash=<sha256>)(react@19.0.0)`. Any marker already on
-/// the value is stripped first, so a re-emit replaces a stale hash
-/// rather than preserving it, and `None` clears the marker for a
-/// package that is no longer patched.
-fn with_patch_hash(value: &str, hash: Option<&str>) -> String {
-    let bare = strip_patch_hash_suffix(value);
-    let Some(hash) = hash else {
-        return bare;
-    };
-    let suffix_at = bare.find('(').unwrap_or(bare.len());
-    format!(
-        "{}(patch_hash={hash}){}",
-        &bare[..suffix_at],
-        &bare[suffix_at..]
-    )
+    Bare(String),
 }
 
 /// The version of a catalog entry is the one the project that uses it has, and
-/// pnpm refuses a lockfile where the two differ. A path has none: it starts at the
-/// project, so the entry repeats its own specifier.
+/// pnpm refuses a lockfile where the two differ. With a registry in the key, pnpm 11
+/// leaves it out here and takes either spelling, and pnpm 12 wants it. A path has no
+/// version: it starts at the project, so the entry repeats its own specifier.
 fn version_in_catalog(pkg: &LockedPackage) -> Option<String> {
     match &pkg.local_source {
+        None if aube_util::engine_context().pnpm_reaches((12, 0, 0)) => {
+            Some(pkg.version_in_key().into_owned())
+        }
         None => Some(pkg.version.clone()),
         Some(remote @ (LocalSource::Git(_) | LocalSource::RemoteTarball(_))) => {
             Some(remote.pnpm_specifier())
@@ -72,22 +60,23 @@ fn key_name(pkg: &LockedPackage, native_pnpm_aliases: bool) -> &str {
     own.unwrap_or(&pkg.name)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::with_patch_hash;
-
-    #[test]
-    fn replaces_every_stale_patch_hash_suffix() {
-        let value = "1.0.0(patch_hash=old)(react@19)(patch_hash=duplicate)";
-        assert_eq!(
-            with_patch_hash(value, Some("current")),
-            "1.0.0(patch_hash=current)(react@19)"
-        );
-    }
-}
-
 /// Write a LockfileGraph as pnpm-lock.yaml v9 format.
 pub fn write(path: &Path, graph: &LockfileGraph, manifest: &PackageJson) -> Result<(), Error> {
+    let text = render(path, graph, manifest)?;
+    // Atomic via tempfile + persist. Crash, Ctrl+C, or AV
+    // quarantine during the write used to leave the user with a
+    // truncated pnpm-lock.yaml on disk, next install failed to
+    // parse and the user thought their lockfile was gone. See
+    // atomic_write_lockfile for full rationale.
+    crate::atomic_write_lockfile(path, text.as_bytes(), crate::LockfileKind::Pnpm)
+}
+
+/// The text [`write`] puts in the file.
+pub(crate) fn render(
+    path: &Path,
+    graph: &LockfileGraph,
+    manifest: &PackageJson,
+) -> Result<String, Error> {
     let Built { lockfile, .. } = build(path, graph, manifest)?;
     let mut yaml = to_pnpm_yaml(&lockfile).map_err(|e| Error::parse(path, e.to_string()))?;
     // The env document (pnpm 11+'s package-manager pin) belongs to the
@@ -96,13 +85,7 @@ pub fn write(path: &Path, graph: &LockfileGraph, manifest: &PackageJson) -> Resu
     if let Some(env) = super::env::preserved_env_document(path) {
         yaml = super::env::compose_with_env_document(&env, &yaml);
     }
-    // Atomic via tempfile + persist. Crash, Ctrl+C, or AV
-    // quarantine during the write used to leave the user with a
-    // truncated pnpm-lock.yaml on disk, next install failed to
-    // parse and the user thought their lockfile was gone. See
-    // atomic_write_lockfile for full rationale.
-    crate::atomic_write_lockfile(path, yaml.as_bytes(), crate::LockfileKind::Pnpm)?;
-    Ok(())
+    Ok(yaml)
 }
 
 /// Project a `LockfileGraph` onto pnpm's v9 lockfile schema without
@@ -135,10 +118,19 @@ pub(super) fn build(
     graph: &LockfileGraph,
     manifest: &PackageJson,
 ) -> Result<Built, Error> {
+    // `pnpm-lock.<branch>.yaml` under `gitBranchLockfile`.
     let native_pnpm_aliases = path
         .file_name()
         .and_then(|name| name.to_str())
-        .is_some_and(|name| name == "pnpm-lock.yaml");
+        .is_some_and(|name| name.starts_with("pnpm-lock.") && name.ends_with(".yaml"));
+    let plain = match graph.names_registries() {
+        true => None,
+        false => graph.without_registries(),
+    };
+    let (graph, plain_keys) = match &plain {
+        Some((plain, keys)) => (plain, Some(keys)),
+        None => (graph, None),
+    };
     // pnpm never records workspace members in `packages:`/`snapshots:`;
     // the consuming importer carries `version: link:<dir relative to
     // that importer>` with the manifest's `workspace:` specifier
@@ -177,66 +169,61 @@ pub(super) fn build(
     // `(patch_hash=<sha256-hex>)` suffix — on the importer's resolved
     // version, on the `snapshots:` key, and on dependents' dependency
     // tails — while the `packages:` key stays the clean `name@version`.
-    // Resolve which dep paths are patched once, up front. Selector
-    // matching is by display `name@version` (the same key the
-    // `patchedDependencies` config uses); registry packages only —
-    // pnpm's patch workflow targets registry versions, and git/file
-    // sources don't carry a comparable version selector. Entries
-    // without a recorded hash (bun.lock conversions, pnpm v8 lockfiles)
-    // get no suffix, matching the hash-less bare-path block we emit
-    // for them.
-    // The declared patch keys may be exact, a range, `*`, or a bare
-    // name; resolve each REGISTRY package's concrete `name@version` to
-    // the patch that applies (pnpm's `getPatchInfo`) so the suffix lands
-    // on the right resolved version. Groups build from the DEDUPED union
-    // of both selector maps — a key present in both would otherwise
-    // double-push into a range group and manufacture a false conflict.
-    // A recorded hash alone is enough to stamp: a graph parsed from a
-    // pnpm lockfile carries hashes with no paths (the reader drops
-    // them), and withholding the suffix on that re-emit would rewrite
-    // every patched package's identity. For all-exact keys the resolved
-    // source key equals `name@version`, so this is byte-identical to the
-    // pre-resolution lookup.
-    let patch_selectors: std::collections::BTreeSet<&str> = graph
-        .patched_dependency_hashes
-        .keys()
-        .chain(graph.patched_dependencies.keys())
-        .map(String::as_str)
-        .collect();
-    let patch_groups = crate::patch_groups::PatchGroups::build(patch_selectors.into_iter())
-        .map_err(|e| Error::PatchNonSemverRange(e.message()))?;
-    let mut patched_by_dep_path: BTreeMap<&str, &str> = BTreeMap::new();
-    for pkg in graph.packages.values() {
-        if pkg.local_source.is_some() {
-            continue;
+    // Resolve which versions are patched once, up front.
+    let hashes = crate::patch_groups::patch_hashes(graph).map_err(|e| match e {
+        PatchResolveError::InvalidRange(e) => Error::PatchNonSemverRange(e.message()),
+        PatchResolveError::Conflict(c) => Error::PatchKeyConflict {
+            message: c.message(),
+            hint: c.hint(),
+        },
+    })?;
+    // A peer suffix names an aliased package by its own name, and in a file from
+    // before that by the installed one, which can be another package's own.
+    let own_names: std::collections::BTreeSet<String> = match hashes.is_empty() {
+        true => Default::default(),
+        false => {
+            let packages = graph.packages.values();
+            packages
+                .filter(|pkg| pkg.local_source.is_none())
+                .map(|pkg| version_to_dep_path(pkg.registry_name(), &pkg.version))
+                .collect()
         }
-        // Resolve exactly the way `patch_groups::resolve_patched_by_version`
-        // does — that is the single rule the linker, graph hash, and drift
-        // check key off, and a suffix the linker won't honor is a lockfile
-        // that lies about what landed in node_modules.
-        let source_key =
-            patch_groups
-                .resolve_package(pkg)
-                .map_err(|c| Error::PatchKeyConflict {
-                    message: c.message(),
-                    hint: c.hint(),
-                })?;
-        if let Some(source_key) = source_key
-            && let Some(hash) = graph.patched_dependency_hashes.get(source_key)
-        {
-            patched_by_dep_path.insert(pkg.dep_path.as_str(), hash.as_str());
+    };
+    let mut patched_peers: BTreeMap<String, &str> = BTreeMap::new();
+    let mut patched_without_peers = std::collections::BTreeSet::new();
+    for (dep_path, hash) in &hashes {
+        let pkg = &graph.packages[*dep_path];
+        for name in [pkg.registry_name(), &pkg.name] {
+            let key = version_to_dep_path(name, dep_path_tail(dep_path, &pkg.name));
+            let version = remove_suffix(&key);
+            if name != pkg.registry_name() && own_names.contains(version) {
+                continue;
+            }
+            patched_peers.insert(version.to_string(), hash);
+            if !key.contains('(') {
+                patched_without_peers.insert(key);
+            }
         }
     }
-    // Every dep-path-shaped reference to a package flows through here, so
-    // a `(patch_hash=…)` parsed off the previous lockfile is replaced with
-    // the current hash — or dropped once the patch is gone.
+    // The graph's dep paths hold no hash: the reader takes them all out.
+    let patch_of_peer = |dep_path: &str| -> Option<&str> {
+        let version = remove_suffix(dep_path);
+        // A package with peers, spelled without them, is a peer that a cycle
+        // cut short. pnpm writes no hash there.
+        let cut_short = version == dep_path && !patched_without_peers.contains(dep_path);
+        patched_peers.get(version).copied().filter(|_| !cut_short)
+    };
     let decorate_patch_hash = |value: &str, pkg: Option<&crate::LockedPackage>| -> String {
-        match pkg {
-            Some(pkg) => with_patch_hash(
-                value,
-                patched_by_dep_path.get(pkg.dep_path.as_str()).copied(),
-            ),
-            None => value.to_string(),
+        let hash = pkg.and_then(|pkg| hashes.get(pkg.dep_path.as_str()));
+        with_patch_hash(value, hash.copied())
+    };
+    // Reads the suffix as the graph spells it, so it comes before
+    // `peer_suffix_to_spec`. Peers under `dedupePeers` carry no hash.
+    let mark_peers = |value: &str| -> String {
+        if patched_peers.is_empty() || graph.settings.dedupe_peers {
+            value.to_string()
+        } else {
+            mark_patched_peers(value, &patch_of_peer)
         }
     };
     // A peer suffix names a package from outside the registry by its own name and
@@ -295,7 +282,16 @@ pub(super) fn build(
     let mut catalog_versions = BTreeMap::new();
     let exclude_links = graph.settings.exclude_links_from_lockfile;
     for (importer_path, deps) in &graph.importers {
-        let mut importer = WritableImporter::default();
+        let field = |name: &str| {
+            let fields = graph.workspace_extra_fields.get(importer_path)?;
+            fields.get(name).filter(|_| native_pnpm_aliases).cloned()
+        };
+        let mut importer = WritableImporter {
+            dependencies_meta: field(DEPENDENCIES_META),
+            link_directory: field(LINK_DIRECTORY),
+            publish_directory: field(PUBLISH_DIRECTORY),
+            ..Default::default()
+        };
         // pnpm records a project's link to itself as a bare `link:`.
         let link_to = |dir: &str| match link_from_importer(importer_path, dir).as_str() {
             "." => "link:".to_string(),
@@ -374,7 +370,7 @@ pub(super) fn build(
                 catalog_versions.insert((catalog, dep.name.as_str()), version);
             }
             if exclude_links
-                && !super::excluded_links::is_recorded(specifier)
+                && !super::excluded_links::is_recorded(&graph.catalogs, &dep.name, specifier)
                 && (workspace_link_dir.is_some()
                     || matches!(
                         graph
@@ -390,6 +386,7 @@ pub(super) fn build(
             // Local deps render with the canonical `file:<path>` /
             // `link:<path>` specifier, not the FS-safe encoded form
             // that lives in `dep_path`.
+            let dep_path = mark_peers(&dep.dep_path);
             let mut version = if let Some(pkg) = graph.packages.get(&dep.dep_path)
                 && let Some(local) = &pkg.local_source
             {
@@ -400,14 +397,14 @@ pub(super) fn build(
                 // stay root-relative — that's pnpm's own shape.
                 match local {
                     LocalSource::Link(_) => link_to(&local.pnpm_path()),
-                    _ => named_ref(pkg, local_spelling(local, &dep.dep_path)),
+                    _ => named_ref(pkg, local_spelling(local, &dep_path)),
                 }
             } else if let Some(member_dir) = workspace_link_dir {
                 link_to(member_dir)
             } else {
                 // Registry dep: the tail may carry a `(git/tarball@hash)`
                 // peer suffix that must render as the resolved spec.
-                let tail = dep_path_tail(&dep.dep_path, &dep.name);
+                let tail = dep_path_tail(&dep_path, &dep.name);
                 let spelling = rewrite_peer_suffix(tail, &peer_suffix_to_spec);
                 match graph.packages.get(&dep.dep_path) {
                     Some(pkg) => named_ref(pkg, spelling),
@@ -425,7 +422,16 @@ pub(super) fn build(
                 version,
             };
 
+            // pnpm has a project's optional peer among its `dependencies`.
+            let is_peer =
+                importer_manifest.is_some_and(|m| m.own_optional_peer(&dep.name).is_some());
             match dep.dep_type {
+                DepType::Optional if is_peer => {
+                    importer
+                        .dependencies
+                        .get_or_insert_with(BTreeMap::new)
+                        .insert(dep.name.clone(), spec);
+                }
                 DepType::Production => {
                     importer
                         .dependencies
@@ -499,6 +505,7 @@ pub(super) fn build(
     // keys (one per peer context) collapse cleanly, and we take the last
     // writer's integrity/peer decls — they should all agree because they
     // come from the same canonical package.
+    let context = aube_util::engine_context();
     let mut packages = BTreeMap::new();
     for pkg in graph.packages.values() {
         // Local deps use the canonical specifier in their key (e.g.
@@ -527,7 +534,7 @@ pub(super) fn build(
             }
             None => {
                 if native_pnpm_aliases && let Some(real_name) = pkg.alias_of.as_deref() {
-                    version_to_dep_path(real_name, &pkg.version)
+                    version_to_dep_path(real_name, &pkg.version_in_key())
                 } else if url_keyed {
                     // Strip any peer suffix; the packages section keys the
                     // canonical form (no peer contexts), the snapshots
@@ -536,7 +543,7 @@ pub(super) fn build(
                         .unwrap_or_else(|| (pkg.name.clone(), pkg.version.clone()));
                     format!("{name}@{version}")
                 } else {
-                    version_to_dep_path(&pkg.name, &pkg.version)
+                    version_to_dep_path(&pkg.name, &pkg.version_in_key())
                 }
             }
         };
@@ -578,21 +585,38 @@ pub(super) fn build(
         // Unix and vice versa. `Path::display()` honors the host
         // separator, so it would leak `\` into the YAML.
         let is_jsr_registry_pkg = pkg.registry_name().starts_with("@jsr/");
+        // The key of a package from a named registry says where to look, so any other
+        // address is recorded, whatever it looks like.
+        let is_told_by_its_key = pkg.named_registry().map(|alias| {
+            let Some(address) = &pkg.tarball_url else {
+                return true;
+            };
+            let bare = |url: &str| url.split_once("://").map(|it| it.1.replace("%2f", "/"));
+            context.named_registries.get(alias).is_some_and(|registry| {
+                let told = registry.address_of(pkg.registry_name(), &pkg.version);
+                bare(address) == bare(&told)
+            })
+        });
         let preserve_tarball_url = graph.settings.lockfile_include_tarball_url
             || is_jsr_registry_pkg
-            // A pnpm `namedRegistries` package resolved to a non-default host:
-            // the derivable `/-/…tgz` shape would reconstruct against the wrong
-            // (default) registry, so the URL must be persisted verbatim.
-            || pkg.force_tarball_url
-            || pkg
-                .extra_meta
-                .get(crate::EXTRA_PRESERVE_TARBALL_URL)
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-            || registry_tarball_url_is_not_derivable(
-                pkg.registry_name(),
-                &pkg.version,
-                pkg.tarball_url.as_deref(),
+            || is_told_by_its_key.map_or_else(
+                || {
+                    // A pnpm `namedRegistries` package resolved to a non-default host:
+                    // the derivable `/-/…tgz` shape would reconstruct against the wrong
+                    // (default) registry, so the URL must be persisted verbatim.
+                    pkg.force_tarball_url
+                        || pkg
+                            .extra_meta
+                            .get(crate::EXTRA_PRESERVE_TARBALL_URL)
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false)
+                        || registry_tarball_url_is_not_derivable(
+                            pkg.registry_name(),
+                            &pkg.version,
+                            pkg.tarball_url.as_deref(),
+                        )
+                },
+                |is_told| !is_told,
             );
         debug_assert!(
             !is_jsr_registry_pkg || pkg.tarball_url.is_some(),
@@ -641,7 +665,7 @@ pub(super) fn build(
                 directory: None,
                 tarball: None,
                 commit: Some(g.resolved.clone()),
-                repo: Some(g.url.clone()),
+                repo: Some(pnpm_repo(&g.url)),
                 type_: Some("git".to_string()),
                 // pnpm v9 emits `path: /<sub>` (with leading `/`) on
                 // the resolution block when a git dep was installed
@@ -714,28 +738,20 @@ pub(super) fn build(
             }),
             None => None,
         };
-        // Mirror pnpm: emit `version:` alongside the resolution block
-        // for URL-keyed transitive entries so tooling that matches
-        // packages by (name, version) still has a handle on the real
-        // semver. Ordinary registry entries skip this — the key already
-        // carries the version, and adding a field would diverge from
-        // byte-for-byte pnpm output.
-        //
-        // Freshly-resolved remote tarballs (codeload hosted-git deps,
-        // pkg.pr.new, etc.) key their `packages:` entry by the URL via
-        // `specifier()`, but their internal `dep_path` is the hashed
-        // `url+<hash>` form, so `url_keyed` is false. pnpm still records
-        // the real semver in a `version:` field next to the codeload
-        // resolution (`node-expat@https://codeload…: { …, version: 2.4.3 }`),
-        // so emit it for `RemoteTarball` too — otherwise a fresh resolve
-        // drops the field and drifts from a re-read lockfile (and pnpm).
-        let write_version = match pkg.local_source {
-            Some(LocalSource::RemoteTarball(_) | LocalSource::Tarball(_)) => true,
-            // `0.0.0` stands for one that the lockfile it was read from left out.
-            Some(LocalSource::Git(_)) => pkg.version != "0.0.0",
-            _ => url_keyed,
-        }
-        .then(|| pkg.version.clone());
+        // Mirror pnpm (`shouldRecordVersion`): an entry whose key is a
+        // source rather than a version records the package's own `version:`,
+        // a directory excepted. Registry entries skip it, since the key
+        // already carries the version. A lockfile an earlier release wrote
+        // has git entries without one, and those stay as they are.
+        let write_version = if url_keyed
+            || matches!(
+                pkg.local_source,
+                Some(LocalSource::Git(_) | LocalSource::RemoteTarball(_) | LocalSource::Tarball(_))
+            ) {
+            pkg.recorded_version().map(str::to_string)
+        } else {
+            None
+        };
         packages.insert(
             canonical,
             WritablePackageInfo {
@@ -866,6 +882,7 @@ pub(super) fn build(
                         let key = crate::shared_local_dep_path(&name, &value)?;
                         graph.packages.get(&key)
                     });
+                let value = mark_peers(&value);
                 let spelling = match target.and_then(|target| target.local_source.as_ref()) {
                     // A `link:` path is relative to the lockfile directory on every
                     // parent, where pnpm links it from. It has no `packages:` entry.
@@ -892,17 +909,18 @@ pub(super) fn build(
         // pnpm has no resolution shape for generated packages.
         // Other local deps use the canonical specifier key so pnpm's
         // parser lines them up with the packages entry above.
+        let marked = mark_peers(dep_path);
         let mut key = match pkg.local_source.as_ref() {
             Some(LocalSource::Link(_)) | Some(LocalSource::Exec(_)) => continue,
             Some(local) => {
                 let name = key_name(pkg, native_pnpm_aliases);
-                format!("{name}@{}", local_spelling(local, dep_path))
+                format!("{name}@{}", local_spelling(local, &marked))
             }
             None => {
                 // Registry snapshot key whose `(git/tarball@hash)` peer
                 // suffix must render as the resolved spec to match pnpm
                 // (`request-promise-core@1.1.4(request@https://…)`).
-                let key = rewrite_peer_suffix(dep_path, &peer_suffix_to_spec);
+                let key = rewrite_peer_suffix(&marked, &peer_suffix_to_spec);
                 let name = key_name(pkg, native_pnpm_aliases);
                 if name == pkg.name {
                     key
@@ -912,7 +930,17 @@ pub(super) fn build(
             }
         };
         key = decorate_patch_hash(&key, Some(pkg));
-        snapshot_keys.insert(key.clone(), dep_path.clone());
+        // pnpm writes the version of every package whose key has a colon, also where only
+        // a peer brings it.
+        if pkg.local_source.is_none()
+            && pkg.named_registry().is_none()
+            && key.contains(':')
+            && let Some(package) = packages.get_mut(remove_suffix(&key))
+        {
+            package.version = Some(pkg.version.clone());
+        }
+        let graph_key = plain_keys.and_then(|keys| keys.get(dep_path));
+        snapshot_keys.insert(key.clone(), graph_key.unwrap_or(dep_path).clone());
         let pkg_deps = rewrite_local_deps(pkg.dependencies.clone());
         let pkg_opt_deps = rewrite_local_deps(pkg.optional_dependencies.clone());
         snapshots.insert(
@@ -1028,7 +1056,7 @@ pub(super) fn build(
                     .collect(),
             )
         },
-        // pnpm 9+ records each patch as a `{ hash, path }` object, and a
+        // pnpm 9 and 10 record each patch as a `{ hash, path }` object, and a
         // frozen install rejects any other shape (a bare hash scalar or a
         // hash-only object) with `ERR_PNPM_LOCKFILE_CONFIG_MISMATCH`. We
         // emit the full object whenever both are known — a real install
@@ -1046,6 +1074,7 @@ pub(super) fn build(
                 .keys()
                 .chain(graph.patched_dependency_hashes.keys())
                 .collect();
+            let records_path = aube_util::engine_context().patches_record_path;
             if selectors.is_empty() {
                 None
             } else {
@@ -1056,6 +1085,9 @@ pub(super) fn build(
                             let hash = graph.patched_dependency_hashes.get(selector);
                             let path = graph.patched_dependencies.get(selector);
                             let entry = match (hash, path) {
+                                (Some(hash), _) if !records_path => {
+                                    WritablePatchedDependency::Bare(hash.clone())
+                                }
                                 (Some(hash), Some(path)) => {
                                     WritablePatchedDependency::HashAndPath {
                                         hash: hash.clone(),
@@ -1065,9 +1097,7 @@ pub(super) fn build(
                                 (Some(hash), None) => {
                                     WritablePatchedDependency::HashOnly { hash: hash.clone() }
                                 }
-                                (None, Some(path)) => {
-                                    WritablePatchedDependency::PathOnly(path.clone())
-                                }
+                                (None, Some(path)) => WritablePatchedDependency::Bare(path.clone()),
                                 // Selector came from the union of both maps;
                                 // it must appear in at least one.
                                 (None, None) => unreachable!(
@@ -1090,6 +1120,17 @@ pub(super) fn build(
         lockfile,
         snapshot_keys,
     })
+}
+
+/// The `repo:` of a git package. pnpm goes through hosted-git-info for the
+/// hosts it knows, which spells an SSH clone `git@host:owner/repo.git`. An
+/// install takes only the host and path from it
+/// ([`git_remote_urls`](crate::git_remote_urls)).
+fn pnpm_repo(url: &str) -> String {
+    match crate::parse_hosted_git(url) {
+        Some(hosted) if url.starts_with("ssh://") => hosted.scp_url(),
+        _ => url.to_string(),
+    }
 }
 
 fn registry_tarball_url_is_not_derivable(
@@ -1259,9 +1300,15 @@ struct WritableImporter {
     #[serde(skip_serializing_if = "Option::is_none")]
     dependencies: Option<BTreeMap<String, WritableDepSpec>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    dependencies_meta: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     dev_dependencies: Option<BTreeMap<String, WritableDepSpec>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    link_directory: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     optional_dependencies: Option<BTreeMap<String, WritableDepSpec>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    publish_directory: Option<serde_json::Value>,
     /// Optionals the resolver intentionally skipped on this importer's
     /// platform — round-tripped so drift detection can distinguish
     /// "previously skipped" from "newly added". Aube-specific extension

@@ -934,10 +934,7 @@ const ENGINES_NODE_SOURCE: &str = "package.json#engines.node";
 fn project_manifest(cwd: &Path) -> Option<serde_json::Value> {
     let project = crate::workspace::detect::detect_project(cwd)?;
     match &project.workspace_root {
-        Some(ws) if *ws != project.root => {
-            let content = fs::read_to_string(ws.join("package.json")).ok()?;
-            serde_json::from_str(crate::strip_utf8_bom(&content)).ok()
-        }
+        Some(ws) if *ws != project.root => crate::package_json::load(ws.join("package.json")).ok(),
         _ => Some(project.manifest),
     }
 }
@@ -1866,17 +1863,21 @@ fn run_node_executable_command(
         stderr: stderr.trim().to_string(),
     };
 
-    let mut shell = if cfg!(windows) {
+    #[cfg(windows)]
+    let mut shell = {
+        use std::os::windows::process::CommandExt;
         let mut c = Command::new("cmd");
-        c.arg("/C");
+        // `cmd` reads the line as it is written. `/s` takes off the outer quotes only.
+        c.raw_arg(format!("/s /c \"{command}\""));
         c
-    } else {
+    };
+    #[cfg(not(windows))]
+    let mut shell = {
         let mut c = Command::new("sh");
-        c.arg("-c");
+        c.arg("-c").arg(command);
         c
     };
     let output = shell
-        .arg(command)
         .current_dir(&setting.cwd)
         .env("PATH", node_executable_command_path())
         .output()

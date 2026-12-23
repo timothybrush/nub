@@ -1,4 +1,6 @@
-use crate::{GitSource, LocalSource, RemoteTarballSource, ResolutionSettings};
+use crate::{
+    GitSource, LocalSource, LockedPackage, PeerDepMeta, RemoteTarballSource, ResolutionSettings,
+};
 use aube_manifest::BundledDependencies;
 use aube_util::overrides::OverrideMap;
 use aube_util::pkg::PlainRanges;
@@ -113,8 +115,10 @@ pub(super) fn parse_raw_lockfile_serde(
         .enumerate()
         .take(MAX_DOCUMENTS)
     {
-        match RawPnpmLockfile::deserialize(doc) {
-            Ok(raw) => {
+        match Option::<RawPnpmLockfile>::deserialize(doc) {
+            // An empty document, as behind a last `---`.
+            Ok(None) => {}
+            Ok(Some(raw)) => {
                 let score = project_lockfile_score(&raw);
                 best = match best {
                     Some((prev, _)) if prev >= score => best,
@@ -333,12 +337,15 @@ pub(super) fn link_workspace_packages(plain_ranges: PlainRanges) -> Value {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct RawImporter {
     pub(super) dependencies: Option<BTreeMap<String, RawDepSpec>>,
+    pub(super) dependencies_meta: Option<Value>,
     pub(super) dev_dependencies: Option<BTreeMap<String, RawDepSpec>>,
+    pub(super) link_directory: Option<Value>,
     pub(super) optional_dependencies: Option<BTreeMap<String, RawDepSpec>>,
+    pub(super) publish_directory: Option<Value>,
     pub(super) skipped_optional_dependencies: Option<BTreeMap<String, RawDepSpec>>,
 }
 
@@ -395,15 +402,67 @@ pub(super) struct RawPackageInfo {
 }
 
 impl RawPackageInfo {
-    /// The dependencies this package ships inside its own tarball. Lockfiles
-    /// written before Nub put the list where pnpm does have it on the snapshot.
-    pub(super) fn bundled(info: Option<&Self>, snapshot: Option<&RawSnapshot>) -> Vec<String> {
-        match info.and_then(|info| info.bundled_dependencies.as_ref()) {
+    /// Everything a package's `packages:` and `snapshots:` entries record
+    /// about it besides its key, source and dependencies. Importer-declared
+    /// git / tarball / `file:` packages and snapshot-keyed ones are built in
+    /// two places, and both start from this.
+    pub(super) fn recorded(info: Option<&Self>, snapshot: Option<&RawSnapshot>) -> LockedPackage {
+        // Lockfiles written before Nub put the list where pnpm does have it
+        // on the snapshot.
+        let bundled_dependencies = match info.and_then(|i| i.bundled_dependencies.as_ref()) {
             Some(BundledDependencies::List(names)) => names.clone(),
             _ => snapshot
                 .and_then(|snapshot| snapshot.bundled_dependencies.clone())
                 .unwrap_or_default(),
+        };
+        let mut recorded = LockedPackage {
+            bundled_dependencies,
+            optional: snapshot.and_then(|s| s.optional).unwrap_or(false),
+            transitive_peer_dependencies: snapshot
+                .and_then(|s| s.transitive_peer_dependencies.clone())
+                .unwrap_or_default(),
+            ..Default::default()
+        };
+        let Some(info) = info else {
+            return recorded;
+        };
+        recorded.peer_dependencies = info.peer_dependencies.clone().unwrap_or_default();
+        recorded.peer_dependencies_meta = info
+            .peer_dependencies_meta
+            .iter()
+            .flatten()
+            .map(|(name, meta)| {
+                let optional = meta.optional;
+                (name.clone(), PeerDepMeta { optional })
+            })
+            .collect();
+        recorded.os = info.os.iter().cloned().collect();
+        recorded.cpu = info.cpu.iter().cloned().collect();
+        recorded.libc = info.libc.iter().cloned().collect();
+        recorded.engines = info.engines.clone();
+        // pnpm's lockfile only stores `hasBin: true/false` (no paths);
+        // reconstruct an opaque single-entry map on parse so
+        // `!bin.is_empty()` stays equivalent to `hasBin`, then let
+        // downstream writers fill in real paths when they have them.
+        // The map key + value are placeholders — writers that care
+        // about bin names (bun) read from richer sources.
+        if info.has_bin {
+            recorded.bin.insert(String::new(), String::new());
         }
+        // Aube-specific extension (see `WritablePackageInfo::alias_of`)
+        // — ordinary pnpm lockfiles never carry it, so this stays
+        // `None` on pnpm-authored input and round-trips the resolver-
+        // emitted value for aliased packages.
+        recorded.alias_of = info.alias_of.clone();
+        // pnpm records a registry `deprecated:` reason on package
+        // entries; stash it on the generic meta map so the writer can
+        // re-emit it (matching how bun round-trips the same field).
+        if let Some(reason) = &info.deprecated {
+            recorded
+                .extra_meta
+                .insert("deprecated".to_string(), reason.clone().into());
+        }
+        recorded
     }
 }
 

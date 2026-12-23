@@ -1430,8 +1430,9 @@ fn a_command_line_only_v8_flag_is_refused_by_naming_the_field_that_takes_it() {
 
 /// `nodeOptions` and `scriptShell` in a pnpm project's workspace yaml reach a
 /// member's scripts, above `.npmrc`; in any other project the file isn't read.
-/// pnpm 11 has no other file for them, and pnpm 10 takes both from `.npmrc` too.
-/// A shell given as a path starts at the yaml, wherever the script runs.
+/// What it leaves out pnpm 11 takes from the user's `config.yaml`, and pnpm 10
+/// from `.npmrc`. A shell given as a path starts at the workspace yaml, wherever
+/// the script runs.
 #[cfg(unix)]
 #[test]
 fn a_pnpm_project_takes_script_settings_from_its_workspace_yaml() {
@@ -1466,6 +1467,7 @@ fn a_pnpm_project_takes_script_settings_from_its_workspace_yaml() {
             .current_dir(&member)
             .args(["run", "show"])
             .env("npm_config_script_shell", script_shell)
+            .env("XDG_CONFIG_HOME", root.join("config"))
             .stdin(Stdio::null())
             .output()
             .unwrap();
@@ -1526,6 +1528,29 @@ fn a_pnpm_project_takes_script_settings_from_its_workspace_yaml() {
         assert_eq!(shown.starts_with("[custom]"), read, "{pin}: {shown}");
         assert_eq!(shown.contains("--stack-size=1000"), read, "{pin}: {shown}");
     }
+
+    std::fs::remove_file(root.join(".npmrc")).unwrap();
+    std::fs::create_dir_all(root.join("config/pnpm")).unwrap();
+    let user = format!(
+        "nodeOptions: --stack-size=900\nscriptShell: {}\n",
+        shell.display()
+    );
+    std::fs::write(root.join("config/pnpm/config.yaml"), user).unwrap();
+    for (pin, read) in [
+        ("pnpm@11.29.1", true),
+        ("pnpm@10.34.10", false),
+        ("npm@11.0.0", false),
+    ] {
+        let shown = show(&format!(r#","packageManager":"{pin}""#));
+        assert_eq!(shown.starts_with("[custom]"), read, "{pin}: {shown}");
+        assert_eq!(shown.contains("--stack-size=900"), read, "{pin}: {shown}");
+    }
+    std::fs::write(&yaml, "packages: [packages/*]\nscriptShell: /bin/sh\n").unwrap();
+    let shown = show(r#","packageManager":"pnpm@11.29.1""#);
+    assert!(
+        shown.starts_with("[]"),
+        "the project's own file wins: {shown}"
+    );
 }
 
 /// A script gets the registry an install of its own project uses, so a file that
@@ -2146,6 +2171,32 @@ impl NodeExecutableFixture {
             format!("$(printf %s '{text}')")
         }
     }
+}
+
+/// A tool's folder can have a space in its name, so `cmd` has to get the quotes in the
+/// command as they are written.
+#[cfg(windows)]
+#[test]
+fn node_executable_command_can_quote_a_program_and_an_argument() {
+    let fixture = NodeExecutableFixture::new();
+    let tool = fixture.project.join("my tools").join("which.cmd");
+    std::fs::create_dir_all(tool.parent().unwrap()).unwrap();
+    // `%~1` is the first argument without its quotes.
+    std::fs::write(
+        &tool,
+        format!("@if \"%~1\"==\"a b\" echo {}\r\n", fixture.node),
+    )
+    .unwrap();
+
+    fixture.write_config(&format!("$(\"{}\" \"a b\")", tool.display()));
+    let output = fixture.which();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        fixture.node,
+        "{stderr}"
+    );
 }
 
 /// Both spellings of the field select the binary, and the resolution is reported

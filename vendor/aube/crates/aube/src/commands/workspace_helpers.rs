@@ -58,15 +58,16 @@ pub(crate) fn collect_dep_closure(
     filter: DepFilter,
     no_optional: bool,
 ) -> std::collections::BTreeMap<String, &aube_lockfile::LockedPackage> {
-    let roots = graph
-        .importers
-        .values()
-        .flatten()
-        .filter(|d| filter.keeps(d.dep_type))
-        .filter(|d| !(no_optional && matches!(d.dep_type, aube_lockfile::DepType::Optional)))
-        .map(|d| d.dep_path.clone())
-        .collect();
-    dep_closure_from(graph, roots, no_optional)
+    let wanted = move |section| {
+        filter.wants(section) && !(no_optional && section == aube_lockfile::DepType::Optional)
+    };
+    let roots = graph.importers.iter().flat_map(|(importer, deps)| {
+        let kept = deps
+            .iter()
+            .filter(move |dep| graph.is_in_sections(importer, dep, wanted));
+        kept.map(|dep| dep.dep_path.clone())
+    });
+    dep_closure_from(graph, roots.collect(), no_optional)
 }
 
 /// The transitive dep-path closure reachable from the dep paths in `stack`.
@@ -192,8 +193,11 @@ pub(crate) fn record_tarball_urls(
 ) {
     graph.settings.lockfile_include_tarball_url = true;
     for pkg in graph.packages.values_mut() {
-        if pkg.local_source.is_none() && pkg.tarball_url.is_none() {
-            pkg.tarball_url = Some(client.tarball_url(pkg.registry_name(), &pkg.version));
+        if pkg.local_source.is_none()
+            && pkg.tarball_url.is_none()
+            && let Ok(package) = super::locked_package(client, pkg)
+        {
+            pkg.tarball_url = Some(client.tarball_url(&package, &pkg.version));
         }
     }
 }
@@ -221,9 +225,15 @@ pub(crate) fn write_and_log_lockfile(
     let persist_times = resolution_mode_for_cwd(cwd) == aube_resolver::ResolutionMode::TimeBased;
     let include_tarball_url =
         super::with_settings_ctx(cwd, aube_settings::resolved::lockfile_include_tarball_url);
+    // Preserve the project's resolved lockfile format — the existing
+    // lockfile's, or the `package.json`-declared package manager's on
+    // a fresh project; fall back to the configured
+    // `defaultLockfileFormat` (aube-lock.yaml unless overridden) only
+    // when neither pins one.
+    let kind = super::lockfile_kind_for_write(cwd)?;
     let graph = &{
         let mut g = graph.clone();
-        crate::patches::record_patches_on_graph(cwd, &mut g)?;
+        crate::patches::record_patches_on_graph(cwd, &mut g, kind)?;
         if include_tarball_url {
             record_tarball_urls(&super::make_client(cwd), &mut g);
         }
@@ -233,14 +243,8 @@ pub(crate) fn write_and_log_lockfile(
         super::install::link_workspace_projects(cwd, &mut g)?;
         g
     };
-    // Preserve the project's resolved lockfile format — the existing
-    // lockfile's, or the `package.json`-declared package manager's on
-    // a fresh project; fall back to the configured
-    // `defaultLockfileFormat` (aube-lock.yaml unless overridden) only
-    // when neither pins one.
-    let kind = super::lockfile_kind_for_write(cwd)?;
     let written_path = aube_lockfile::write_lockfile_as(cwd, graph, manifest, kind)
-        .into_diagnostic()
+        .map_err(miette::Report::new)
         .wrap_err("failed to write lockfile")?;
     eprintln!(
         "Wrote {}",

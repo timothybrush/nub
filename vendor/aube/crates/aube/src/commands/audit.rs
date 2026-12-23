@@ -16,9 +16,9 @@
 
 use super::DepFilter;
 use super::specifier;
-use aube_registry::Packument;
 use aube_registry::client::RegistryClient;
 use aube_registry::config::normalize_registry_url_pub;
+use aube_registry::{Packument, RegistryPackage};
 use aube_util::overrides::{self, Above, Blocks, OverrideMap, OverrideSelection};
 use miette::{Context, IntoDiagnostic, miette};
 use node_semver::Version;
@@ -210,15 +210,8 @@ pub async fn run(args: AuditArgs) -> miette::Result<Option<i32>> {
         Ok(v) => v,
         Err(e) => {
             if args.ignore_registry_errors {
-                // Old code here printed "No known vulnerabilities
-                // found" and exited 0. That is a false negative. User
-                // passed --ignore-registry-errors to keep CI green
-                // when offline, but silently claiming clean audit can
-                // mask real CVEs. If the registry was down on a scan
-                // day, whole pipeline would ship vuln'd code with a
-                // "passed" audit step. Now: report degraded status,
-                // exit non-zero. CI fails loudly. JSON consumers
-                // check `status` field.
+                // Success, as in pnpm, but never as a clean audit: the output
+                // says that the advisories are unknown.
                 eprintln!("warn: advisory fetch failed: {e}");
                 if args.json {
                     // Build the JSON via serde_json so the error
@@ -239,10 +232,7 @@ pub async fn run(args: AuditArgs) -> miette::Result<Option<i32>> {
                         "audit degraded: advisory fetch failed, vulnerability status unknown"
                     );
                 }
-                // Degraded status exits 2. Return the code for the binary's
-                // single `std::process::exit` rather than terminating here,
-                // keeping the command embed-safe.
-                return Ok(Some(2));
+                return Ok(None);
             }
             return Err(miette!("advisory fetch failed: {e}"));
         }
@@ -329,9 +319,6 @@ pub async fn run(args: AuditArgs) -> miette::Result<Option<i32>> {
                     return Ok(None);
                 }
                 render_fix_remaining(&selected, &remaining);
-                eprintln!(
-                    "\nnpm refuses an override of a package that package.json depends on. The ranges that ask for these have to change."
-                );
                 return Ok(Some(1));
             }
         }
@@ -529,6 +516,16 @@ fn filter_ignored_ids(v: &serde_json::Value, ignore: &[String]) -> serde_json::V
     Value::Object(out)
 }
 
+/// An advisory's `GHSA-…` ID. npm's registry gives it in the advisory's link
+/// and in no field of its own.
+fn github_advisory_id(adv: &serde_json::Value) -> Option<&str> {
+    let field = |name| adv.get(name).and_then(|v| v.as_str());
+    field("github_advisory_id").or_else(|| {
+        let (_, id) = field("url")?.rsplit_once('/')?;
+        id.get(..5)?.eq_ignore_ascii_case("GHSA-").then_some(id)
+    })
+}
+
 fn advisory_matches_ignore(adv: &serde_json::Value, needles: &BTreeSet<String>) -> bool {
     if let Some(id) = adv.get("id") {
         let id_str = match id {
@@ -540,7 +537,7 @@ fn advisory_matches_ignore(adv: &serde_json::Value, needles: &BTreeSet<String>) 
             return true;
         }
     }
-    if let Some(ghsa) = adv.get("github_advisory_id").and_then(|v| v.as_str())
+    if let Some(ghsa) = github_advisory_id(adv)
         && needles.contains(&ghsa.to_ascii_lowercase())
     {
         return true;
@@ -597,7 +594,10 @@ async fn filter_unfixable(
             out.insert(name.clone(), Value::Array(arr.clone()));
             continue;
         }
-        let packument = match client.fetch_packument_cached(name, &cache_dir).await {
+        let packument = match client
+            .fetch_packument_cached(&RegistryPackage::configured(name), &cache_dir)
+            .await
+        {
             Ok(p) => p,
             Err(e) => {
                 tracing::warn!(
@@ -647,7 +647,9 @@ fn is_local_folder(pkg: &aube_lockfile::LockedPackage) -> bool {
 }
 
 /// Write overrides that force a patched version, and return the advisories left
-/// that only `package.json` can fix.
+/// where one that would do it can't be used: npm refuses it, or it would lower
+/// another copy. As in pnpm a package without a patched version is no failure of
+/// its own.
 async fn write_fix_overrides(
     cwd: &std::path::Path,
     manifest: &aube_manifest::PackageJson,
@@ -664,12 +666,15 @@ async fn write_fix_overrides(
     let kind = aube_lockfile::detect_existing_lockfile_kind(cwd);
     let by_line = !matches!(kind, Some(Bun | Yarn | YarnBerry));
     let is_npm = matches!(kind, Some(Npm | NpmShrinkwrap));
+    let audited = audited_closure(graph, filter, no_optional);
     let mut fixes = OverrideMap::new();
     let mut patched = 0;
     let mut declared = Vec::new();
+    let mut unpatched = Vec::new();
+    let mut left = Vec::new();
     for (name, ranges) in vulnerable_ranges_by_name(rows) {
         let packument = client
-            .fetch_packument_cached(&name, &cache_dir)
+            .fetch_packument_cached(&RegistryPackage::configured(&name), &cache_dir)
             .await
             .map_err(|e| miette!("failed to fetch packument for {name}: {e}"))?;
         let installed: Vec<_> = graph
@@ -681,6 +686,7 @@ async fn write_fix_overrides(
         let mut found = fixes_by_selector(&name, &packument, &ranges, &installed, by_line);
         if found.is_empty() {
             eprintln!("warn: no patched version found for {name}");
+            unpatched.push(name);
             continue;
         }
         if is_npm && overrides_declared_dependency(manifest, &name, &found) {
@@ -692,11 +698,27 @@ async fn write_fix_overrides(
         };
         if found.values().any(lowers) {
             let requests = requests_for(&name, graph, client, &cache_dir).await;
-            for (selector, fix, version) in drop_lowering(&name, &mut found, &requests) {
+            let dropped = drop_lowering(&name, &mut found, &requests);
+            for (selector, fix, version) in &dropped {
                 eprintln!(
                     "warn: {name} is not fixed: `{selector}: {fix}` would also replace {version}"
                 );
             }
+            let stays = |pkg: &&aube_lockfile::LockedPackage| {
+                let Ok(version) = Version::parse(&pkg.version) else {
+                    return false;
+                };
+                let of_line = format!("{name}@{}", line(&version));
+                let mut selectors = dropped.iter().map(|(selector, ..)| selector);
+                pkg.registry_name() == name
+                    && selectors.any(|selector| *selector == name || *selector == of_line)
+            };
+            let staying: Vec<_> = audited.values().copied().filter(stays).collect();
+            left.extend(rows.iter().filter(|row| {
+                let range = std::slice::from_ref(&row.vulnerable_versions);
+                let mut staying = staying.iter();
+                row.name == name && staying.any(|pkg| version_is_vulnerable(&pkg.version, range))
+            }));
         }
         patched += usize::from(!found.is_empty());
         fixes.extend(found);
@@ -716,16 +738,29 @@ async fn write_fix_overrides(
     } else if declared.is_empty() {
         eprintln!("No audit fixes available.");
     }
-    if declared.is_empty() {
-        return Ok(Vec::new());
+    let named = |names: &[String]| -> Vec<Row> {
+        let named = rows.iter().filter(|row| names.contains(&row.name));
+        named.cloned().collect()
+    };
+    let mut remaining: Vec<Row> = left.into_iter().cloned().collect();
+    if !declared.is_empty() {
+        let rows = named(&declared);
+        // npm raises what `package.json` pins only with `--force`.
+        let pinned =
+            write_fix_lockfile_update(cwd, manifest, graph, filter, no_optional, &rows, false)
+                .await?;
+        let names: BTreeSet<_> = pinned.iter().map(|row| &row.name).collect();
+        for name in names {
+            eprintln!(
+                "warn: {name} is not fixed: npm refuses an override of what package.json depends on, so the range there has to change"
+            );
+        }
+        remaining.extend(pinned);
     }
-    let rows: Vec<Row> = rows
-        .iter()
-        .filter(|row| declared.contains(&row.name))
-        .cloned()
-        .collect();
-    // npm raises what `package.json` pins only with `--force`.
-    write_fix_lockfile_update(cwd, manifest, graph, filter, no_optional, &rows, false).await
+    if !remaining.is_empty() {
+        remaining.extend(named(&unpatched));
+    }
+    Ok(remaining)
 }
 
 /// Whether one of `fixes` changes what npm's root project itself asks of `name`.
@@ -777,7 +812,7 @@ async fn requests_for(
     }
     for pkg in graph.packages.values() {
         // A peer takes the version its surroundings have.
-        if pkg.peer_dependencies.contains_key(name) {
+        if !pkg.is_own_dependency(name) {
             continue;
         }
         let edge = pkg.dependencies.get(name);
@@ -789,9 +824,12 @@ async fn requests_for(
         };
         let mut range = pkg.declared_dependencies.get(name).cloned();
         // A pnpm lockfile records no ranges of packages.
-        if range.is_none() && pkg.local_source.is_none() {
+        if range.is_none()
+            && pkg.local_source.is_none()
+            && let Ok(package) = super::locked_package(client, pkg)
+        {
             range = client
-                .fetch_packument_cached(pkg.registry_name(), cache_dir)
+                .fetch_packument_cached(&package, cache_dir)
                 .await
                 .ok()
                 .and_then(|packument| {
@@ -856,7 +894,7 @@ async fn write_fix_lockfile_update(
     let mut projects = vec![(".".to_string(), manifest.clone())];
     if graph.importers.len() > 1 {
         let members = aube_workspace::find_workspace_packages(cwd)
-            .into_diagnostic()
+            .map_err(miette::Report::new)
             .wrap_err("failed to discover workspace packages")?;
         projects.extend(super::member_manifests(cwd, &members)?.0);
     }
@@ -879,16 +917,27 @@ async fn write_fix_lockfile_update(
     }
     let workspace_catalogs = super::load_workspace_catalogs(cwd)?;
     let kind = super::lockfile_kind_for_write(cwd)?;
-    let mut resolver =
-        super::build_resolver(&root, &root_manifest, workspace_catalogs, None, kind)?
-            .with_project_root(cwd.to_path_buf())
-            .with_workspace_member_importers(project_paths)
-            .with_vulnerable_ranges(vulnerable_ranges.clone());
+    let resolver = super::build_resolver(&root, &root_manifest, workspace_catalogs, None, kind)?
+        .with_project_root(cwd.to_path_buf())
+        .with_workspace_member_importers(project_paths)
+        .with_vulnerable_ranges(vulnerable_ranges.clone());
+    let pnpmfile_flags = crate::pnpmfile::PnpmfileFlags::default();
+    let (mut resolver, hooks) = super::ResolveHooks::attach(
+        resolver,
+        &root,
+        &pnpmfile_flags,
+        Some(graph),
+        &root_manifest,
+    )
+    .await?;
     let mut new_graph = resolver
         .resolve_workspace(&resolved, Some(graph), &project_versions)
         .await
         .map_err(miette::Report::new)
         .wrap_err("failed to resolve audit fixes")?;
+    hooks
+        .finish(resolver, &root, &root_manifest, &mut new_graph)
+        .await?;
 
     let after = resolved_versions_by_name(&new_graph, filter, no_optional, &vulnerable_names);
     let remaining: Vec<Row> = rows
@@ -930,7 +979,7 @@ async fn write_fix_lockfile_update(
         } else {
             &root_manifest
         },
-        &Default::default(),
+        &pnpmfile_flags,
     )
     .await?;
     super::write_and_log_lockfile(cwd, &new_graph, output_manifest)?;
@@ -1717,11 +1766,9 @@ mod tests {
                 {
                     "id": 1405,
                     "severity": "low",
-                    "github_advisory_id": "GHSA-yyyy-cccc-dddd",
-                    "cves": [],
                     "title": "b",
                     "vulnerable_versions": "<2.0.0",
-                    "url": "https://example.test/b"
+                    "url": "https://github.com/advisories/GHSA-yyyy-cccc-dddd"
                 }
             ],
             "pkg-b": [{

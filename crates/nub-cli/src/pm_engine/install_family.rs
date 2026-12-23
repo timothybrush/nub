@@ -66,10 +66,6 @@
 //!   engine entry.) Approximations vs upstream: no project-file lock during
 //!   the write (`take_project_lock` is crate-private; the write itself is
 //!   atomic), and the manifest root is a bounded package.json walk-up.
-//! - **`update --depth` is intercepted** (cleared before dispatch, nub-side
-//!   warning emitted): the engine's own warning names aube and
-//!   `aube-lock.yaml` via a raw `eprintln!` the presentation layer can't
-//!   reach.
 //! - **`dlx` with no command / leading `--help`** renders nub-side help: the
 //!   engine's internal help path prints aube's own CLI help (the trailing
 //!   var-arg swallows `--help` before the parser can settle it).
@@ -81,12 +77,6 @@
 //!   exactly there: no child processes and no progress UI. `approve-builds`
 //!   is not captured: it runs build scripts in-process (see
 //!   `run_approve_builds`).
-//! - **`patch` defaults its edit dir at the nub layer** (`nub-patch-…`
-//!   under the system tmpdir): unlike `dlx`'s never-printed scratch dir,
-//!   the engine's `aube-patch-…` fallback path is *printed* in the success
-//!   message, and the rewrite policy preserves on-disk names — so nub names
-//!   the directory itself instead of letting an engine-branded path become
-//!   user-facing output. An explicit `--edit-dir` is honored unchanged.
 //!
 //! # KNOWN GAPS / residuals (documented, deliberate)
 //!
@@ -117,9 +107,9 @@
 //!   edit parent is on-disk temp state, never printed.
 //!
 //! KNOWN APPROXIMATIONS (install/ci, from slice 2):
-//! - (resolved) `preferFrozenLockfile` from `.npmrc` / workspace yaml is now
-//!   consulted when defaulting the frozen mode, through the fork's
-//!   `install::resolve_prefer_frozen_lockfile` seam (`FileSources` is still
+//! - (resolved) `frozenLockfile` and `preferFrozenLockfile` from `.npmrc` /
+//!   workspace yaml are consulted when defaulting the frozen mode, through the
+//!   `install::resolve_configured_frozen` seam (`FileSources` is still
 //!   crate-private; the seam builds the `ResolveCtx` engine-side). An unset
 //!   project still falls back to aube's env-aware default (CI ⇒ frozen, else
 //!   prefer-frozen), so only a project that sets the key changes behavior.
@@ -131,13 +121,15 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use anyhow::Result;
-use aube::commands::install::{DepSelection, FrozenMode, InstallArgs, InstallOptions};
+use aube::commands::install::{
+    DepSelection, FrozenMode, FrozenOverride, InstallArgs, InstallOptions,
+};
 use aube_lockfile::LockfileKind;
 use aube_workspace::selector::EffectiveFilter;
 use miette::{IntoDiagnostic as _, WrapErr as _, miette};
 
 use super::publish_family::{Parsed, separate_value_flags, verb_cli};
-use super::{EngineSession, VerbSpec, present, stub_error};
+use super::{EngineSession, VerbSpec, present, stub_error, use_align};
 
 /// Dispatcher for the family's registry verbs. `install`/`ci` never arrive
 /// here — they are native verbs in cli.rs dispatching to [`run_install`] /
@@ -625,7 +617,7 @@ fn session_for(global: bool, dir: Option<&Path>) -> Result<EngineSession> {
 /// session was detached and built none of it.
 fn record_engine(session: &EngineSession, code: i32) {
     if !session.detached {
-        crate::install_engine::record(&session.cwd, code);
+        crate::install_engine::record(&session.root, code);
     }
 }
 
@@ -638,7 +630,7 @@ fn persist_release_age(
     output: &super::output::OutputFlags,
 ) {
     if !session.detached {
-        super::min_release_age::persist(&session.cwd, success, output);
+        super::min_release_age::persist(&session.root, success, output);
     }
 }
 
@@ -709,27 +701,20 @@ fn run_remove(typed: &str, args: &[String]) -> Result<i32> {
             &yarn_remedy("remove", &verb.packages),
         ));
     }
+    super::min_release_age::arm();
     let exit = finish_tree_quieted(&globals.output, &session, async {
         aube::commands::remove::run(verb, globals.effective_filter())
             .await
             .map(|()| None)
     });
+    persist_release_age(&session, exit.tree_code() == 0, &globals.output);
     stamp_if_virgin(&session, exit.tree_code());
     record_engine(&session, exit.tree_code());
     Ok(exit.code)
 }
 
 fn run_update(typed: &str, args: &[String]) -> Result<i32> {
-    let (globals, mut verb) = parse_or_return!(UpdateCli, typed, args);
-    // Intercept `--depth` (engine parity no-op): the engine's own warning
-    // names aube + aube-lock.yaml via a raw eprintln the rewrite can't
-    // reach. Same semantics, nub's wording.
-    if let Some(depth) = verb.depth.take() {
-        present::warn(&format!(
-            "warn: --depth {depth} is ignored; nub only refreshes direct deps. \
-             For a full refresh, delete the lockfile and run `nub install`."
-        ));
-    }
+    let (globals, verb) = parse_or_return!(UpdateCli, typed, args);
     // Same ordering requirement as `run_install` / `run_add`.
     if verb.pnpmfile.is_some() || verb.global_pnpmfile.is_some() || verb.ignore_pnpmfile.is_some() {
         super::note_explicit_pnpmfile_choice();
@@ -1085,12 +1070,8 @@ fn run_create(typed: &str, args: &[String]) -> Result<i32> {
 // ───────────────────────── patch workflow ──────────────────────────
 
 fn run_patch(typed: &str, args: &[String]) -> Result<i32> {
-    let (globals, mut verb) = parse_or_return!(PatchCli, typed, args);
+    let (globals, verb) = parse_or_return!(PatchCli, typed, args);
     let session = super::engine_session(globals.dir.as_deref())?;
-    // Default the edit dir nub-side: the engine's fallback tempdir is
-    // `aube-patch-…` and that path IS the success output (module doc).
-    verb.edit_dir
-        .get_or_insert_with(|| nub_patch_edit_parent(&verb.package));
     // The success message ends with `` run "aube patch-commit '<dir>'" `` via
     // raw println; capture + rewrite (no children, no progress UI here).
     let (result, captured) = super::with_fd_captured(1, || {
@@ -1100,28 +1081,16 @@ fn run_patch(typed: &str, args: &[String]) -> Result<i32> {
     finish(result)
 }
 
-/// nub-named default edit parent for `nub patch`, mirroring the engine's
-/// `<tmp>/<tool>-patch-<name>-<version>-<pid>/` shape (pid-suffixed so
-/// concurrent patches don't collide). The spec is sanitized rather than
-/// parsed — an invalid spec errors in the engine with its own diagnostic,
-/// and the unused empty dir costs nothing.
-fn nub_patch_edit_parent(spec: &str) -> PathBuf {
-    let safe: String = spec
-        .chars()
-        .map(|c| {
-            if c.is_alphanumeric() || matches!(c, '.' | '-' | '_') {
-                c
-            } else {
-                '+'
-            }
-        })
-        .collect();
-    std::env::temp_dir().join(format!("nub-patch-{safe}-{}", std::process::id()))
-}
-
 fn run_patch_commit(typed: &str, args: &[String]) -> Result<i32> {
-    let (globals, verb) = parse_or_return!(PatchCommitCli, typed, args);
-    let session = super::engine_session(globals.dir.as_deref())?;
+    let (globals, mut verb) = parse_or_return!(PatchCommitCli, typed, args);
+    // The project is the one that `patch` recorded. Where this runs can be another
+    // one: the edit directory itself has the package's own `package.json`.
+    super::identity::register();
+    let from = globals.dir.clone().unwrap_or_default();
+    verb.edit_dir = std::path::absolute(from.join(&verb.edit_dir))?;
+    let recorded = aube::commands::patch::read_state(&verb.edit_dir).ok();
+    let project = recorded.and_then(|state| state.project).or(globals.dir);
+    let session = super::engine_session(project.as_deref())?;
     patch_chained_install_yarn_gate(typed, &session)?;
     finish(
         session
@@ -1194,7 +1163,7 @@ fn run_import(typed: &str, args: &[String]) -> Result<i32> {
 
 fn import_to_pnpm_lock(force: bool) -> miette::Result<String> {
     let cwd = std::env::current_dir().into_diagnostic()?;
-    let root = find_manifest_root(&cwd).ok_or_else(|| {
+    let root = super::install_root(&cwd).ok_or_else(|| {
         miette!(
             "no package.json found in {} or any parent directory",
             cwd.display()
@@ -1203,6 +1172,7 @@ fn import_to_pnpm_lock(force: bool) -> miette::Result<String> {
     let manifest = aube_manifest::PackageJson::from_path(&root.join("package.json"))
         .map_err(miette::Report::new)
         .wrap_err("failed to read package.json")?;
+    super::scope_config_to_import(&root).map_err(|e| miette!("{e:#}"))?;
 
     // pnpm-lock.yaml is the *target*, never a source. An existing one is
     // moved aside for the parse (so detection falls through to the foreign
@@ -1217,7 +1187,8 @@ fn import_to_pnpm_lock(force: bool) -> miette::Result<String> {
         let path = target.strip_prefix(&root).unwrap_or(target);
         path.display().to_string()
     };
-    if let Some(target) = targets.iter().find(|target| target.exists() && !force) {
+    let taken = |target: &&PathBuf| target.exists() && !use_align::locks_nothing(target);
+    if let Some(target) = targets.iter().find(taken).filter(|_| !force) {
         return Err(miette!(
             "{} already exists\nRemove it first, or pass --force to overwrite",
             shown(target)
@@ -1241,16 +1212,20 @@ fn import_to_pnpm_lock(force: bool) -> miette::Result<String> {
         }
         Err(e) => return Err(miette::Report::new(e)).wrap_err("failed to parse source lockfile"),
     };
+    if kind == LockfileKind::YarnBerry
+        && let Some(why) = aube_manifest::workspace::YarnCatalogs::load(&root).split_default_error()
+    {
+        return Err(miette!("{why}"));
+    }
 
     super::backfill_imported_graph(&mut graph, kind, LockfileKind::Pnpm, &root)
-        .map_err(|e| miette!("{e:#}"))?;
+        .map_err(|e| present::carried(e).unwrap_or_else(|e| miette!("{e:#}")))?;
 
     // install skips its own peer pass for a pnpm incumbent, assuming a pnpm-lock
     // is already peer-resolved — so a suffix-less source (npm / yarn / bun) has to be
     // contextualized here or nothing downstream ever restores the edges (#453).
     let per_project = destinations.len() > 1;
-    let graph = aube_resolver::peer_pass_for_import(graph, kind, &root, per_project)
-        .map_err(|e| miette!("peer-context pass failed: {e}"))?;
+    let graph = aube_resolver::peer_pass_for_import(graph, kind, &root, per_project);
 
     let write = aube::commands::install::write_imported_lockfile;
     let written = write(&root, &graph, &destinations, LockfileKind::Pnpm)?;
@@ -1273,7 +1248,10 @@ fn import_to_pnpm_lock(force: bool) -> miette::Result<String> {
 struct ReplacedLockfiles(Vec<(PathBuf, Option<PathBuf>)>);
 
 impl ReplacedLockfiles {
+    /// The document about pnpm itself stays, and the writer carries it over, as
+    /// `pnpm import` does.
     fn set_aside(&mut self, target: &Path) -> std::io::Result<()> {
+        let env = aube_lockfile::pnpm::preserved_env_document(target);
         let aside = if target.exists() {
             let mut name = target.as_os_str().to_owned();
             name.push(".import-backup");
@@ -1284,14 +1262,20 @@ impl ReplacedLockfiles {
             None
         };
         self.0.push((target.to_path_buf(), aside));
-        Ok(())
+        match env {
+            Some(env) => {
+                let env = aube_lockfile::pnpm::compose_with_env_document(&env, "");
+                std::fs::write(target, env)
+            }
+            None => Ok(()),
+        }
     }
 
     /// A project that the imported lockfile doesn't know gets its own back.
     fn discard(mut self) {
         for (target, aside) in std::mem::take(&mut self.0) {
             if let Some(aside) = aside {
-                let _ = match target.exists() {
+                let _ = match target.exists() && !use_align::locks_nothing(&target) {
                     true => std::fs::remove_file(aside),
                     false => std::fs::rename(aside, target),
                 };
@@ -1312,43 +1296,13 @@ impl Drop for ReplacedLockfiles {
 }
 
 /// Run the Vite symlink-GVS compat post-step ([`super::vite_compat::apply`]) for
-/// a successful engine verb (`install`/`add`/`update`). Resolves the root where
-/// the install's `node_modules` actually lives: the identity walk-up dir
-/// (`detected.dir` — the workspace root for a monorepo member) when IT holds the
-/// tree, else the cwd, so a stray ancestor lockfile can't point the writer at a
-/// `node_modules`-less parent. `nub ci` (project-local store) does not call this
-/// — its store is already under the workspace root, so Vite serves it unchanged.
+/// a successful engine verb (`install`/`add`/`update`), at the project the verb
+/// acted on. `nub ci` (project-local store) does not call this — its store is already
+/// under the workspace root, so Vite serves it unchanged.
 fn apply_vite_compat(session: &EngineSession, code: i32) {
-    if code != 0 || session.detached {
-        return;
+    if code == 0 && !session.detached {
+        super::vite_compat::apply(&session.root);
     }
-    let has_node_modules = |d: &Path| d.join("node_modules").is_dir();
-    let root = session
-        .detected
-        .as_ref()
-        .map(|d| d.dir.clone())
-        .filter(|d| has_node_modules(d))
-        .or_else(|| has_node_modules(&session.cwd).then(|| session.cwd.clone()))
-        .or_else(|| find_manifest_root(&session.cwd))
-        .unwrap_or_else(|| session.cwd.clone());
-    super::vite_compat::apply(&root);
-}
-
-/// Nearest ancestor (inclusive) carrying a `package.json`, bounded to 16
-/// levels like `super::resolve_identity_walk_up`. Approximation of aube's
-/// `dirs::project_root` (which is crate-private); the home-dir boundary is
-/// not enforced here.
-fn find_manifest_root(cwd: &Path) -> Option<PathBuf> {
-    let mut dir = cwd.to_path_buf();
-    for _ in 0..16 {
-        if dir.join("package.json").is_file() {
-            return Some(dir);
-        }
-        if !dir.pop() {
-            break;
-        }
-    }
-    None
 }
 
 // ───────────────────────── yarn write gate ──────────────────────────
@@ -1374,7 +1328,9 @@ fn yarn_gate_error(verb: &str, reason: &str, remedy: &str) -> anyhow::Error {
 /// The gate's fresh arm, for every verb that writes or needs the project
 /// lockfile: a Yarn project with no yarn.lock yet, which `verb` would create.
 /// A `.yarnrc.yml` alone is a weaker claim than a declaration, so that refusal
-/// also names the command that hands the project to Nub instead.
+/// also names the command that hands the project to Nub instead. A project inside
+/// a Yarn one that doesn't list it needs a lockfile of its own, which Yarn 1 writes
+/// and later Yarn refuses to.
 fn refuse_fresh_yarn(verb: &str, session: &EngineSession, yarn_command: &str) -> Result<()> {
     let Some(detected) = session
         .detected
@@ -1383,10 +1339,30 @@ fn refuse_fresh_yarn(verb: &str, session: &EngineSession, yarn_command: &str) ->
     else {
         return Ok(());
     };
-    let declared = aube_lockfile::declared_package_manager(&detected.dir)
+    let owner = yarn_project_around(&detected.dir);
+    let declared = aube_lockfile::declared_package_manager(&owner)
         .is_some_and(|declared| declared.name == "yarn");
-    let (cause, remedy) = if declared {
-        ("this project declares yarn", yarn_command.to_string())
+    let (cause, remedy) = if owner != detected.dir {
+        let remedy = if yarn_runs_classic(&detected.dir) {
+            yarn_command.to_string()
+        } else {
+            format!(
+                "{yarn_command}\n  Yarn 2 and later want it listed in the `workspaces` of {} first, \
+                 or given an empty yarn.lock of its own.",
+                owner.join("package.json").display()
+            )
+        };
+        let cause = format!(
+            "{} is not one of the workspaces of the Yarn project around it, {}",
+            detected.dir.display(),
+            owner.display()
+        );
+        (cause, remedy)
+    } else if declared {
+        (
+            "this project declares yarn".to_string(),
+            yarn_command.to_string(),
+        )
     } else {
         // With nothing pinning a release, `yarn` is Yarn 1 (Corepack's default,
         // or the npm-global install), which ignores `.yarnrc.yml` and writes a
@@ -1399,7 +1375,7 @@ fn refuse_fresh_yarn(verb: &str, session: &EngineSession, yarn_command: &str) ->
             format!("yarn set version stable\n    {yarn_command}")
         };
         (
-            "its .yarnrc.yml makes this a Yarn project",
+            "its .yarnrc.yml makes this a Yarn project".to_string(),
             format!("{command}\n  To make it a Nub project instead, run `nub pm use nub` first."),
         )
     };
@@ -1410,12 +1386,21 @@ fn refuse_fresh_yarn(verb: &str, session: &EngineSession, yarn_command: &str) ->
     ))
 }
 
+/// The project that makes the one at `dir` Yarn's: itself, or one around it.
+fn yarn_project_around(dir: &Path) -> PathBuf {
+    super::resolve_identity_walk_up(dir, super::IdentityStrictness::Lenient)
+        .ok()
+        .flatten()
+        .map_or_else(|| dir.to_path_buf(), |found| found.dir)
+}
+
 /// Whether `yarn` in this project runs Classic (v1). The `yarn` a user types
 /// runs the declared version (Corepack reads the pin), unless a committed
 /// `yarnPath` hands off to a Berry release, so the declared major decides and
 /// the project's files speak only without one.
 fn yarn_runs_classic(dir: &Path) -> bool {
     use nub_core::pm::resolve;
+    let dir = &yarn_project_around(dir);
     if resolve::committed_yarn_path(dir).is_some() {
         return false;
     }
@@ -1617,8 +1602,8 @@ pub fn run_install(flags: InstallFlags) -> Result<i32> {
     args.global_pnpmfile = flags.global_pnpmfile.clone();
     args.ignore_pnpmfile = flags.ignore_pnpmfile;
     args.no_optional = flags.no_optional || config.dep_selection.no_optional;
-    args.offline = flags.offline || config.offline;
-    args.prefer_offline = flags.prefer_offline;
+    args.cache.offline = flags.offline || config.offline;
+    args.cache.prefer_offline = flags.prefer_offline;
     args.lockfile_only = flags.lockfile_only;
     args.force = flags.force;
     args.node_linker = flags.node_linker.clone();
@@ -1642,25 +1627,26 @@ pub fn run_install(flags: InstallFlags) -> Result<i32> {
         args.lockfile.no_prefer_frozen_lockfile = false;
     }
 
+    args.cache.install_overrides();
     args.network.install_overrides();
     args.lockfile.install_overrides();
     args.virtual_store.install_overrides();
     let global_frozen = args.lockfile.frozen_override();
     let cli_flags = args.to_cli_flag_bag(global_frozen, args.virtual_store.flags());
 
-    // `preferFrozenLockfile` from the project's own config, and `None` — no
-    // source sets it — is the same env-aware default this used to pass
+    // The project's own `frozenLockfile` or `preferFrozenLockfile`, and `None` —
+    // no source sets one — is the same env-aware default this used to pass
     // unconditionally. Resolved lazily because the resolution is real file I/O
-    // (`FileSources::load` plus the workspace yaml) and `from_override` ignores
-    // the value outright once a CLI override exists — which is the common CI
-    // shape, where `--frozen-lockfile` is passed on every run.
-    let prefer_frozen = global_frozen
-        .is_none()
-        .then(aube::commands::install::resolve_prefer_frozen_lockfile)
-        .flatten();
+    // (`FileSources::load` plus the workspace yaml) and either of the flags for
+    // `frozenLockfile` itself settles it — which is the common CI shape, where
+    // `--frozen-lockfile` is passed on every run.
+    let configured_frozen = match global_frozen {
+        Some(FrozenOverride::Frozen | FrozenOverride::No) => None,
+        _ => aube::commands::install::resolve_configured_frozen(),
+    };
     let mut opts = args.into_options(
         global_frozen,
-        prefer_frozen,
+        configured_frozen,
         cli_flags,
         super::env_snapshot(),
     );
@@ -1675,7 +1661,8 @@ pub fn run_install(flags: InstallFlags) -> Result<i32> {
     // lockfile picks under the effective age gate. The engine only re-resolves
     // when the age policy itself actually moved since the last install — an
     // ordinary catalog or overrides edit keeps normal prefer-frozen reuse.
-    // Explicit frozen modes remain lockfile-as-truth inside the engine.
+    // A frozen install, and a project whose lockfile the engine checks against
+    // the age gate, keep the picks they have.
     opts.revalidate_release_policy = true;
     if flags.npm_lifecycle {
         opts.project_stages = aube::commands::install::ProjectStages::Npm;
@@ -1762,7 +1749,7 @@ pub fn run_install(flags: InstallFlags) -> Result<i32> {
 /// existing FOREIGN lockfile, so its project is non-virgin by construction.
 fn stamp_if_virgin(session: &EngineSession, code: i32) {
     if code == 0 && session.truly_fresh {
-        stamp_virgin_dev_engines(&session.cwd);
+        stamp_virgin_dev_engines(&session.root);
     }
 }
 
@@ -1775,13 +1762,7 @@ fn stamp_if_virgin(session: &EngineSession, code: i32) {
 /// key by insertion order at the manifest's tail, leaving the user's existing
 /// keys untouched. The caller has already proven virginity (no prior
 /// `devEngines`), so the object is created wholesale.
-fn stamp_virgin_dev_engines(cwd: &Path) {
-    // Skip silently when the install ran without a `package.json` (the editor
-    // refuses to scaffold one); the install already succeeded, so this is a
-    // no-op, not an error.
-    let Some(root) = find_manifest_root(cwd) else {
-        return;
-    };
+fn stamp_virgin_dev_engines(root: &Path) {
     // Stamp ONLY when this op wrote nub's OWN canonical (neutral) lockfile. The
     // stamp's whole purpose is to supply the PM signal that nub's UNBRANDED
     // lockfile otherwise withholds; when a virgin project resolves to a FOREIGN
@@ -1790,11 +1771,11 @@ fn stamp_virgin_dev_engines(cwd: &Path) {
     // pnpm/npm-format lock misrepresents the project. Keyed off the
     // canonical-lockfile NAME accessor (rename-safe; resolves the embedder
     // profile + git-branch variant).
-    if !root.join(aube_lockfile::aube_lock_filename(&root)).exists() {
+    if !root.join(aube_lockfile::aube_lock_filename(root)).exists() {
         return;
     }
     let range = format!("^{}", env!("CARGO_PKG_VERSION"));
-    let _ = nub_core::pm::resolve::edit_root_manifest(&root, |obj| {
+    let _ = nub_core::pm::resolve::edit_root_manifest(root, |obj| {
         let dev = obj
             .entry("devEngines")
             .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
@@ -1898,6 +1879,9 @@ pub fn run_ci(flags: CiFlags) -> Result<i32> {
         return Err(err);
     }
 
+    let mut cache = default_install_args().cache;
+    cache.offline = config.offline;
+    cache.install_overrides();
     let dep = config.dep_selection;
     let opts = InstallOptions {
         mode: FrozenMode::Frozen,
@@ -1914,11 +1898,7 @@ pub fn run_ci(flags: CiFlags) -> Result<i32> {
             .then(|| std::sync::Arc::new(aube_scripts::BuildPolicy::deny_all())),
         // yarn `enableNetwork: false` ⇒ offline (serve cached only, error on a
         // miss). `ci` builds opts directly, so set the mode explicitly here.
-        network_mode: if config.offline {
-            aube_registry::NetworkMode::Offline
-        } else {
-            aube_registry::NetworkMode::Online
-        },
+        network_mode: cache.mode(),
         strict_no_lockfile: true,
         cli_flags: aube::commands::ignore_scripts_flag(flags.ignore_scripts)
             .into_iter()
@@ -2144,7 +2124,7 @@ fn run_engine(
     // layout prints ahead of the progress display, and the materialization
     // digest is registered here so the engine fires it after linking — above its
     // own success line, which stays last. Both are no-ops under `--silent`.
-    super::install_report::print_resolved_layout(&session.cwd, output, &opts.cli_flags);
+    super::install_report::print_resolved_layout(&session.root, output, &opts.cli_flags);
     super::install_report::register(*output);
     // Hold the output guard only across the engine run (so `--silent` suppresses
     // the progress/summary written during install) and drop it before the match
@@ -2655,20 +2635,6 @@ mod tests {
         );
     }
 
-    /// The nub-side default edit parent is nub-named (the engine's fallback
-    /// would print an `aube-patch-…` path — module doc) and survives scoped
-    /// package specs.
-    #[test]
-    fn patch_edit_parent_is_nub_named_and_filesystem_safe() {
-        let dir = nub_patch_edit_parent("@scope/pkg@1.0.0");
-        let leaf = dir.file_name().unwrap().to_string_lossy().into_owned();
-        assert!(
-            leaf.starts_with("nub-patch-+scope+pkg+1.0.0-"),
-            "scoped spec must sanitize into the nub-named parent: {leaf}"
-        );
-        assert!(!leaf.contains('/') && !leaf.contains('@'), "{leaf}");
-    }
-
     /// The nub-honored global flags ride every engine verb and merge into
     /// the EffectiveFilter exactly like aube's compute_effective_filter
     /// (`-r` = `--filter=*`, explicit selectors win).
@@ -2936,7 +2902,7 @@ mod tests {
         // tempdir sits under a checkout (TMPDIR inside a repo) it could reach an
         // ancestor `package.json` and the no-op intent wouldn't hold. Assert the
         // precondition and skip rather than risk touching an unrelated manifest.
-        if find_manifest_root(dir.path()).is_some() {
+        if super::super::install_root(dir.path()).is_some() {
             return;
         }
         stamp_virgin_dev_engines(dir.path());
@@ -2963,6 +2929,7 @@ mod tests {
                 .unwrap(),
             truly_fresh,
             cwd: dir.path().to_path_buf(),
+            root: dir.path().to_path_buf(),
             detached: false,
         };
         let stamped = |p: &Path| std::fs::read_to_string(p).unwrap().contains("devEngines");

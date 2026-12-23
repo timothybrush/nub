@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use super::raw::{
     InstallPathInfo, RawNpmLegacyDep, RawNpmLegacyLockfile, RawNpmLockfile, RawNpmPackage,
+    RawNpmPeerDepMeta,
 };
 /// Parse a package-lock.json or npm-shrinkwrap.json file into a LockfileGraph.
 ///
@@ -22,6 +23,89 @@ pub(crate) fn parse_str(
     content: &str,
     manifest: &aube_manifest::PackageJson,
 ) -> Result<LockfileGraph, Error> {
+    build_graph(path, parse_raw(path, content, manifest)?, manifest, None)
+}
+
+/// [`parse`], with what each of the workspace's `projects`, and of the `linked`
+/// directories its `file:` dependencies name, declares read from its manifest
+/// instead of from the lockfile's copy of it. Every declaration then binds to the
+/// package the lockfile places where the project looks. A project the lockfile
+/// has no entry for gets no importer, and one that is not listed loses its own.
+pub fn parse_for_projects(
+    path: &Path,
+    manifest: &aube_manifest::PackageJson,
+    projects: &[(String, aube_manifest::PackageJson)],
+    linked: &[(String, aube_manifest::PackageJson)],
+) -> Result<LockfileGraph, Error> {
+    let mut raw = parse_raw(path, &crate::read_lockfile(path)?, manifest)?;
+    for (importer, project) in projects.iter().chain(linked) {
+        let key = if importer == "." { "" } else { importer };
+        if let Some(entry) = raw.packages.get_mut(key) {
+            entry.dependencies = project.dependencies.clone();
+            entry.dev_dependencies = project.dev_dependencies.clone();
+            entry.optional_dependencies = project.optional_dependencies.clone();
+            entry.peer_dependencies = project.peer_dependencies.clone();
+            entry.peer_dependencies_meta = project
+                .peer_dependencies
+                .keys()
+                .map(|name| {
+                    let optional = project.peer_dependency_is_optional(name);
+                    (name.clone(), RawNpmPeerDepMeta { optional })
+                })
+                .collect();
+        }
+    }
+    relink_file_dependencies(&mut raw, projects.iter().chain(linked));
+    let members = projects.iter().map(|(importer, _)| importer.as_str());
+    build_graph(path, raw, manifest, Some(&members.collect()))
+}
+
+/// Point each project's link to a `file:` directory at the directory its manifest
+/// names. npm accepts no other target (`linkValid` in Arborist's `dep-valid.js`),
+/// and a lockfile can record one that was never there. A directory the lockfile
+/// has no entry for leaves the link as it is.
+fn relink_file_dependencies<'a>(
+    raw: &mut RawNpmLockfile,
+    projects: impl Iterator<Item = &'a (String, aube_manifest::PackageJson)>,
+) {
+    let mut relinked: Vec<(String, String)> = Vec::new();
+    for (importer, project) in projects {
+        let dir = if importer == "." { "" } else { importer };
+        for (name, spec) in project
+            .dependencies
+            .iter()
+            .chain(&project.dev_dependencies)
+            .chain(&project.optional_dependencies)
+        {
+            let path = aube_util::pkg::is_path_spec(spec).then_some(spec.as_str());
+            let Some(target) = spec.strip_prefix("file:").or(path) else {
+                continue;
+            };
+            let target = Path::new(dir).join(target);
+            let target = aube_util::path::normalize_dep_path(&target.to_string_lossy());
+            if let Some(link) = crate::npm::layout::resolve_nested(dir, name, &raw.packages)
+                && raw.packages.contains_key(&target)
+                && raw
+                    .packages
+                    .get(&link)
+                    .is_some_and(|entry| entry.link && entry.resolved.as_ref() != Some(&target))
+            {
+                relinked.push((link, target));
+            }
+        }
+    }
+    for (link, target) in relinked {
+        if let Some(entry) = raw.packages.get_mut(&link) {
+            entry.resolved = Some(target);
+        }
+    }
+}
+
+fn parse_raw(
+    path: &Path,
+    content: &str,
+    manifest: &aube_manifest::PackageJson,
+) -> Result<RawNpmLockfile, Error> {
     let mut raw: RawNpmLockfile = crate::parse_json(path, content)?;
 
     // Pre-npm-7 lockfiles — `package-lock.json` `lockfileVersion 1`
@@ -52,11 +136,23 @@ pub(crate) fn parse_str(
     // project-relative form (everything from the first `node_modules/`
     // segment) up front so the rest of the reader is climb-prefix-blind.
     normalize_install_path_prefixes(&mut raw);
+    Ok(raw)
+}
 
+/// `members` are the workspace's importer paths, when the caller knows them.
+fn build_graph(
+    path: &Path,
+    mut raw: RawNpmLockfile,
+    manifest: &aube_manifest::PackageJson,
+    members: Option<&BTreeSet<&str>>,
+) -> Result<LockfileGraph, Error> {
     let member_patterns = member_patterns(&raw, manifest);
-    let is_member = |target: &str| {
-        !member_patterns.is_empty()
-            && aube_workspace::matches_member_patterns(target, &member_patterns)
+    let is_member = |target: &str| match members {
+        Some(members) => members.contains(target),
+        None => {
+            !member_patterns.is_empty()
+                && aube_workspace::matches_member_patterns(target, &member_patterns)
+        }
     };
 
     let mut graph = LockfileGraph {
@@ -100,13 +196,14 @@ pub(crate) fn parse_str(
     // `…/browserslist/node_modules/browserslist` linking back to
     // `…/browserslist` for update-browserslist-db's peer. The target is a
     // registry package and stays one; the link is only an install path
-    // that resolves to it, so it creates no package of its own.
+    // that resolves to it, so it creates no package of its own. A target
+    // outside the project is a folder there, whatever its path.
     let pointer_link_target = |entry: &super::raw::RawNpmPackage| -> Option<String> {
         if !entry.link {
             return None;
         }
         let target = entry.resolved.as_deref()?;
-        if !target.split('/').any(|segment| segment == "node_modules") {
+        if !inside_project(target) || !target.split('/').any(|segment| segment == "node_modules") {
             return None;
         }
         let target_entry = raw.packages.get(target)?;
@@ -119,17 +216,29 @@ pub(crate) fn parse_str(
         .filter_map(|entry| entry.link.then(|| entry.resolved.clone()).flatten())
         .collect();
     let mut pointer_links: Vec<(String, String)> = Vec::new();
+    // Older npm lists what a linked folder outside the project has installed too. One entry
+    // speaks for all copies of a version, so the project's own go first.
+    let (own, outside): (Vec<_>, Vec<_>) = raw
+        .packages
+        .iter()
+        .partition(|(path, _)| inside_project(path));
+    let entries = [own, outside].concat();
 
     // Map each install_path to the locked dep_path it resolves to. We need
     // this for the nested-resolution walk, including local/workspace links
     // whose dep_path isn't just `name@version`.
     let mut install_path_info: BTreeMap<String, InstallPathInfo> = BTreeMap::new();
 
-    for (install_path, entry) in &raw.packages {
+    for &(install_path, entry) in &entries {
         if install_path.is_empty() {
             continue; // root project, handled separately
         }
         if link_targets.contains(install_path) {
+            continue;
+        }
+        // A directory no link reaches installs nothing. npm keeps one it has
+        // stopped linking and marks it `extraneous`.
+        if !entry.link && !install_path.split('/').any(|part| part == "node_modules") {
             continue;
         }
 
@@ -197,9 +306,9 @@ pub(crate) fn parse_str(
                 Some(local),
             )
         } else {
-            let version = entry.version.clone().ok_or_else(|| {
-                Error::parse(path, format!("package '{install_name}' has no version"))
-            })?;
+            // Only a package whose manifest has no version lacks one here, and
+            // only git can bring one.
+            let version = entry.version.clone().unwrap_or_else(|| "0.0.0".to_string());
             let local_source = entry.resolved.as_deref().and_then(|r| {
                 crate::npm::source::local_git_source_from_resolved(r)
                     .or_else(|| crate::npm::source::local_file_source_from_resolved(r))
@@ -294,6 +403,8 @@ pub(crate) fn parse_str(
             LockedPackage {
                 name: install_name,
                 version,
+                // Only a linked folder may record none.
+                version_unrecorded: package_entry.version.is_none(),
                 integrity: package_entry.integrity.clone(),
                 dependencies: deps,
                 peer_dependencies,
@@ -354,7 +465,7 @@ pub(crate) fn parse_str(
 
     let mut resolved_by_dep_path: BTreeMap<String, (ResolvedDepMap, ResolvedDepMap)> =
         BTreeMap::new();
-    for (install_path, entry) in &raw.packages {
+    for &(install_path, entry) in &entries {
         if install_path.is_empty() {
             continue;
         }
@@ -570,7 +681,8 @@ pub(crate) fn parse_str(
             continue;
         }
         if raw_entry.resolved.as_ref().is_some_and(|target| {
-            target.is_empty() || file_targets.contains(target) && !is_member(target)
+            target.is_empty()
+                || (members.is_some() || file_targets.contains(target)) && !is_member(target)
         }) {
             continue;
         }
@@ -619,17 +731,17 @@ pub(crate) fn parse_str(
     // The member patterns come from the LOCKFILE's own copy first: npm
     // mirrors `workspaces` into `packages[""]`, so a lockfile is
     // self-describing. The manifest is the fallback for a lockfile written
-    // before that field was emitted. Without patterns, every target but an
-    // outside `file:` one is kept: members may be declared outside
-    // package.json (a `pnpm-workspace.yaml` project converted to npm format),
-    // and dropping a real member breaks its install.
+    // before that field was emitted, and `members` replaces both. Without
+    // patterns, every target but an outside `file:` one is kept: members may be
+    // declared outside package.json (a `pnpm-workspace.yaml` project converted
+    // to npm format), and dropping a real member breaks its install.
     for target in &link_targets {
         if target.is_empty() {
             continue;
         }
         let inside = inside_project(target);
         let file_target = file_targets.contains(target);
-        let importer = if member_patterns.is_empty() {
+        let importer = if members.is_none() && member_patterns.is_empty() {
             inside || !file_target
         } else {
             is_member(target) || (inside && file_target)
@@ -993,17 +1105,20 @@ fn lift_legacy_tree(
         let bundle_dependencies: Vec<String> = dep
             .dependencies
             .iter()
-            .filter(|(_, child)| child.bundled)
+            .filter(|(_, child)| child.is_bundled())
             .map(|(child_name, _)| child_name.clone())
             .collect();
         out.insert(
             install_path.clone(),
             RawNpmPackage {
                 version: dep.version.clone(),
-                resolved: dep.resolved.clone(),
+                resolved: match &dep.resolved {
+                    Some(serde_json::Value::String(url)) => Some(url.clone()),
+                    _ => None,
+                },
                 integrity: dep.integrity.clone(),
                 dependencies,
-                in_bundle: dep.bundled,
+                in_bundle: dep.is_bundled(),
                 bundle_dependencies,
                 ..Default::default()
             },
@@ -1044,18 +1159,15 @@ fn looks_outside_project_prefix(path: &str) -> bool {
 /// Rewrite every `packages` key and every `link.resolved` target to its
 /// canonical project-relative form (see [`canonical_install_path`]) so
 /// `--prefix`-written lockfiles read identically to in-directory ones.
-/// A no-op for the common case where npm wrote project-relative paths.
+/// A no-op where npm wrote project-relative paths. There a path that climbs
+/// belongs to a linked folder outside the project, whose own
+/// `../shared/node_modules/foo` must not pass for the project's `foo`.
 fn normalize_install_path_prefixes(raw: &mut super::raw::RawNpmLockfile) {
-    let needs_rewrite = raw
+    let mut installed = raw
         .packages
         .keys()
-        .any(|k| canonical_install_path(k) != k.as_str())
-        || raw.packages.values().any(|p| {
-            p.resolved
-                .as_deref()
-                .is_some_and(|r| canonical_install_path(r) != r)
-        });
-    if !needs_rewrite {
+        .filter(|path| path.contains("node_modules/"));
+    if installed.any(|path| canonical_install_path(path) == path.as_str()) {
         return;
     }
 

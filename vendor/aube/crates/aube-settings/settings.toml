@@ -339,6 +339,7 @@ sources.workspaceYaml = ["minimumReleaseAge"]
 # pnpm-workspace.yaml wins over a stale .npmrc entry.
 precedence = ["workspaceYaml", "npmrc"]
 managedPolicy = "max"
+explicitAccessor = true
 examples = []
 
 [minimumPackageAge]
@@ -385,6 +386,24 @@ precedence = ["workspaceYaml", "npmrc"]
 managedPolicy = "managedWins"
 examples = []
 
+[minimumReleaseAgeIgnoreMissingTime]
+description = "Accept versions from a registry that keeps no publish times."
+type = "bool"
+default = "true"
+docs = """
+Some registries don't say when a version was published. In a project on pnpm 11
+or later, the check of the lockfile against `minimumReleaseAge` and `trustPolicy`
+passes what comes from one, with a warning. Set to `false` to refuse it.
+"""
+sources.cli = []
+sources.env = ["npm_config_minimum_release_age_ignore_missing_time", "NPM_CONFIG_MINIMUM_RELEASE_AGE_IGNORE_MISSING_TIME", "AUBE_MINIMUM_RELEASE_AGE_IGNORE_MISSING_TIME"]
+sources.npmrc = ["minimumReleaseAgeIgnoreMissingTime"]
+sources.workspaceYaml = ["minimumReleaseAgeIgnoreMissingTime"]
+precedence = ["workspaceYaml", "npmrc"]
+managedPolicy = "falseWins"
+explicitAccessor = true
+examples = []
+
 [minimumReleaseAgeStrict]
 description = "Fail the install when no version satisfies the `minimumReleaseAge` cutoff."
 type = "bool"
@@ -400,7 +419,70 @@ sources.npmrc = ["minimumReleaseAgeStrict"]
 sources.workspaceYaml = ["minimumReleaseAgeStrict"]
 precedence = ["workspaceYaml", "npmrc"]
 managedPolicy = "trueWins"
+explicitAccessor = true
 examples = []
+
+[before]
+description = "npm's `before`: install only versions published by this date."
+type = "string"
+default = "undefined"
+docs = """
+Read in an npm project, where it takes the place of npm's
+`min-release-age` in the same file. A day (`2026-12-01`), or a time
+(`2026-12-01T10:00:00Z`), which is a local one without an offset.
+`minimumReleaseAge` in the same file or a nearer one wins.
+"""
+sources.cli = []
+sources.env = ["npm_config_before", "NPM_CONFIG_BEFORE"]
+sources.npmrc = ["before"]
+npmShared = true
+examples = []
+
+[minReleaseAge]
+description = "npm's `min-release-age`: delay installation of newly published versions (days)."
+type = "string"
+default = "undefined"
+docs = """
+Read in an npm project, in days as npm does. `0` turns the limit off.
+`minimumReleaseAge` in the same file or a nearer one wins.
+"""
+sources.cli = []
+sources.env = ["npm_config_min_release_age", "NPM_CONFIG_MIN_RELEASE_AGE"]
+sources.npmrc = ["min-release-age"]
+npmShared = true
+examples = []
+
+[minReleaseAgeExclude]
+description = "npm's `min-release-age-exclude`: packages exempt from the release-age limit."
+type = "list<string>"
+default = "undefined"
+docs = """
+Read in an npm project, in addition to `minimumReleaseAgeExclude`. Each
+entry is a name or a glob, in which `*` stops at the `/` of a scope.
+"""
+sources.cli = []
+sources.env = ["npm_config_min_release_age_exclude", "NPM_CONFIG_MIN_RELEASE_AGE_EXCLUDE"]
+sources.npmrc = ["min-release-age-exclude"]
+npmShared = true
+examples = []
+
+[trustLockfile]
+description = "Install the versions in the lockfile without checking their age or trust evidence."
+type = "bool"
+default = "false"
+docs = """
+In a project on pnpm 11 or later that sets `minimumReleaseAge` or `trustPolicy`,
+an install looks up how each version in the lockfile was published, and refuses
+the ones that don't meet the setting. Set to `true` where the lockfile has
+already been checked, or comes from someone you trust.
+"""
+sources.cli = ["trust-lockfile"]
+sources.env = ["npm_config_trust_lockfile", "NPM_CONFIG_TRUST_LOCKFILE", "AUBE_TRUST_LOCKFILE"]
+sources.npmrc = ["trustLockfile"]
+sources.workspaceYaml = ["trustLockfile"]
+precedence = ["workspaceYaml", "npmrc"]
+managedPolicy = "falseWins"
+examples = ["aube install --trust-lockfile"]
 
 [securityScanner]
 description = "Bun-compatible security scanner module."
@@ -702,6 +784,12 @@ metadata (`dist.attestations.provenance.predicateType`). Set to `off` to
 disable, or use `trustPolicyExclude` to whitelist specific packages or
 versions. This policy validates registry metadata shape; it does not
 cryptographically verify the attached attestation bundle.
+
+A pnpm project that sets the policy itself gets the check of its own pnpm.
+pnpm 10 counts any trusted publisher and any provenance attestation. pnpm 11
+and later count a trusted publisher only with a provenance attestation, and a
+staged publish (`_npmUser.approver`) for more than both. They check the versions
+in the lockfile as well, unless `trustLockfile` is on.
 """
 sources.cli = []
 sources.env = ["npm_config_trust_policy", "NPM_CONFIG_TRUST_POLICY", "AUBE_TRUST_POLICY"]
@@ -718,7 +806,8 @@ docs = """
 Patterns: `name`, `name@1.0.0`, `name@^1.0.0 || >=2 <3`, `is-*`
 (name glob, no version), `@scope/name@1.0.0`.
 Empty list disables user-provided exclusions; aube still applies its built-in
-exclusions for known registry provenance metadata churn.
+exclusions for known registry provenance metadata churn, except in a pnpm
+project that sets `trustPolicy` itself.
 """
 sources.cli = []
 sources.env = ["npm_config_trust_policy_exclude", "NPM_CONFIG_TRUST_POLICY_EXCLUDE", "AUBE_TRUST_POLICY_EXCLUDE"]
@@ -764,10 +853,11 @@ default = "{ default = \"https://registry.npmjs.org/\" }"
 docs = """
 Maps `default` and `@scope` keys to registry URLs. aube reads these from
 `.npmrc` and from `registries` in `pnpm-workspace.yaml`, which wins and may also
-map a URL to its `scopes`. Bearer tokens and basic auth per
-registry are parsed from `.npmrc` and URL-scoped `npm_config_//...` /
-`pnpm_config_//...` environment variables. `tokenHelper` is only accepted
-from trusted user-level config, not from URL-scoped environment variables.
+map a URL to its `scopes`, and to the `prefix` that a specifier asks it by.
+Bearer tokens and basic auth per registry are parsed from `.npmrc` and
+URL-scoped `npm_config_//...` / `pnpm_config_//...` environment variables.
+`tokenHelper` is only accepted from trusted user-level config, not from
+URL-scoped environment variables.
 """
 sources.cli = []
 sources.env = []
@@ -930,6 +1020,7 @@ sources.env = ["npm_config_shamefully_hoist", "NPM_CONFIG_SHAMEFULLY_HOIST", "AU
 sources.npmrc = ["shamefully-hoist", "shamefullyHoist"]
 sources.workspaceYaml = ["shamefullyHoist"]
 layout = true
+explicitAccessor = true
 examples = []
 
 # ========================================= node_modules =========================================
@@ -978,6 +1069,7 @@ sources.env = ["npm_config_node_linker", "NPM_CONFIG_NODE_LINKER", "AUBE_NODE_LI
 sources.npmrc = ["nodeLinker"]
 sources.workspaceYaml = ["nodeLinker"]
 layout = true
+explicitAccessor = true
 examples = []
 
 [symlink]
@@ -1673,6 +1765,38 @@ sources.npmrc = ["lockfile-dir", "lockfileDir"]
 sources.workspaceYaml = ["lockfileDir"]
 examples = ["aube install --lockfile-dir .."]
 
+[skipManifestObfuscation]
+description = "Keep the publish scripts and `packageManager` in a published `package.json`."
+type = "bool"
+default = "false"
+docs = """
+In a pnpm project, `aube pack` and `aube publish` take `packageManager` and
+the scripts that run while a package is packed or published out of the
+`package.json` that is sent: `prepublishOnly`, `prepack`, `prepare`,
+`postpack`, `publish` and `postpublish`. This setting keeps them. The `pnpm`
+field is taken out in either case.
+"""
+sources.cli = []
+sources.env = ["npm_config_skip_manifest_obfuscation", "NPM_CONFIG_SKIP_MANIFEST_OBFUSCATION", "AUBE_SKIP_MANIFEST_OBFUSCATION"]
+sources.npmrc = ["skip-manifest-obfuscation"]
+sources.workspaceYaml = ["skipManifestObfuscation"]
+examples = []
+
+[frozenLockfile]
+description = "Fail when the lockfile is missing or out of date, instead of updating it."
+type = "bool"
+default = "undefined"
+docs = """
+The setting form of `--frozen-lockfile`, with `false` for
+`--no-frozen-lockfile`. When unset, an install in CI fails on a lockfile
+that is out of date, and `preferFrozenLockfile` decides elsewhere.
+"""
+sources.cli = ["frozen-lockfile"]
+sources.env = ["npm_config_frozen_lockfile", "NPM_CONFIG_FROZEN_LOCKFILE", "AUBE_FROZEN_LOCKFILE"]
+sources.npmrc = ["frozen-lockfile"]
+sources.workspaceYaml = ["frozenLockfile"]
+examples = ["aube install --frozen-lockfile"]
+
 [preferFrozenLockfile]
 description = "Perform a headless install if the lockfile already satisfies `package.json`."
 type = "bool"
@@ -1831,8 +1955,7 @@ Trade-offs to know about before flipping the default:
   so a `false` install re-resolves more aggressively than a shared
   install would.
 - Workspace deps (`workspace:*`) still resolve correctly because
-  the resolver runs once over the whole workspace before lockfile
-  writes are split.
+  the resolver knows every project of the workspace.
 """
 sources.cli = []
 sources.env = ["npm_config_shared_workspace_lockfile", "NPM_CONFIG_SHARED_WORKSPACE_LOCKFILE", "AUBE_SHARED_WORKSPACE_LOCKFILE"]
@@ -1852,9 +1975,9 @@ parenthesized short hash `(<short-hash>)` — the first 32 chars of the
 SHA-256 of the suffix body — matching pnpm's `createPeerDepGraphHash`
 so lockfiles stay portable.
 
-Mutual-peer cycles in large graphs can otherwise grow suffixes
-unboundedly across fixed-point iterations of the resolver. The default
-of 1000 bytes is pnpm's default and rarely fires in practice.
+A package with many peers, each with peers of its own, can otherwise
+have a suffix longer than a file name may be. The default of 1000 bytes
+is pnpm's default and rarely fires in practice.
 """
 sources.cli = []
 sources.env = ["npm_config_peers_suffix_max_length", "NPM_CONFIG_PEERS_SUFFIX_MAX_LENGTH", "AUBE_PEERS_SUFFIX_MAX_LENGTH"]
@@ -2118,14 +2241,11 @@ description = "Deduplicate packages that have peer dependencies."
 type = "bool"
 default = "true"
 docs = """
-When true (the default), aube collapses packages that landed at
-different peer-suffixed dep_paths but resolved every declared peer to
-the same copy into a single canonical variant, and collapses a
-variant missing peers another variant resolved into that variant.
-Ancestor dedupe happens inside the per-package DFS; this flag
-additionally controls the cross-subtree intersection pass that runs
-inside the fixed-point loop. Set to `false` to keep every distinct
-peer-suffixed variant (matching pnpm's opt-out).
+When true (the default), a copy of a package gives way to a larger
+one that has all its dependencies and resolved peers, so a package
+that misses an optional peer in one place uses the copy that has it
+from another. Set to `false` to keep every distinct peer-suffixed
+copy (matching pnpm's opt-out).
 """
 sources.cli = []
 sources.env = ["npm_config_dedupe_peer_dependents", "NPM_CONFIG_DEDUPE_PEER_DEPENDENTS", "AUBE_DEDUPE_PEER_DEPENDENTS"]
@@ -2867,8 +2987,10 @@ this is on. With `false` it takes the registry's copy, so that only
 pnpm 9 and later do, and every other project links the sibling, as npm,
 Yarn 1, Bun and pnpm 8 do.
 With `"deep"`, the dependencies of installed packages link siblings too.
-A sibling that meets the range links even when the registry has a newer
-version, as with pnpm's `preferWorkspacePackages`.
+
+In a pnpm project the registry is asked as well, and a newer version there
+wins over the sibling, unless `preferWorkspacePackages` is on. Every other
+project links the sibling that meets the range.
 """
 sources.cli = []
 sources.env = [
@@ -2878,6 +3000,25 @@ sources.env = [
 ]
 sources.npmrc = ["link-workspace-packages", "linkWorkspacePackages"]
 sources.workspaceYaml = ["linkWorkspacePackages"]
+examples = []
+
+[preferWorkspacePackages]
+description = "Link a workspace sibling even when the registry has a newer version."
+type = "bool"
+default = "false"
+docs = """
+In a pnpm project where `linkWorkspacePackages` is on, a plain range gets the
+newer of the sibling and the registry's version. With this on, it gets the
+sibling whenever that meets the range. Every other project does so already.
+"""
+sources.cli = []
+sources.env = [
+    "npm_config_prefer_workspace_packages",
+    "NPM_CONFIG_PREFER_WORKSPACE_PACKAGES",
+    "AUBE_PREFER_WORKSPACE_PACKAGES",
+]
+sources.npmrc = ["prefer-workspace-packages", "preferWorkspacePackages"]
+sources.workspaceYaml = ["preferWorkspacePackages"]
 examples = []
 
 [saveTypes]
@@ -2926,10 +3067,14 @@ sources.workspaceYaml = ["saveWorkspaceProtocol"]
 examples = []
 
 [tag]
-description = "Default dist-tag used by `aube add` without a version."
+description = "Default dist-tag used by `aube add` without a version, and by `aube publish`."
 type = "string"
 default = "\"latest\""
-docs = "Used by `aube add` when no version or dist-tag is specified."
+docs = """
+`aube add` resolves it when no version or dist-tag is specified. `aube publish`
+sets it on the version it publishes, unless `--tag` or `publishConfig.tag`
+names another.
+"""
 sources.cli = []
 sources.env = ["npm_config_tag", "NPM_CONFIG_TAG", "AUBE_TAG"]
 sources.npmrc = ["tag"]
@@ -3028,7 +3173,7 @@ its own name to; this setting takes a complete path instead, so
 The global virtual store (`<cacheDir>/virtual-store/`) and cached
 packument metadata (`<cacheDir>/packuments-v1/`,
 `<cacheDir>/packuments-full-v1/`, and the `trustPolicy` trust histories
-in `<cacheDir>/trust-history-v1/`) live under this directory. The
+in `<cacheDir>/trust-history-v2/`) live under this directory. The
 content-addressable store is *not* here — it is `storeDir`, which
 defaults under `$XDG_DATA_HOME` instead. A few smaller caches (the OSV
 advisory mirror, the bootstrapped `node-gyp`, git clones, and the
@@ -3157,6 +3302,7 @@ sources.cli = ["resolution-mode"]
 sources.env = ["npm_config_resolution_mode", "NPM_CONFIG_RESOLUTION_MODE", "AUBE_RESOLUTION_MODE"]
 sources.npmrc = ["resolution-mode", "resolutionMode"]
 sources.workspaceYaml = ["resolutionMode"]
+explicitAccessor = true
 examples = []
 
 [registrySupportsTimeField]
@@ -3353,24 +3499,25 @@ sources.workspaceYaml = ["shellEmulator"]
 examples = []
 
 [catalogMode]
-description = "How catalog references in `package.json` are handled by `aube add`."
+description = "Whether `aube add` and `aube update` save dependencies in a catalog."
 type = '"manual" | "strict" | "prefer"'
 default = "\"manual\""
 docs = """
-`manual` (the default) writes whatever range `aube add` resolved, even
-when the package is declared in the default catalog. `prefer` rewrites
-the saved specifier to `catalog:` whenever the added package appears in
-the default catalog and the user's range is compatible with the catalog
-entry (i.e. they didn't ask for something different). `strict` goes
-further: if the package is in the default catalog the manifest *always*
-gets `catalog:` written, and an explicit `aube add pkg@range` whose
-range disagrees with the catalog fails fast instead of silently drifting
-from the catalog.
+With `manual` (the default) `package.json` gets a range. A package that
+the default catalog lists still gets `catalog:` when `aube add` is given
+no version for it.
 
-Named catalogs (`catalog:<name>`) are never auto-picked — users still
-have to opt in by naming the catalog. Specs written as `npm:` aliases
-are also left alone since aliasing and catalog rewrites can't both
-apply cleanly.
+`strict` and `prefer` save every dependency in the default catalog, or the
+one `saveCatalogName` names: `package.json` gets `catalog:`, and a package
+the catalog doesn't list yet gets an entry. `aube update` does so for a
+dependency it gives a new range (`--latest` or `<pkg>@<version>`).
+
+They differ when the catalog has the package in another range than the one
+to save: `strict` fails, `prefer` warns and leaves the range in
+`package.json`. An exact version that the entry admits raises the entry,
+for every project that uses it.
+
+Packages of the workspace and paths stay out of catalogs.
 """
 sources.cli = []
 sources.env = ["npm_config_catalog_mode", "NPM_CONFIG_CATALOG_MODE", "AUBE_CATALOG_MODE"]
@@ -3384,8 +3531,10 @@ type = "bool"
 default = "auto-detected"
 docs = """
 aube treats the environment as CI when the `CI` environment variable
-is set. CI mode disables the global virtual store and flips the default
-install mode to `--frozen-lockfile`.
+is set, unless it is empty or `false`. A project that names pnpm also
+counts the variables that its pnpm takes for CI, such as `TF_BUILD` and
+`TEAMCITY_VERSION`, unless `CI` is `false`. CI mode disables the global
+virtual store and flips the default install mode to `--frozen-lockfile`.
 """
 sources.cli = []
 sources.env = ["npm_config_ci", "NPM_CONFIG_CI", "AUBE_CI", "CI"]
@@ -3413,6 +3562,22 @@ sources.cli = []
 sources.env = ["npm_config_catalog_prune", "NPM_CONFIG_CATALOG_PRUNE", "AUBE_CATALOG_PRUNE"]
 sources.npmrc = ["catalogPrune"]
 sources.workspaceYaml = ["catalogPrune"]
+examples = []
+
+[saveCatalogName]
+description = "The catalog that `aube add` saves dependencies in."
+type = "string"
+default = "undefined"
+docs = """
+Set to `default` or the name of a catalog, `aube add` saves new
+dependencies there, as with `--save-catalog-name`. An entry that has the
+package in another range stays, and the range goes to `package.json`,
+unless `catalogMode` is `strict`.
+"""
+sources.cli = []
+sources.env = ["npm_config_save_catalog_name", "NPM_CONFIG_SAVE_CATALOG_NAME", "AUBE_SAVE_CATALOG_NAME"]
+sources.npmrc = ["saveCatalogName"]
+sources.workspaceYaml = ["saveCatalogName"]
 examples = []
 
 [cleanupUnusedCatalogs]

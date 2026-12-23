@@ -19,11 +19,10 @@
 //!   and the `npm_lifecycle_event` re-entry guard stops the inner `node`s a
 //!   running script spawns from re-checking (matching npm/pnpm).
 //!
-//! Policy lives in a pnpm project's `pnpm-workspace.yaml`
-//! (`verifyDepsBeforeRun`) and in the neutral `.npmrc` key
-//! `verify-deps-before-run`, with the `NUB_VERIFY_DEPS` env override (see
-//! `resolve_policy` for the order); nub's default is `warn`. That is a
-//! deliberate divergence from the vendored engine's (and pnpm 11's) `install`
+//! Policy lives in a pnpm project's YAML files (`verifyDepsBeforeRun`) and in
+//! the neutral `.npmrc` key `verify-deps-before-run`, with the `NUB_VERIFY_DEPS`
+//! env override (see `resolve_policy` for the order); nub's default is `warn`.
+//! That is a deliberate divergence from the vendored engine's (and pnpm 11's) `install`
 //! default, wired through nub's OWN resolution so the engine's default is
 //! untouched: running an install the user never asked for reshapes a tree
 //! another package manager may own. `install` is honored when set explicitly.
@@ -99,6 +98,8 @@ pub(crate) fn gate_with_members(cwd: &Path, members: &[Project], compat_mode: bo
     // No manifest here or above → nothing to verify (a bare `nub foo.ts` in a
     // non-project dir stays on the fast path).
     let project = nub_core::workspace::detect::detect_project(cwd)?;
+    let policy = resolve_policy(&project);
+    let project = with_install_root(project);
 
     // Static phantom-dependency nudge — warn-only, and independent of the
     // staleness policy below (a project can want phantom warnings without the
@@ -106,7 +107,6 @@ pub(crate) fn gate_with_members(cwd: &Path, members: &[Project], compat_mode: bo
     // once-per-command guards. It never aborts the run.
     crate::phantom_scan::scan_and_warn(&project);
 
-    let policy = resolve_policy(&project);
     if policy == Policy::Off {
         return None;
     }
@@ -209,11 +209,11 @@ pub(crate) fn gate_if_installing(cwd: &Path, compat_mode: bool) -> Option<i32> {
 /// read below the snapshot branch would rank the variable BELOW a project
 /// `nub.jsonc`, which is the precedence inversion this consolidation removes.
 ///
-/// A pnpm project's `pnpm-workspace.yaml` comes first, as in every pnpm major,
-/// then the neutral `.npmrc`. pnpm 11 dropped `.npmrc` for this key, so there a
-/// line left over from an older pnpm counts for nothing.
+/// A pnpm project's YAML files come first, then the neutral `.npmrc`. pnpm 11
+/// dropped `.npmrc` for this key, so there a line left over from an older pnpm
+/// counts for nothing.
 fn resolve_policy(project: &Project) -> Policy {
-    use crate::pm_engine::unsupported_config::{npmrc_scalar_value, pnpm_workspace_setting};
+    use crate::pm_engine::unsupported_config::{npmrc_scalar_value, pnpm_yaml_setting};
     use crate::project_config::{ConfigKey, ConfigSourceKind};
 
     if let Some(config) = crate::project_config::effective_config()
@@ -223,7 +223,7 @@ fn resolve_policy(project: &Project) -> Policy {
     {
         return project_config_policy(value);
     }
-    if let Some(policy) = pnpm_workspace_setting(&project.root, "verifyDepsBeforeRun")
+    if let Some(policy) = pnpm_yaml_setting(&project.root, "verifyDepsBeforeRun")
         .and_then(|value| parse_policy_value(&value))
     {
         return policy;
@@ -303,11 +303,6 @@ fn parse_policy_value(value: &serde_json::Value) -> Option<Policy> {
 /// at all, and aborting a run that works today would be a regression. Returns
 /// the failure's exit code, which the `install` policy turns into an abort.
 fn repair_engine_mismatch(project: &Project, policy: Policy) -> Option<i32> {
-    // The install root, derived from the `project` the gate already walked —
-    // NOT a fresh `install_engine::anchor()` call, which would re-run
-    // `detect_project` (a whole manifest-tree walk, and a cache miss when the
-    // run is invoked from a subdir) on every run of a nub project. Same value
-    // `anchor()` computes (`workspace_root.unwrap_or(root)`), zero extra I/O.
     let anchor = install_root(project);
     // Anchored at the install root, matching how the installer resolved the
     // Node it built against (`pm_engine::apply_lifecycle_augmentation`). Only a
@@ -346,8 +341,21 @@ fn repair_engine_mismatch(project: &Project, policy: Policy) -> Option<i32> {
     Some(code)
 }
 
-/// The install root for `project`: the workspace root, else the project root —
-/// what `install_engine::anchor()` computes, from the walk the gate already did.
+/// `project` with the root its install acts on for its workspace root: the tree the
+/// gate judges, and reinstalls, is the one there. That is the project itself where the
+/// workspace doesn't list it. Asked only inside a workspace, so a run outside one pays
+/// for no second walk.
+fn with_install_root(mut project: Project) -> Project {
+    let inside = |workspace: &std::path::PathBuf| *workspace != project.root;
+    if project.workspace_root.as_ref().is_some_and(inside)
+        && let Some(root) = crate::pm_engine::install_root(&project.root)
+    {
+        project.workspace_root = Some(root);
+    }
+    project
+}
+
+/// The install root for `project`, from [`with_install_root`].
 fn install_root(project: &Project) -> std::path::PathBuf {
     project
         .workspace_root
@@ -544,9 +552,8 @@ fn override_pinned_names(project: &Project) -> HashSet<String> {
         .workspace_root
         .as_deref()
         .filter(|ws| *ws != project.root.as_path())
-        .and_then(|ws| std::fs::read_to_string(ws.join("package.json")).ok())
-        .and_then(|text| {
-            serde_json::from_str::<serde_json::Value>(nub_core::strip_utf8_bom(&text)).ok()
+        .and_then(|ws| {
+            nub_core::package_json::load::<serde_json::Value>(ws.join("package.json")).ok()
         });
     // `pnpm.overrides` is a pnpm-BRANDED field, so it is honored only when pnpm
     // is genuinely the incumbent (AGENTS.md's pnpm-named gate). The free presence
@@ -637,9 +644,8 @@ fn resolve_installed_manifest(start: &Path, name: &str) -> Option<InstalledPkg> 
     while let Some(d) = dir {
         let candidate = d.join("node_modules").join(name).join("package.json");
         if candidate.is_file() {
-            let version = std::fs::read_to_string(&candidate)
+            let version = nub_core::package_json::load::<serde_json::Value>(&candidate)
                 .ok()
-                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
                 .and_then(|j| j.get("version").and_then(|v| v.as_str()).map(String::from));
             return Some(InstalledPkg { version });
         }

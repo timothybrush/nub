@@ -1,8 +1,13 @@
+pub mod catalogs;
 pub mod dev_engines;
 pub mod workspace;
+mod yaml_value;
+mod yarnrc;
 
 pub use dev_engines::{DevEngineDependency, DevEngines, Engines, OnFail, dev_engines_tolerant};
 pub use workspace::{JailBuildPermission, WorkspaceConfig};
+pub use yaml_value::to_yaml_value;
+pub use yarnrc::{YarnPackageExtension, YarnPeerMeta, yarn_package_extensions, yarnrc_paths};
 
 use aube_util::overrides::OverrideMap;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -513,7 +518,7 @@ impl PackageJson {
                 format!(r#"{{"path":{}}}"#, aube_util::diag::jstr(&display))
             });
         let content =
-            std::fs::read_to_string(path).map_err(|e| Error::Io(path.to_path_buf(), e))?;
+            aube_util::package_json::read(path).map_err(|e| Error::Io(path.to_path_buf(), e))?;
         Self::parse(path, content)
     }
 
@@ -533,7 +538,7 @@ impl PackageJson {
     /// [`Error::Parse`] with the source content and a span so `miette`'s
     /// `fancy` handler renders a pointer at the offending byte.
     pub fn parse(path: &Path, content: String) -> Result<Self, Error> {
-        let json = content.strip_prefix('\u{FEFF}').unwrap_or(&content);
+        let json = aube_util::package_json::text(&content);
         match parse_json_str(path, json) {
             Ok(manifest) => Ok(manifest),
             Err(original) => Self::retry_with_duplicate_keys(json).ok_or(original),
@@ -544,12 +549,13 @@ impl PackageJson {
     /// duplicate-key tolerance as [`Self::parse`]. For call sites that
     /// report their own error and carry no path for a miette span.
     pub fn from_slice(bytes: &[u8]) -> Result<Self, serde_json::Error> {
-        if let Ok(manifest) = sonic_rs::from_slice(bytes) {
+        let json = aube_util::package_json::bytes(bytes);
+        if let Ok(manifest) = sonic_rs::from_slice(json) {
             return Ok(manifest);
         }
-        match serde_json::from_slice(bytes) {
+        match serde_json::from_slice(json) {
             Ok(manifest) => Ok(manifest),
-            Err(original) => match std::str::from_utf8(bytes) {
+            Err(original) => match std::str::from_utf8(json) {
                 Ok(json) => Self::retry_with_duplicate_keys(json).ok_or(original),
                 Err(_) => Err(original),
             },
@@ -563,7 +569,7 @@ impl PackageJson {
     /// reach this only after the fast typed parse has already failed, and keep their own
     /// error on `None`: it alone carries the offset miette renders a pointer from.
     fn retry_with_duplicate_keys(json: &str) -> Option<Self> {
-        let value = serde_json::from_str::<serde_json::Value>(json).ok()?;
+        let value: serde_json::Value = aube_util::package_json::parse(json).ok()?;
         serde_json::from_value(value).ok()
     }
 
@@ -581,6 +587,19 @@ impl PackageJson {
             .and_then(|entry| entry.get("optional"))
             .and_then(|v| v.as_bool())
             .unwrap_or(false)
+    }
+
+    /// The range of an optional peer that no other section declares. bun takes any
+    /// version for one that only `peerDependenciesMeta` names.
+    pub fn own_optional_peer(&self, name: &str) -> Option<&str> {
+        let declared = [
+            &self.dependencies,
+            &self.dev_dependencies,
+            &self.optional_dependencies,
+        ];
+        let is_only_a_peer = declared.iter().all(|section| !section.contains_key(name));
+        (is_only_a_peer && self.peer_dependency_is_optional(name))
+            .then(|| self.peer_dependencies.get(name).map_or("*", String::as_str))
     }
 
     /// Iterate over non-optional `peerDependencies` entries.
@@ -995,6 +1014,30 @@ impl PackageJson {
         out
     }
 
+    /// The `dependenciesMeta` field.
+    pub fn dependencies_meta(&self) -> Option<&serde_json::Map<String, serde_json::Value>> {
+        self.extra.get("dependenciesMeta")?.as_object()
+    }
+
+    /// The directory pnpm packs, publishes and links in place of the project's own
+    /// folder: `publishConfig.directory`.
+    pub fn publish_directory(&self) -> Option<&str> {
+        let directory = self
+            .extra
+            .get("publishConfig")?
+            .get("directory")?
+            .as_str()?;
+        Some(directory).filter(|directory| !directory.is_empty())
+    }
+
+    /// [`Self::publish_directory`], unless `publishConfig.linkDirectory` keeps the
+    /// links to this project at its own folder.
+    pub fn linked_directory(&self) -> Option<&str> {
+        let link = self.extra.get("publishConfig")?.get("linkDirectory");
+        let follows = link != Some(&serde_json::Value::Bool(false));
+        self.publish_directory().filter(|_| follows)
+    }
+
     /// Return the set of dependency names marked
     /// `dependenciesMeta.<name>.injected = true`. When present, pnpm
     /// installs a hard copy of the resolved package (typically a
@@ -1005,11 +1048,7 @@ impl PackageJson {
     /// top-level symlink to point at a freshly materialized copy
     /// under `.aube/<name>@<version>+inject_<hash>/node_modules/<name>`.
     pub fn dependencies_meta_injected(&self) -> BTreeSet<String> {
-        let Some(meta) = self
-            .extra
-            .get("dependenciesMeta")
-            .and_then(|v| v.as_object())
-        else {
+        let Some(meta) = self.dependencies_meta() else {
             return BTreeSet::new();
         };
         meta.iter()
@@ -1031,11 +1070,7 @@ impl PackageJson {
     /// `BuildPolicy` denylist. `dependenciesMeta` is a neutral
     /// package.json field, so this applies for every incumbent.
     pub fn dependencies_meta_built_false(&self) -> BTreeSet<String> {
-        let Some(meta) = self
-            .extra
-            .get("dependenciesMeta")
-            .and_then(|v| v.as_object())
-        else {
+        let Some(meta) = self.dependencies_meta() else {
             return BTreeSet::new();
         };
         meta.iter()
@@ -1582,13 +1617,9 @@ pub fn parse_json_str<T: serde::de::DeserializeOwned>(
     path: &Path,
     content: &str,
 ) -> Result<T, Error> {
-    // Strip leading UTF-8 BOM (U+FEFF, bytes EF BB BF). Notepad on
-    // Windows writes BOM by default. VS Code can be configured to do
-    // the same. serde_json does not tolerate BOM, errors at "line 1
-    // column 1". npm and pnpm both tolerate it. Without this strip,
-    // opening package.json in Notepad, saving, then running aube
-    // returns a cryptic parse error. Cheap fix, no downside.
-    let content = content.strip_prefix('\u{FEFF}').unwrap_or(content);
+    // Most of what comes here is a `package.json`; a lockfile may start with the
+    // mark as well.
+    let content = aube_util::package_json::text(content);
     if let Ok(v) = sonic_rs::from_slice(content.as_bytes()) {
         return Ok(v);
     }
