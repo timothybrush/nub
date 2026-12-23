@@ -48,6 +48,20 @@ impl Default for ParseOptions {
     }
 }
 
+/// What becomes of a required package that is made for another machine, by its `os`,
+/// `cpu` and `libc`. An optional one is always left out.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RequiredElsewhere {
+    /// As pnpm does.
+    #[default]
+    Installed,
+    /// As Yarn 2 and later do.
+    LeftOut,
+    /// Where `os` or `cpu` rules it out and it is from a registry: Bun knows of no
+    /// other package where it runs, and goes by `libc` for optional ones alone.
+    LeftOutAsInBun,
+}
+
 impl LockfileKind {
     /// Every kind, for a test that has to cover them all.
     pub const ALL: [LockfileKind; 7] = [
@@ -135,6 +149,21 @@ impl LockfileKind {
             | LockfileKind::Npm
             | LockfileKind::NpmShrinkwrap => true,
             LockfileKind::Yarn | LockfileKind::YarnBerry | LockfileKind::Bun => false,
+        }
+    }
+
+    /// What an install does with a package that something requires and that
+    /// doesn't run on this machine. npm and Yarn 1 refuse to install one, which
+    /// no install here does. Exhaustive, so a new kind has to answer.
+    pub fn required_elsewhere(self) -> RequiredElsewhere {
+        match self {
+            LockfileKind::Aube
+            | LockfileKind::Pnpm
+            | LockfileKind::Npm
+            | LockfileKind::NpmShrinkwrap
+            | LockfileKind::Yarn => RequiredElsewhere::Installed,
+            LockfileKind::YarnBerry => RequiredElsewhere::LeftOut,
+            LockfileKind::Bun => RequiredElsewhere::LeftOutAsInBun,
         }
     }
 
@@ -1199,6 +1228,17 @@ fn validate_resolution_shapes(path: &Path, graph: &LockfileGraph) -> Result<(), 
                     .map(|source| source.kind_str())
                     .unwrap_or("unknown"),
             ));
+        }
+        // The other way round: an address that a reader took for a version. A
+        // registry would be asked for a version of that name.
+        if pkg.local_source.is_none()
+            && pkg.tarball_url.is_none()
+            && !pkg.in_bundle
+            && let Some(protocol) = crate::version_protocol(&pkg.version)
+        {
+            let address = aube_util::url::without_credentials(&pkg.version);
+            let key = format!("{}@{address}", pkg.name);
+            return Err(Error::unsupported_source(path, key, protocol));
         }
     }
     Ok(())
@@ -2554,6 +2594,47 @@ mod parse_diag_tests {
         );
 
         validate_resolution_shapes(Path::new("pnpm-lock.yaml"), &graph).unwrap();
+    }
+
+    /// Whatever the reader, no registry is asked for a version that is an address.
+    #[test]
+    fn validate_resolution_shapes_rejects_a_registry_package_with_an_address_for_a_version() {
+        let check = |version: &str, tarball_url: Option<&str>| {
+            let dep_path = format!("dep@{version}");
+            let mut graph = LockfileGraph::default();
+            graph.packages.insert(
+                dep_path.clone(),
+                LockedPackage {
+                    name: "dep".to_string(),
+                    version: version.to_string(),
+                    dep_path,
+                    tarball_url: tarball_url.map(str::to_string),
+                    ..Default::default()
+                },
+            );
+            validate_resolution_shapes(Path::new("package-lock.json"), &graph)
+        };
+
+        for (version, source) in [
+            ("git+https://git.example.com/dep.git#4c1f3e2", "git+https"),
+            ("https://files.example.com/dep.tgz", "https"),
+            ("file:dep.tgz", "file"),
+            ("npm:other@1.0.0", "npm"),
+        ] {
+            let err = check(version, None).unwrap_err();
+            assert!(
+                matches!(&err, Error::UnsupportedSource { key, protocol, .. }
+                    if *key == format!("dep@{version}") && protocol == source),
+                "{version}: {err}"
+            );
+        }
+        check("1.0.0-beta.1+build", None).unwrap();
+        // The archive has an address of its own, so nothing is made of the version.
+        check(
+            "npm:other@1.0.0",
+            Some("https://registry.npmjs.org/other/-/other-1.0.0.tgz"),
+        )
+        .unwrap();
     }
 
     /// Same story for YAML — yaml_serde reports a `Location` with a

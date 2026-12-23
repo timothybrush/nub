@@ -297,12 +297,16 @@ impl Registry {
                             .map(|peer| format!("    {peer}:\n      optional: true\n"))
                             .collect();
                         format!(
-                            "\n\"{name}@npm:{version}\":\n  version: {version}\n  resolution: \"{name}@npm:{version}\"\n{}{}{}  languageName: node\n  linkType: hard\n",
+                            "\n\"{name}@npm:{version}\":\n  version: {version}\n  resolution: \"{name}@npm:{version}\"\n{}{}{}{}  languageName: node\n  linkType: hard\n",
                             section("dependencies", pkg.dependencies, &npm),
                             section("peerDependencies", pkg.peers, &|v| format!(": \"{v}\"")),
                             match pkg.meta_peers {
                                 [] => String::new(),
                                 _ => format!("  peerDependenciesMeta:\n{meta}"),
+                            },
+                            match pkg.os {
+                                [] => String::new(),
+                                _ => format!("  conditions: os={}\n", pkg.os.join(" | os=")),
                             },
                         )
                     })
@@ -6278,6 +6282,138 @@ fn a_bun_project_keeps_the_optional_peers_its_lockfile_has() {
                 let _ = std::fs::remove_file(project.dir.join(written));
             }
         }
+    }
+}
+
+/// Bun leaves out what is made for another system although it is required, and what only
+/// that needs. The lockfile keeps it for the systems it runs on, and `check` doesn't miss
+/// it. Bun doesn't know where a folder runs, and installs it.
+#[test]
+fn a_bun_project_leaves_out_a_required_package_that_does_not_run_here() {
+    let package = |spec| Package {
+        spec,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        Package {
+            os: &["aix"],
+            dependencies: &["under@1.0.0"],
+            runs: true,
+            ..package("foreign@1.0.0")
+        },
+        package("under@1.0.0"),
+        Package {
+            dependencies: &["foreign@1.0.0", "plain@1.0.0"],
+            ..package("holder@1.0.0")
+        },
+        package("plain@1.0.0"),
+        package("other@1.0.0"),
+    ]);
+    let without_foreign = |project: &Project, case: &str| {
+        let installed = ["holder", "plain", "other", "foreign", "under"]
+            .map(|name| project.entry(&format!("{name}@1.0.0")).exists());
+        assert_eq!(installed[..2], [true, true], "{case}");
+        assert_eq!(installed[3..], [false, false], "{case}");
+        for dir in ["node_modules/foreign", "a/node_modules/foreign"] {
+            assert!(
+                std::fs::symlink_metadata(project.dir.join(dir)).is_err(),
+                "{case}"
+            );
+        }
+        assert_eq!(project.commands(), Vec::<String>::new(), "{case}");
+        project.nub(&["check"]);
+        installed[2]
+    };
+    for section in ["dependencies", "devDependencies", "peerDependencies"] {
+        let project = registry.project();
+        for (file, name) in [("package.json", "app"), ("a/package.json", "a")] {
+            let mut manifest = json!({
+                "name": name, "version": "1.0.0", "dependencies": ranges(&["holder@1.0.0"]),
+            });
+            manifest[section]["foreign"] = "1.0.0".into();
+            if name == "app" {
+                manifest["dependencies"]["folder"] = "file:folder".into();
+                manifest["packageManager"] = "bun@1.3.14".into();
+                manifest["workspaces"] = json!(["a"]);
+            }
+            project.write(file, &manifest.to_string());
+        }
+        let folder = r#"{ "name": "folder", "version": "1.0.0", "os": ["aix"] }"#;
+        project.write("folder/package.json", folder);
+        project.nub(&["install"]);
+        let lock = project.read("bun.lock");
+        assert!(lock.contains(r#"["folder@file:folder", {}]"#), "{lock}");
+        for spec in ["foreign@1.0.0", "under@1.0.0"] {
+            assert!(lock.contains(&format!("[\"{spec}\"")), "{section}:\n{lock}");
+        }
+        without_foreign(&project, section);
+        for args in [&["install", "--frozen-lockfile"][..], &["install"]] {
+            for dir in ["node_modules", "a/node_modules"] {
+                let _ = std::fs::remove_dir_all(project.dir.join(dir));
+            }
+            project.nub_outside_ci(args);
+            assert_eq!(project.read("bun.lock"), lock, "{section}, {args:?}");
+            without_foreign(&project, &format!("{section}, {args:?}"));
+            assert!(
+                project
+                    .dir
+                    .join("node_modules/folder/package.json")
+                    .exists()
+            );
+        }
+        project.nub(&["add", "-W", "other"]);
+        assert!(
+            without_foreign(&project, section),
+            "{section}: `other` is added"
+        );
+        assert!(
+            project.read("bun.lock").contains("[\"foreign@1.0.0\""),
+            "{section}"
+        );
+    }
+}
+
+/// Yarn 2 and later leave out what is made for another system although it is required.
+/// Their `pnpm` linker keeps it.
+#[test]
+fn a_yarn_project_leaves_out_a_required_package_as_its_linker_does() {
+    let package = |spec, dependencies| Package {
+        spec,
+        dependencies,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        Package {
+            os: &["aix"],
+            ..package("foreign@1.0.0", &["under@1.0.0"])
+        },
+        package("holder@1.0.0", &["foreign@1.0.0", "plain@1.0.0"]),
+        package("plain@1.0.0", &[]),
+        package("under@1.0.0", &[]),
+    ]);
+    let direct = ["foreign@1.0.0", "holder@1.0.0"];
+    let locked = [
+        "foreign@1.0.0",
+        "holder@1.0.0",
+        "plain@1.0.0",
+        "under@1.0.0",
+    ];
+    for (linker, kept) in [("node-modules", false), ("pnpm", true)] {
+        let project = registry.project();
+        let manifest = json!({
+            "name": "app", "version": "1.0.0", "packageManager": "yarn@4.12.0",
+            "dependencies": ranges(&direct),
+        });
+        project.write("package.json", &manifest.to_string());
+        project.write(".yarnrc.yml", &format!("nodeLinker: {linker}\n"));
+        let lock = registry.lockfile(LockfileKind::YarnBerry, &direct, &locked);
+        project.write("yarn.lock", &lock);
+        project.nub(&["install", "--frozen-lockfile"]);
+        let installed = locked.map(|spec| project.entry(spec).exists());
+        assert_eq!(installed, [kept, true, true, kept], "{linker}");
+        let link = project.dir.join("node_modules/foreign");
+        assert_eq!(std::fs::symlink_metadata(link).is_ok(), kept, "{linker}");
+        project.nub(&["check"]);
     }
 }
 
@@ -15618,6 +15754,128 @@ fn an_npm_project_downloads_from_its_registry_what_the_lockfile_has_on_another()
     pnpm.write("pnpm-lock.yaml", &lockfile.replace(integrity, &recorded));
     let error = pnpm.nub_fails(&["install", "--frozen-lockfile"]);
     assert!(error.contains("old.invalid"), "{error}");
+}
+
+/// npm 6 writes where a package comes from in place of its version, unless that is the
+/// registry, and npm 7 and later read it so. The registry has no such version.
+#[test]
+fn an_npm_6_lockfile_installs_what_is_not_from_the_registry() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "leaf@1.0.0",
+            source: "module.exports = 'leaf 1'",
+            ..Default::default()
+        },
+        Package {
+            spec: "leaf@2.0.0",
+            source: "module.exports = 'leaf 2'",
+            ..Default::default()
+        },
+        Package {
+            spec: "branch@1.0.0",
+            source: "module.exports = 'branch, ' + require('leaf')",
+            dependencies: &["leaf@1.0.0"],
+            ..Default::default()
+        },
+        Package {
+            spec: "packed@1.0.0",
+            source: "module.exports = 'packed, ' + require('leaf')",
+            dependencies: &["leaf@1.0.0"],
+            ..Default::default()
+        },
+        Package {
+            spec: "added@1.0.0",
+            ..Default::default()
+        },
+    ]);
+    let package = |name: &str, dependency: &str| {
+        let source = format!("module.exports = '{name}, ' + require('{dependency}')");
+        let manifest = json!({
+            "name": name, "version": "3.0.0", "dependencies": { dependency: "1.0.0" },
+        });
+        (manifest.to_string(), source)
+    };
+    let (manifest, source) = package("cloned", "leaf");
+    let cloned = registry.repository(
+        "cloned",
+        &[("package.json", &manifest), ("index.js", &source)],
+    );
+    let gitconfig = registry.root.join("gitconfig");
+    let commit = git(&registry.root.join("cloned"), &gitconfig, "rev-parse HEAD");
+
+    let project = registry.project();
+    let (manifest, source) = package("folder", "branch");
+    std::fs::create_dir_all(project.dir.join("folder")).unwrap();
+    project.write("folder/package.json", &manifest);
+    project.write("folder/index.js", &source);
+    let archive = |spec: &str| {
+        let (name, version) = split(spec);
+        format!("{}{name}/-/{name}-{version}.tgz", registry.url)
+    };
+    let packed = archive("packed@1.0.0");
+    let specs = json!({
+        "cloned": cloned, "folder": "file:folder", "leaf": "2.0.0", "other": "npm:leaf@1.0.0",
+        "packed": packed,
+    });
+    let manifest = json!({ "name": "app", "version": "1.0.0", "dependencies": specs });
+    project.write("package.json", &manifest.to_string());
+
+    let published = |version: &str, spec: &str| {
+        json!({
+            "version": version, "resolved": archive(spec),
+            "integrity": registry.integrity[spec],
+        })
+    };
+    let leaf_1 = published("1.0.0", "leaf@1.0.0");
+    let requires = json!({ "leaf": "1.0.0" });
+    let mut branch = published("1.0.0", "branch@1.0.0");
+    branch["requires"] = requires.clone();
+    let lockfile = json!({
+        "name": "app", "version": "1.0.0", "lockfileVersion": 1, "requires": true,
+        "dependencies": {
+            "cloned": {
+                "version": format!("{cloned}#{commit}"), "from": cloned,
+                "requires": requires, "dependencies": { "leaf": leaf_1 },
+            },
+            "folder": {
+                "version": "file:folder", "requires": { "branch": "1.0.0" },
+                "dependencies": { "branch": branch, "leaf": leaf_1 },
+            },
+            "leaf": published("2.0.0", "leaf@2.0.0"),
+            "other": published("npm:leaf@1.0.0", "leaf@1.0.0"),
+            "packed": {
+                "version": packed, "integrity": registry.integrity["packed@1.0.0"],
+                "requires": requires, "dependencies": { "leaf": leaf_1 },
+            },
+        },
+    })
+    .to_string();
+    let loads = |after: &str| {
+        for (name, loaded) in [
+            ("cloned", "cloned, leaf 1"),
+            ("folder", "folder, branch, leaf 1"),
+            ("leaf", "leaf 2"),
+            ("other", "leaf 1"),
+            ("packed", "packed, leaf 1"),
+        ] {
+            assert_eq!(project.load(name), loaded, "{after}");
+        }
+    };
+    project.write("package-lock.json", &lockfile);
+    for args in [&["install", "--frozen-lockfile"][..], &["install"]] {
+        project.nub(args);
+        loads(&args.join(" "));
+        assert_eq!(project.read("package-lock.json"), lockfile, "{args:?}");
+        std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+    }
+    project.nub_outside_ci(&["add", "added@1.0.0"]);
+    loads("add");
+    let written = project.read("package-lock.json");
+    let written: Value = serde_json::from_str(&written).unwrap();
+    assert_eq!(written["lockfileVersion"], 3);
+    std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+    project.nub(&["install", "--frozen-lockfile"]);
+    loads("a frozen install after it");
 }
 
 /// `published` early in 2020 or at the start of 2021. [`SUMMER_2020`] is between them.
