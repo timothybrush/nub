@@ -182,7 +182,10 @@ pub async fn run(args: PatchArgs) -> Result<()> {
             if let Some(patch) = &declared
                 && !args.ignore_existing
             {
-                aube_linker::apply_multi_file_patch(&user_dir, &patch.content).map_err(|e| {
+                let applied = patch
+                    .to_linker()
+                    .apply(&user_dir, &format!("{name}@{version}"));
+                applied.map_err(|e| {
                     miette!(
                         code = aube_codes::errors::ERR_AUBE_PATCH_FAILED,
                         "failed to apply {} to the edit copy of {name}@{version}: {e}",
@@ -196,8 +199,9 @@ pub async fn run(args: PatchArgs) -> Result<()> {
         // it already carries a patch, the diff holds only the new edits
         // and `patch-commit` appends them to the patch file.
         Original::Linked(pkg_dir) => {
-            copy_dir_all(pkg_dir, &source_dir)?;
-            copy_dir_all(pkg_dir, &user_dir)?;
+            let pkg_dir = &aube_util::path::with_literal_names(pkg_dir);
+            copy_dir_all(pkg_dir, &aube_util::path::with_literal_names(&source_dir))?;
+            copy_dir_all(pkg_dir, &aube_util::path::with_literal_names(&user_dir))?;
             declared.is_none()
         }
     };

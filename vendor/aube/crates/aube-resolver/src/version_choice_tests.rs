@@ -13,7 +13,7 @@ const RELEASES: [&str; 8] = [
     "10.34.10", "11.0.0", "11.27.1", "11.28.0", "11.29.1", "12.0.0", "12.7.0", "12.30.1",
 ];
 
-type Projects = &'static [(&'static str, &'static [(&'static str, &'static str)])];
+pub(super) type Projects = &'static [(&'static str, &'static [(&'static str, &'static str)])];
 
 /// What is installed when the lockfile is written, if there is one, then what the projects
 /// ask for now, and the minor version of `util` that `wants` (or else the project `b`)
@@ -666,8 +666,9 @@ const REQUIRED: &[RequiredRow] = &[
     (
         "a lower one stays",
         &[("pins-1", "1.0.0"), ("pins-2", "1.0.0")],
+        // Up to 11.28.11 and 12.19, pnpm takes this out of the lockfile without a resolve.
         &[("pins-1", "1.0.0")],
-        ["2/2 2/2 2/2 2/1 1/1 2/2 2/1 1/1 1/1 1/1"; 2],
+        ["2/2 2/2 2/2 1/1 1/1 2/2 1/1 1/1 1/1 1/1"; 2],
     ),
     (
         "a lower one stays and is asked for again",
@@ -678,8 +679,9 @@ const REQUIRED: &[RequiredRow] = &[
     (
         "a package has a lower one of its own",
         &[("brings", "1.0.0"), ("pins-1", "1.0.0")],
+        // As above.
         &[("brings", "1.0.0")],
-        ["1/1 1/1 1/1 1/0 0/0 1/1 1/0 0/0 0/0 0/0"; 2],
+        ["1/1 1/1 1/1 0/0 0/0 1/1 0/0 0/0 0/0 0/0"; 2],
     ),
 ];
 
@@ -819,6 +821,27 @@ const BESIDE_A_HIGHER_ONE: &[Changed] = &[
         name: "an override comes that the lockfile can take",
         also: &[("leaf", "^1.0.0")],
         overrides: [&[], &[("leaf", "1.0.0")]],
+        ..UNCHANGED
+    },
+    Changed {
+        name: "an override comes that a pattern in its name keeps out of the lockfile",
+        also: &[("leaf", "^1.0.0")],
+        overrides: [&[], &[("le*", "1.0.0")]],
+        expected: "0 1 1 1 1 1",
+        ..UNCHANGED
+    },
+    Changed {
+        name: "an override comes that a pattern in its parent keeps out",
+        also: &[("leaf", "^1.0.0")],
+        overrides: [&[], &[("else*>leaf", "1.0.0")]],
+        expected: "0 1 1 1 1 1",
+        ..UNCHANGED
+    },
+    Changed {
+        name: "an override comes that its section keeps out",
+        also: &[("leaf", "^1.0.0")],
+        overrides: [&[], &[("leaf:prod", "1.0.0")]],
+        expected: "0 1 1 1 1 1",
         ..UNCHANGED
     },
     Changed {
@@ -999,11 +1022,19 @@ pub(super) fn resolver_of(
         .with_version_weights(Some(weights))
 }
 
-async fn resolve(
-    mut resolver: Resolver,
+pub(super) async fn resolve(
+    resolver: Resolver,
     projects: &[(&str, Vec<(&str, &str)>)],
     locked: Option<&LockfileGraph>,
 ) -> LockfileGraph {
+    try_resolve(resolver, projects, locked).await.unwrap()
+}
+
+pub(super) async fn try_resolve(
+    mut resolver: Resolver,
+    projects: &[(&str, Vec<(&str, &str)>)],
+    locked: Option<&LockfileGraph>,
+) -> Result<LockfileGraph, Error> {
     let mut manifests = Vec::new();
     if projects.iter().all(|(path, _)| *path != ".") {
         manifests.push((".".to_string(), manifest(&[])));
@@ -1034,7 +1065,6 @@ async fn resolve(
             &aube_workspace::Members::default(),
         )
         .await
-        .unwrap()
 }
 
 async fn install(
@@ -1046,10 +1076,10 @@ async fn install(
 }
 
 /// What `aube dedupe` starts from: the lockfile gives versions, and no edges.
-fn lockfile_gives_versions(resolver: Resolver, locked: &LockfileGraph) -> Resolver {
+pub(super) fn lockfile_gives_versions(resolver: Resolver, locked: &LockfileGraph) -> Resolver {
     resolver
         .with_preferred_versions(locked)
-        .with_recorded_peers(Arc::new(locked.clone()))
+        .with_recorded_lockfile(Arc::new(locked.clone()))
 }
 
 async fn dedupe(
@@ -1061,7 +1091,7 @@ async fn dedupe(
     resolve(resolver, projects, None).await
 }
 
-fn owned(projects: Projects) -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> {
+pub(super) fn owned(projects: Projects) -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> {
     let projects = projects.iter();
     projects
         .map(|(path, deps)| (*path, deps.to_vec()))
@@ -1124,6 +1154,49 @@ async fn a_range_takes_the_version_that_the_projects_pnpm_gives_it() {
     }
 }
 
+/// Two versions that the lockfile has weigh the same. The one tagged `latest` comes first, then
+/// one that isn't deprecated, for which the older releases don't look, then the highest.
+#[tokio::test]
+async fn among_versions_of_the_same_weight_the_tag_and_the_deprecated_ones_count() {
+    let highest = "1 1 1 1 1 1 1 1";
+    let lowest = "0 0 0 0 0 0 0 0";
+    for (latest, deprecated, expected) in [
+        ("1.2.0", None, highest),
+        ("1.0.0", None, lowest),
+        ("1.2.0", Some("1.1.0"), "1 1 1 0 0 1 0 0"),
+        ("1.0.0", Some("1.0.0"), "0 0 0 1 1 0 1 1"),
+    ] {
+        let registry = || {
+            let mut packuments = registry();
+            let util = packuments.iter_mut().find(|(name, _)| name == "util");
+            let util = &mut util.unwrap().1;
+            util.dist_tags.insert("latest".into(), latest.into());
+            if let Some(meta) = deprecated.and_then(|it| util.versions.get_mut(it)) {
+                meta.deprecated = Some("use another".into());
+            }
+            packuments
+        };
+        let pins = vec![("pins-0", "1.0.0"), ("pins-1", "1.0.0")];
+        let before = [("a", pins.clone())];
+        let after = [("a", [pins, vec![WANTS]].concat())];
+        let (mut installed, mut deduped) = (Vec::new(), Vec::new());
+        for pnpm in RELEASES {
+            let locked = resolve(resolver_of(pnpm, false, registry()), &before, None).await;
+            let install = resolver_of(pnpm, false, registry());
+            installed.push(taken(&resolve(install, &after, Some(&locked)).await));
+            let dedupe = lockfile_gives_versions(resolver_of(pnpm, true, registry()), &locked);
+            deduped.push(taken(&resolve(dedupe, &after, None).await));
+        }
+        for got in [installed, deduped] {
+            assert_eq!(
+                got.join(" "),
+                expected,
+                "{latest}, {deprecated:?}, {RELEASES:?}"
+            );
+        }
+    }
+}
+
 /// A version that the lockfile holds is only the first choice of a dedupe, and of an install
 /// that reads the manifests again. The limit for new versions and the trust policy hold for
 /// it, and where they refuse it, the range takes another one. So it does for one that is
@@ -1145,7 +1218,8 @@ async fn a_locked_version_that_a_policy_refuses_gives_way_to_another_in_range() 
             let time = format!("{year}-01-01T00:00:00.000Z");
             util.time.insert(version.clone(), time);
             if !is_refused {
-                meta.approver = Some(serde_json::json!({ "name": "release-manager" }));
+                meta.npm_user.get_or_insert_default().approver =
+                    Some(serde_json::json!({ "name": "release-manager" }));
             }
         }
         if policy == "gone" {
@@ -1158,6 +1232,7 @@ async fn a_locked_version_that_a_policy_refuses_gives_way_to_another_in_range() 
                 packument.time.insert(version.clone(), time);
             }
         }
+        packuments.retain(|(name, _)| name != "util" || policy != "unread, limit");
         packuments
     };
     let resolver = |pnpm, dedupe, policy: &str| {
@@ -1222,6 +1297,26 @@ async fn a_locked_version_that_a_policy_refuses_gives_way_to_another_in_range() 
         let deduped = resolve(deduped, &own, None).await;
         let ways = [&["util"][..], &["wants", "util"]].map(|way| minor_at(&deduped, "a", way));
         assert_eq!(ways, ["2", "1"], "{pnpm}");
+    }
+    // One that the tree has under another name is there, however new it is.
+    let aliased = [
+        ("a", vec![("needs", "1.0.0")]),
+        ("b", vec![("old", "npm:util@1.2.0")]),
+    ];
+    for pnpm in releases {
+        let fresh = resolve(resolver(pnpm, false, "limit"), &aliased, None).await;
+        let deduped = lockfile_gives_versions(resolver(pnpm, true, "limit"), &fresh);
+        let deduped = resolve(deduped, &aliased, None).await;
+        let got = [fresh, deduped].map(|graph| minor_at(&graph, "a", &["needs", "util"]));
+        assert_eq!(got, ["2", "2"], "{pnpm}");
+    }
+    // An install takes what the lockfile has, however new it is, and reads nothing about it.
+    for pnpm in releases {
+        let locked = resolve(resolver(pnpm, false, ""), &own, None).await;
+        let installed = resolver(pnpm, false, "unread, limit");
+        let installed = resolve(installed, &[("a", vec![("needs", "1.0.0")])], Some(&locked)).await;
+        let got = minor_at(&installed, "a", &["needs", "util"]);
+        assert_eq!(got, "2", "{pnpm}");
     }
     // In these releases a missing peer goes to the lockfile's version if that is higher than
     // what the tree has.
@@ -1531,6 +1626,75 @@ async fn an_optional_peer_takes_what_only_the_lockfile_has_where_pnpm_does() {
     }
 }
 
+/// Without `auto-install-peers`, only pnpm 12 looks at the lockfile for a missing peer, and
+/// from 12.21 on not for a required one.
+#[tokio::test]
+async fn a_peer_that_is_not_installed_takes_what_only_the_lockfile_has_where_pnpm_does() {
+    const RELEASES: [&str; 6] = [
+        "10.34.10", "11.29.1", "12.0.0", "12.20.0", "12.21.0", "12.30.1",
+    ];
+    for (package, expected) in [("hosts", "- - 0 0 0 -"), ("needs", "- - 0 0 - -")] {
+        let mut got = Vec::new();
+        for pnpm in RELEASES {
+            let resolver = |dedupe, installs| {
+                resolver_of(pnpm, dedupe, registry()).with_auto_install_peers(installs)
+            };
+            let before = [(".", vec![(package, "1.0.0"), ("util", "1.0.0")])];
+            let locked = resolve(resolver(false, false), &before, None).await;
+            let after = [(".", vec![(package, "1.0.0")])];
+            let resolver = lockfile_gives_versions(resolver(true, false), &locked);
+            let deduped = resolve(resolver, &after, None).await;
+            let bound = utils(&deduped).remove(package);
+            got.push(bound.map_or("-".to_string(), |it| {
+                it.split('.').nth(1).unwrap().to_string()
+            }));
+        }
+        assert_eq!(got.join(" "), expected, "{package}, for {RELEASES:?}");
+    }
+}
+
+/// With a lockfile for each project, such a peer stays as it does in a shared one, and only
+/// in the project whose lockfile has it.
+#[tokio::test]
+async fn a_peer_that_only_a_projects_own_lockfile_has_stays_in_that_project() {
+    let hosts = ("hosts", "1.0.0");
+    for pnpm in RELEASES {
+        let kept = async |per_project: bool, dedupes: bool| {
+            let resolver = |dedupe| {
+                resolver_of(pnpm, dedupe, registry()).with_lockfile_per_project(per_project)
+            };
+            // A shared lockfile gives the version to both of them.
+            let projects = |own: Pins| {
+                let mut projects = vec![("a", [&[hosts], own].concat())];
+                projects.extend(per_project.then(|| ("b", vec![hosts])));
+                projects
+            };
+            let before = projects(&[("util", "1.0.0")]);
+            let locked = resolve(resolver(false), &before, None).await;
+            let graph = if dedupes {
+                let resolver = lockfile_gives_versions(resolver(true), &locked);
+                resolve(resolver, &projects(&[]), None).await
+            } else {
+                resolve(resolver(false), &projects(&[]), Some(&locked)).await
+            };
+            // The root is there too, without dependencies.
+            let mut deps = graph.importers.iter().filter_map(|(importer, deps)| {
+                let hosts = &graph.packages[&deps.first()?.dep_path];
+                Some((importer.clone(), hosts.dependencies.contains_key("util")))
+            });
+            (deps.next().unwrap().1, deps.next())
+        };
+        for dedupes in [false, true] {
+            let (stays, _) = kept(false, dedupes).await;
+            let drops = ["11.0.0", "12.30.1"].contains(&pnpm);
+            assert_eq!(stays, !drops, "{pnpm}, dedupe: {dedupes}");
+            let own = kept(true, dedupes).await;
+            let expected = (stays, Some(("b".to_string(), false)));
+            assert_eq!(own, expected, "{pnpm}, dedupe: {dedupes}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_required_peer_goes_on_with_what_it_had_where_pnpm_does() {
     let ways: [&[&str]; 2] = [&["needs", "util"], &["nests-needs", "needs", "util"]];
@@ -1551,7 +1715,7 @@ async fn a_required_peer_goes_on_with_what_it_had_where_pnpm_does() {
                     let installed = resolve(resolver(false), &after, Some(&locked)).await;
                     let deduped = resolver(true)
                         .with_preferred_versions(&locked)
-                        .with_recorded_peers(Arc::new(locked.clone()));
+                        .with_recorded_lockfile(Arc::new(locked.clone()));
                     let deduped = resolve(deduped, &after, None).await;
                     let [installed, deduped] =
                         [installed, deduped].map(|graph| minor_at(&graph, "a", way));
@@ -1701,11 +1865,269 @@ impl Changed {
     }
 }
 
-fn overrides(rules: &[(&str, &str)]) -> aube_util::overrides::OverrideMap {
+pub(super) fn overrides(rules: &[(&str, &str)]) -> aube_util::overrides::OverrideMap {
     let rules = rules.iter();
     rules
         .map(|(key, value)| (key.to_string(), value.to_string()))
         .collect()
+}
+
+/// What an override gave stays once the override goes, as long as the range that a package
+/// declares admits it. Some releases of pnpm ask for the dependency anew if the override named
+/// it and nothing else.
+#[tokio::test]
+async fn an_override_that_goes_frees_what_its_plain_name_gave_as_in_pnpm() {
+    let releases = ["10.34.10", "11.29.1", "12.0.0", "12.16.1", "12.30.1"];
+    let projects = [("a", vec![WANTS])];
+    for (key, expected) in [
+        ("util", "1 2 1 2 2"),
+        ("util@", "1 1 1 1 1"),
+        ("util@^1.0.0", "1 1 1 1 1"),
+        ("util:prod", "1 1 1 1 1"),
+        ("ut*", "1 1 1 1 1"),
+        ("*", "1 1 1 1 1"),
+        ("wants>util", "1 1 1 1 1"),
+        ("wa*>util", "1 1 1 1 1"),
+    ] {
+        let over = overrides(&[(key, "1.1.0")]);
+        let mut got = Vec::new();
+        for pnpm in releases {
+            let resolver = resolver_of(pnpm, false, registry()).with_overrides(over.clone());
+            let mut locked = resolve(resolver, &projects, None).await;
+            locked.overrides = over.clone();
+            assert_eq!(
+                minor_at(&locked, "a", &["wants", "util"]),
+                "1",
+                "{key}, {pnpm}"
+            );
+            let installed = install(pnpm, &projects, Some(&locked)).await;
+            got.push(minor_at(&installed, "a", &["wants", "util"]));
+        }
+        assert_eq!(got.join(" "), expected, "{key}, for {releases:?}");
+    }
+}
+
+/// What an override gives to a dependency, an optional one, a required peer, an optional peer,
+/// a dependency that is a required peer too, and a peer of a project: the minor versions of a
+/// fresh install, and those where the lockfile has 1.1.0 for all of them and the override
+/// comes. Once one that removes something goes, everything is back.
+#[tokio::test]
+async fn an_override_reaches_the_dependencies_that_its_key_names_as_in_pnpm() {
+    const PACKAGES: [&str; 5] = ["wants", "may-want", "needs", "hosts", "both"];
+    let mut packuments = registry();
+    let mut may_want = make_packument("may-want", &["1.0.0"], "1.0.0");
+    let meta = may_want.versions.get_mut("1.0.0").unwrap();
+    let on_util = ("util".to_string(), "^1.0.0".to_string());
+    meta.optional_dependencies.extend([on_util.clone()]);
+    let mut both = required_peer("both", "util", "^1.0.0");
+    let meta = both.versions.get_mut("1.0.0").unwrap();
+    meta.dependencies.extend([on_util]);
+    packuments.extend([("may-want".into(), may_want), ("both".into(), both)]);
+
+    let all = PACKAGES.map(|name| (name, "1.0.0"));
+    let projects = [("a", all.to_vec()), ("b", vec![("peer:util", "^1.0.0")])];
+    let util = ("util", "1.1.0");
+    let with_util = [("a", [&all[..], &[util]].concat()), ("b", vec![util])];
+    let package = |graph: &LockfileGraph, name: &str| {
+        let mut packages = graph.packages.values().filter(|pkg| pkg.name == name);
+        packages.next().unwrap().clone()
+    };
+    let minors = |graph: &LockfileGraph| {
+        let of_package = |name| package(graph, name).dependencies.get("util").cloned();
+        let mut own = graph.importers["b"].iter();
+        let own = own.find(|dep| dep.name == "util");
+        let own = own.map(|dep| graph.packages[&dep.dep_path].version.clone());
+        let versions = PACKAGES.into_iter().map(of_package).chain([own]);
+        let minors = versions.map(|version| {
+            let minor = version.map(|version| version.split('.').nth(1).unwrap().to_string());
+            minor.unwrap_or("-".to_string())
+        });
+        minors.collect::<Vec<_>>().join(" ")
+    };
+    for (key, value, fresh, late) in [
+        ("util", "1.0.0", "0 0 0 0 0 0", "0 0 0 0 0 0"),
+        ("util@", "1.0.0", "0 0 0 0 0 0", "0 0 0 0 0 0"),
+        ("util@^1.0.0", "1.0.0", "0 0 0 0 0 0", "0 0 0 0 0 0"),
+        ("ut*", "1.0.0", "0 0 0 0 0 0", "0 0 0 0 0 0"),
+        ("util:prod", "1.0.0", "0 2 2 2 2 2", "0 1 1 1 1 1"),
+        ("util:optional", "1.0.0", "2 0 2 2 2 2", "1 0 1 1 1 1"),
+        ("util:peer", "1.0.0", "2 2 0 0 0 0", "1 1 0 0 0 0"),
+        ("wants>util", "1.0.0", "0 2 2 2 2 2", "0 1 1 1 1 1"),
+        ("wants>ut*", "1.0.0", "0 2 2 2 2 2", "0 1 1 1 1 1"),
+        ("wa*>util", "1.0.0", "0 2 2 2 2 2", "0 1 1 1 1 1"),
+        (
+            "may-want>util:optional",
+            "1.0.0",
+            "2 0 2 2 2 2",
+            "1 0 1 1 1 1",
+        ),
+        ("may-want>util:prod", "1.0.0", "2 2 2 2 2 2", "1 1 1 1 1 1"),
+        ("util", "-", "- - - - - -", "- - - - - -"),
+        ("ut*", "-", "- - - - - -", "- - - - - -"),
+        ("util:prod", "-", "- 2 2 2 2 2", "- 1 1 1 1 1"),
+        ("util:optional", "-", "2 - 2 2 2 2", "1 - 1 1 1 1"),
+        ("util:peer", "-", "2 2 - - 2 -", "1 1 - - 1 -"),
+    ] {
+        for pnpm in ["11.13.0", "11.29.1", "12.0.0", "12.16.1", "12.30.1"] {
+            // An optional peer kept its place there without a range.
+            if (key, value, pnpm) == ("util", "-", "12.0.0") {
+                continue;
+            }
+            let resolver = || resolver_of(pnpm, false, packuments.clone());
+            let overridden = || resolver().with_overrides(overrides(&[(key, value)]));
+            let mut given = resolve(overridden(), &projects, None).await;
+            // The last one is a project's own peer, which no key for a section is for yet.
+            let seen = |all: &str| match key.starts_with("util:") {
+                true => all.rsplit_once(' ').unwrap().0.to_string(),
+                false => all.to_string(),
+            };
+            let case = format!("{key}: {value}, {pnpm}");
+            assert_eq!(seen(&minors(&given)), seen(fresh), "{case}");
+            let range = package(&given, "needs").peer_dependencies;
+            let locked = resolve(resolver(), &with_util, None).await;
+            let locked = resolve(resolver(), &projects, Some(&locked)).await;
+            assert_eq!(minors(&locked), "1 1 1 1 1 1", "{pnpm}");
+            let changed = resolve(overridden(), &projects, Some(&locked)).await;
+            let case = format!("{key}: {value} comes, {pnpm}");
+            assert_eq!(seen(&minors(&changed)), seen(late), "{case}");
+            assert_eq!(
+                package(&changed, "needs").peer_dependencies,
+                range,
+                "{case}"
+            );
+            if value == "-" {
+                given.overrides = overrides(&[(key, value)]);
+                let restored = resolve(resolver(), &projects, Some(&given)).await;
+                let case = format!("{key}: {value} goes, {pnpm}");
+                assert_eq!(minors(&restored), "2 2 2 2 2 2", "{case}");
+            }
+        }
+    }
+}
+
+/// What an override takes away is missing. The project that had it installs it for the packages
+/// that need it, and a folder with a dependency that is a peer, too, goes on with the first.
+#[tokio::test]
+async fn an_override_that_removes_one_section_leaves_the_others_to_be_installed() {
+    let removes = |key| overrides(&[(key, "-")]);
+    let util = ("util", "^1.0.0");
+    let folder = tempfile::tempdir().unwrap();
+    let manifest = r#"{
+        "name": "kit",
+        "version": "1.0.0",
+        "dependencies": { "util": "^1.0.0" },
+        "peerDependencies": { "util": "^1.0.0" }
+    }"#;
+    std::fs::create_dir(folder.path().join("kit")).unwrap();
+    std::fs::write(folder.path().join("kit/package.json"), manifest).unwrap();
+    for pnpm in ["12.17.0", "12.30.1"] {
+        let resolver = resolver_of(pnpm, false, registry()).with_overrides(removes("util:prod"));
+        let projects = [("a", vec![util, ("needs", "1.0.0")])];
+        let graph = resolve(resolver, &projects, None).await;
+        let own: Vec<&str> = graph.importers["a"].iter().map(|dep| &*dep.name).collect();
+        assert_eq!(own, ["needs"], "{pnpm}");
+        assert_eq!(minor_at(&graph, "a", &["needs", "util"]), "2", "{pnpm}");
+
+        let resolver = resolver_of(pnpm, false, registry()).with_overrides(removes("util:peer"));
+        let resolver = resolver.with_project_root(folder.path().to_path_buf());
+        let graph = resolve(resolver, &[(".", vec![("kit", "file:./kit")])], None).await;
+        assert_eq!(minor_at(&graph, ".", &["kit", "util"]), "2", "{pnpm}");
+        let kit = graph
+            .packages
+            .values()
+            .find(|package| package.name == "kit");
+        assert!(kit.unwrap().peer_dependencies.is_empty(), "{pnpm}");
+
+        // One that is named in `peerDependenciesMeta` alone is a peer, too.
+        for (key, is_left) in [
+            ("util:peer", false),
+            ("ut*:peer", false),
+            ("util:prod", true),
+        ] {
+            let mut names_util = required_peer("names-util", "util", "*");
+            let meta = names_util.versions.get_mut("1.0.0").unwrap();
+            meta.peer_dependencies.clear();
+            let optional = aube_registry::PeerDepMeta { optional: true };
+            meta.peer_dependencies_meta.insert("util".into(), optional);
+            let registry = [("names-util".to_string(), names_util)];
+            let resolver = resolver_of(pnpm, false, registry).with_overrides(removes(key));
+            let projects = [("a", vec![("names-util", "1.0.0")])];
+            let graph = resolve(resolver, &projects, None).await;
+            let listed = &graph.packages["names-util@1.0.0"].peer_dependencies;
+            assert_eq!(listed.contains_key("util"), is_left, "{key}, {pnpm}");
+        }
+    }
+}
+
+/// pnpm installs something for a missing peer that no manifest declares. An override for the
+/// package with the peer, or for peers, changes the range alone. One for the name gives what is
+/// installed, whatever the tree and the lockfile have.
+#[tokio::test]
+async fn an_override_for_a_name_alone_gives_what_is_installed_for_a_missing_peer() {
+    let installed = |graph: &LockfileGraph| {
+        let needs = graph.packages.values().find(|pkg| pkg.name == "needs");
+        let Some(tail) = needs.unwrap().dependencies.get("util") else {
+            return "nothing".to_string();
+        };
+        let util = &graph.packages[&format!("util@{tail}")];
+        format!("{}@{}", util.registry_name(), util.version)
+    };
+    // While `wants` keeps the locked version alive, only some releases leave it.
+    const VARIES: &str = "";
+    for (rules, fresh, late) in [
+        (&[("needs>util", "1.0.0")][..], "util@1.0.0", "util@1.0.0"),
+        (
+            &[("needs>util", "npm:leaf@1.0.0")],
+            "util@1.2.0",
+            "util@1.1.0",
+        ),
+        (
+            &[("util:peer", "npm:leaf@1.0.0")],
+            "util@1.2.0",
+            "util@1.1.0",
+        ),
+        (&[("util", "npm:leaf@1.0.0")], "leaf@1.0.0", "leaf@1.0.0"),
+        (
+            &[("util", "1.1.0"), ("needs>util", "1.0.0")],
+            "util@1.1.0",
+            "util@1.1.0",
+        ),
+        (
+            &[("util@", "1.1.0"), ("needs>util", ">=1.0.0")],
+            "util@1.1.0",
+            "util@1.1.0",
+        ),
+        (
+            &[("util", "npm:leaf@1.0.0"), ("wants>util", "1.1.0")],
+            "leaf@1.0.0",
+            VARIES,
+        ),
+        (
+            &[("util", "-"), ("needs>util", "1.0.0")],
+            "nothing",
+            "nothing",
+        ),
+    ] {
+        for pnpm in ["11.29.1", "12.16.1", "12.30.1"] {
+            for others in [&[][..], &[WANTS]] {
+                let all = [&[("needs", "1.0.0")], others].concat();
+                let projects = [("a", all.clone())];
+                let with_util = [("a", [&all[..], &[("util", "1.1.0")]].concat())];
+                let resolver = || resolver_of(pnpm, false, registry());
+                let overridden = || resolver().with_overrides(overrides(rules));
+                let case = format!("{rules:?} beside {others:?}, {pnpm}");
+                let given = resolve(overridden(), &projects, None).await;
+                assert_eq!(installed(&given), fresh, "{case}");
+                let locked = resolve(resolver(), &with_util, None).await;
+                let locked = resolve(resolver(), &projects, Some(&locked)).await;
+                assert_eq!(installed(&locked), "util@1.1.0", "{pnpm}");
+                let given = resolve(overridden(), &projects, Some(&locked)).await;
+                if late != VARIES {
+                    assert_eq!(installed(&given), late, "{case}, over a lockfile");
+                }
+            }
+        }
+    }
 }
 
 /// `hook` keeps both peers, so neither is hoisted anew for it. `both` would get the `util` of
@@ -1780,6 +2202,154 @@ async fn a_changed_configuration_moves_what_it_moves_in_pnpm() {
         }
         let name = row.name;
         assert_eq!(got.join(" "), row.expected, "{name}, for {RELEASES:?}");
+    }
+}
+
+/// A catalog with the entry `util`, or the alias `other-util` of it.
+fn util_catalog(entry: &str, range: &str) -> BTreeMap<String, BTreeMap<String, String>> {
+    let range = match entry {
+        "util" => range.to_string(),
+        _ => format!("npm:util@{range}"),
+    };
+    let entries = BTreeMap::from([(entry.to_string(), range)]);
+    BTreeMap::from([("default".to_string(), entries)])
+}
+
+/// What has 1.1.0 there: a package of `b`, or `b` itself.
+const BELOW: (&str, &str) = ("pins-1", "1.0.0");
+const ITSELF: (&str, &str) = ("util", "1.1.0");
+
+/// `a` uses the entry, which was recorded at 1.0.0 and admits every version. `b` has 1.1.0 by
+/// `other`, and `c` has it too if it `had` the entry.
+async fn recorded_entry(
+    resolver: impl Fn() -> Resolver,
+    entry: &'static str,
+    other: (&'static str, &'static str),
+    had: bool,
+) -> LockfileGraph {
+    let alias = (entry, "npm:util@1.1.0");
+    let c = had.then_some(if entry == "util" { ITSELF } else { alias });
+    let projects = [
+        ("a", vec![(entry, "catalog:")]),
+        ("b", vec![other]),
+        ("c", c.into_iter().collect()),
+    ];
+    let exact = resolver().with_catalogs(util_catalog(entry, "1.0.0"));
+    let mut locked = resolve(exact, &projects, None).await;
+    let recorded = locked.catalogs.get_mut("default").unwrap();
+    recorded.get_mut(entry).unwrap().specifier =
+        util_catalog(entry, "^1.0.0")["default"][entry].clone();
+    for dep in locked.importers.get_mut("c").unwrap() {
+        dep.specifier = Some("catalog:".to_string());
+    }
+    locked
+}
+
+/// The same projects, once `c` uses the entry and has something new.
+fn users_of(
+    entry: &'static str,
+    other: (&'static str, &'static str),
+) -> [(&'static str, Vec<(&'static str, &'static str)>); 3] {
+    [
+        ("a", vec![(entry, "catalog:")]),
+        ("b", vec![other]),
+        ("c", vec![(entry, "catalog:"), ("other", "1.0.0")]),
+    ]
+}
+
+/// A new user of an entry of which something changed: its range, still with 1.0.0 in it or
+/// without it, and the version that the projects have, by an override. And one beside a project
+/// that has 1.1.0 itself, where only the record speaks for the lower version.
+#[tokio::test]
+async fn what_a_catalogs_entry_records_counts_as_long_as_it_does_in_pnpm() {
+    const WIDER: &str = ">=1.0.0 <2";
+    for (range, overridden, other, expected) in [
+        ("^1.0.0", false, ITSELF, "0 0 0 0 1 1 0 0"),
+        (WIDER, false, BELOW, "1 1 1 1 1 1 0 0"),
+        (">=1.1.0 <2", false, BELOW, "1 1 1 1 1 1 1 1"),
+        ("^1.0.0", true, BELOW, "1 1 1 1 1 1 1 1"),
+    ] {
+        let mut got = Vec::new();
+        for pnpm in [
+            "10.13.1", "10.34.10", "11.21.0", "11.29.1", "12.0.0", "12.28.0", "12.29.0", "12.30.1",
+        ] {
+            let plain = || resolver_of(pnpm, false, registry());
+            let locked = recorded_entry(plain, "util", other, false).await;
+            let mut resolver = plain().with_catalogs(util_catalog("util", range));
+            if overridden {
+                resolver = resolver.with_overrides(overrides(RANGE));
+            }
+            let graph = resolve(resolver, &users_of("util", other), Some(&locked)).await;
+            got.push(minor_at(&graph, "c", &["util"]));
+        }
+        assert_eq!(
+            got.join(" "),
+            expected,
+            "{range}, {other:?}, override: {overridden}"
+        );
+    }
+}
+
+/// The minor version of `util` that a project gets which comes to use the entry, and one that
+/// the lockfile has at another version than the entry, after an install and after a dedupe.
+#[tokio::test]
+async fn a_catalogs_entry_gives_the_version_that_is_recorded_for_it_where_it_does_in_pnpm() {
+    for (pnpm, of_range, of_alias) in [
+        ("10.13.1", "0/0 1/0", "0/0 1/0"),
+        ("10.14.0", "0/1 1/1", "0/1 1/1"),
+        ("11.17.0", "0/1 1/1", "0/1 1/1"),
+        ("11.18.0", "0/0 1/0", "0/0 1/0"),
+        ("11.21.0", "0/0 1/0", "0/0 1/0"),
+        ("11.22.0", "0/0 0/0", "0/0 1/0"),
+        ("11.29.1", "0/0 0/0", "0/0 1/0"),
+        ("12.0.0", "1/1 1/1", "1/1 1/1"),
+        ("12.28.0", "1/1 1/1", "1/1 1/1"),
+        ("12.29.0", "0/1 0/1", "1/1 1/1"),
+        ("12.30.1", "0/1 0/1", "1/1 1/1"),
+    ] {
+        for (entry, expected) in [("util", of_range), ("other-util", of_alias)] {
+            let mut got = Vec::new();
+            for had in [false, true] {
+                let locked =
+                    recorded_entry(|| resolver_of(pnpm, false, registry()), entry, BELOW, had);
+                let locked = locked.await;
+                let resolver = |dedupe| {
+                    let catalog = util_catalog(entry, "^1.0.0");
+                    resolver_of(pnpm, dedupe, registry()).with_catalogs(catalog)
+                };
+                let after = users_of(entry, BELOW);
+                let installed = resolve(resolver(false), &after, Some(&locked)).await;
+                let deduping = lockfile_gives_versions(resolver(true), &locked);
+                let deduped = resolve(deduping, &after, None).await;
+                assert_eq!(minor_at(&installed, "a", &[entry]), "0", "{pnpm} {entry}");
+                let taken = [installed, deduped].map(|graph| minor_at(&graph, "c", &[entry]));
+                got.push(taken.join("/"));
+            }
+            assert_eq!(got.join(" "), expected, "{pnpm} {entry}");
+        }
+    }
+}
+
+/// A project that comes to use the entry gets that version in Nub's own projects, too. An
+/// update takes the newest one, and what a project has stays.
+#[tokio::test]
+async fn a_catalogs_entry_gives_the_version_that_is_recorded_for_it_in_nubs_own_projects() {
+    let own = || resolver(registry()).with_peer_hoisting(PeerHoisting::Pnpm11);
+    let updates: Unlocked = Arc::new(|name, _| name == "util");
+    for (had, update, expected) in [
+        (false, false, "0"),
+        (true, false, "1"),
+        (false, true, "2"),
+        (true, true, "2"),
+    ] {
+        let locked = recorded_entry(own, "util", BELOW, had).await;
+        let mut resolver = own().with_catalogs(util_catalog("util", "^1.0.0"));
+        if update {
+            resolver = resolver.with_unlocked("c".into(), updates.clone());
+        }
+        let graph = resolve(resolver, &users_of("util", BELOW), Some(&locked)).await;
+        let got = minor_at(&graph, "c", &["util"]);
+        assert_eq!(got, expected, "had {had}, update {update}");
     }
 }
 
@@ -1888,90 +2458,32 @@ async fn an_override_that_changes_no_range_moves_nothing() {
     }
 }
 
-/// A package of the bundled primer without dependencies, a version that the primer dropped,
-/// and the highest one of that line. A higher line follows, so that nothing but the dropped
-/// version makes the resolver ask the registry.
-fn dropped_by_the_primer() -> Option<(String, String, String)> {
-    let parse = |version: &str| node_semver::Version::parse(version).ok();
-    crate::primer::names().find_map(|name| {
-        let seed = crate::primer::get(name).filter(|seed| seed.sparse)?;
-        let versions = seed.packument().versions;
-        versions.iter().find_map(|(highest, meta)| {
-            let it = parse(highest).filter(|it| it.pre_release.is_empty() && it.patch > 0)?;
-            let dropped = format!("{}.{}.{}", it.major, it.minor, it.patch - 1);
-            let has_dependencies = !meta.dependencies.is_empty()
-                || !meta.optional_dependencies.is_empty()
-                || !meta.peer_dependencies.is_empty();
-            let mut others = versions.keys().filter_map(|version| parse(version));
-            let is_followed = others.any(|other| other.major == it.major && other.minor > it.minor);
-            let fits = is_followed && !has_dependencies && !versions.contains_key(&dropped);
-            fits.then(|| (name.to_string(), dropped, highest.clone()))
-        })
-    })
-}
-
-/// The primer has neither the publish time nor the weight of a version that it dropped.
+/// Which of two versions of the same weight comes first is up to the package's metadata.
+/// Without a network the cache has it.
 #[tokio::test]
-async fn a_version_that_the_primer_dropped_can_be_the_one_to_take() {
-    let Some((name, dropped, highest)) = dropped_by_the_primer() else {
-        return;
-    };
-    let mut full = make_packument(&name, &[&dropped, &highest], &highest);
-    for version in [&dropped, &highest] {
-        let time = "2020-01-01T00:00:00.000Z".to_string();
-        full.time.insert(version.clone(), time);
-    }
-    let (registry, _, server) = crate::tests::serve(&[full]).await;
-    let resolver = |pnpm, dedupe| {
-        let policy = DependencyPolicy {
-            trust_check: None,
-            ..Default::default()
-        };
-        let mut resolver = resolver_of(pnpm, dedupe, []);
-        resolver.client = Arc::new(aube_registry::client::RegistryClient::new(&registry));
-        resolver
-            .with_force_metadata_primer(true)
-            .with_dependency_policy(policy)
-    };
-    let line = format!("~{}", dropped.rsplit_once('.').unwrap().0);
-    let in_range = ("a", vec![(name.as_str(), line.as_str())]);
-    let exact = ("b", vec![(name.as_str(), dropped.as_str())]);
-    let taken = |graph: &LockfileGraph| {
-        graph.packages[&graph.importers["a"][0].dep_path]
-            .version
-            .clone()
-    };
-    // Whether a specifier of another project counts.
-    for (pnpm, counts) in [("10.34.10", true), ("11.29.1", true), ("12.30.1", false)] {
-        let alone = [in_range.clone()];
-        let fresh = resolve(resolver(pnpm, false), &alone, None).await;
-        assert_eq!(taken(&fresh), highest, "{name}@{line} alone, {pnpm}");
+async fn cached_metadata_tells_equals_apart_without_a_network() {
+    let util = make_packument("util", &["1.0.0", "1.1.0"], "1.0.0");
+    let project = |importer, range| (importer, vec![("util", range)]);
+    let before = [project("b", "1.0.0"), project("c", "1.1.0")];
+    let after = [&before[..], &[project("a", "^1.0.0")]].concat();
+    let online = [("util".to_string(), util.clone())];
+    let locked = resolve(resolver_of("12.30.1", false, online), &before, None).await;
 
-        let both = [in_range.clone(), exact.clone()];
-        let fresh = resolve(resolver(pnpm, false), &both, None).await;
-        let expected = if counts { &dropped } else { &highest };
-        assert_eq!(
-            taken(&fresh),
-            *expected,
-            "{name}@{line} beside {dropped}, {pnpm}"
-        );
-
-        let limit = MinimumReleaseAge {
-            limit: AgeLimit::Minutes(1440),
-            strict: true,
-            ..Default::default()
-        };
-        let locked = resolve(resolver(pnpm, false), std::slice::from_ref(&exact), None).await;
-        let deduped = lockfile_gives_versions(resolver(pnpm, true), &locked);
-        let deduped = deduped.with_minimum_release_age(Some(limit));
-        let deduped = resolve(deduped, &alone, None).await;
-        assert_eq!(
-            taken(&deduped),
-            dropped,
-            "{name}@{line} in a dedupe, {pnpm}"
-        );
-    }
-    server.abort();
+    let cache = tempfile::tempdir().unwrap();
+    let client = aube_registry::client::RegistryClient::new("http://127.0.0.1:1/")
+        .with_network_mode(aube_registry::NetworkMode::Offline);
+    client.replace_packument_cache(&RegistryPackage::configured("util"), cache.path(), &util);
+    let policy = DependencyPolicy {
+        trust_check: None,
+        ..Default::default()
+    };
+    let mut offline = resolver_of("12.30.1", true, []);
+    offline.client = Arc::new(client);
+    let offline = offline
+        .with_packument_cache(cache.path().to_path_buf())
+        .with_dependency_policy(policy);
+    let deduped = resolve(lockfile_gives_versions(offline, &locked), &after, None).await;
+    assert_eq!(utils(&deduped)["a"], "1.0.0");
 }
 
 /// The metadata that `--prefer-offline` finds in the cache can be older than the version.
@@ -1990,7 +2502,7 @@ async fn a_dedupe_keeps_a_version_that_the_cached_metadata_lacks() {
         .with_network_mode(aube_registry::NetworkMode::PreferOffline);
     let cache = tempfile::tempdir().unwrap();
     let package = RegistryPackage::configured("util");
-    client.seed_full_packument_cache(&package, cache.path(), &util(&["1.0.0"]), None, None, true);
+    client.replace_full_packument_cache(&package, cache.path(), &util(&["1.0.0"]));
 
     let locked = install("12.30.1", &[("a", vec![("util", "1.1.0")])], None).await;
     let mut resolver = resolver_of("12.30.1", true, []);

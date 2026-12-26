@@ -1,13 +1,13 @@
 use tracing::{debug, trace, warn};
 
-use crate::patches::apply_multi_file_patch;
 use crate::sweep::{
-    EntryState, classify_entry_state, dir_link_is_current, mkdirp, remove_dir_all_with_retry,
-    sweep_stale_top_level_entries, try_remove_entry,
+    EntryState, classify_entry_state, clear_store_entry, dir_link_is_current, mkdirp,
+    remove_dir_all_with_retry, sweep_stale_top_level_entries, with_transient_retry,
 };
 use crate::{Error, LinkStats, LinkStrategy, Linker, sys};
 use aube_lockfile::{LockedPackage, LockfileGraph, shared_local_dep_path};
-use aube_store::{PackageIndex, StoredFile};
+use aube_store::{PackageIndex, StoredFile, copy_stays};
+use sha2::Digest as _;
 use std::collections::{BTreeMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -22,6 +22,26 @@ fn child_dep_path(graph: &LockfileGraph, name: &str, value: &str) -> String {
         .edge_target(name, value)
         .or_else(|| shared_local_dep_path(name, value))
         .unwrap_or_else(|| format!("{name}@{value}"))
+}
+
+/// The file beside a package that says its build has ended. It goes when the entry goes.
+/// The name has the embedder's in it, as somebody finds it in their `node_modules`.
+pub fn build_marker_path(package_dir: &Path, name: &str) -> PathBuf {
+    let name = hex::encode(sha2::Sha256::digest(name));
+    package_dir.with_file_name(format!("{}{name}", build_marker_prefix()))
+}
+
+fn build_marker_prefix() -> String {
+    format!(".{}-side-effects-cache-", aube_util::prog())
+}
+
+/// Whether a build has worked on the package, or is at work on it. While it is, there is a copy
+/// from before, whose name starts as the marker's does.
+fn has_build(package_dir: &Path) -> bool {
+    let prefix = build_marker_prefix();
+    let beside = package_dir.parent().map(std::fs::read_dir);
+    let mut names = beside.into_iter().flatten().flatten().flatten();
+    names.any(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
 }
 
 /// Where a package in the virtual store finds its dependency `name`, given the
@@ -73,28 +93,106 @@ fn materialize_tmp_name() -> String {
     )
 }
 
-fn place_materialized_entry(src: &Path, dst: &Path) -> io::Result<MaterializePlacement> {
+/// Move a finished entry to the name that everyone finds it by. An entry that is there stays,
+/// since another process was faster, unless it is one to replace.
+fn place_materialized_entry(
+    src: &Path,
+    dst: &Path,
+    pkg: &LockedPackage,
+) -> Result<MaterializePlacement, Error> {
     const MAX_ATTEMPTS: u32 = 5;
     let mut backoff_ms = 20u64;
     let mut attempt = 0;
-    loop {
+    let mut replaced = Vec::new();
+    let placed = loop {
         match std::fs::rename(src, dst) {
-            Ok(()) => return Ok(MaterializePlacement::Placed),
-            Err(_) if dst.exists() => return Ok(MaterializePlacement::LostRace),
+            Ok(()) => break Ok(MaterializePlacement::Placed),
+            Err(_) if copy_stays(dst) => break Ok(MaterializePlacement::LostRace),
+            Err(_) if dst.exists() => {
+                let aside = dst.with_file_name(materialize_tmp_name());
+                if move_aside(dst, &aside).is_err() {
+                    // What a program has open is mostly whole. The mark says as little as that
+                    // its package was fetched again, or is to be put in place anew.
+                    let is_whole = has_all_of(src, dst).unwrap_or(false);
+                    if is_whole && aube_store::keep_copy(dst) {
+                        break Ok(MaterializePlacement::LostRace);
+                    }
+                    if let Err(e) = make_way(dst, &aside) {
+                        break Err(Error::not_replaced(pkg, dst, e));
+                    }
+                }
+                replaced.push(aside);
+            }
             Err(err) if is_transient_rename_error(&err) && attempt < MAX_ATTEMPTS - 1 => {
                 thread::sleep(Duration::from_millis(backoff_ms));
                 backoff_ms = backoff_ms.saturating_mul(2);
                 attempt += 1;
             }
-            Err(err) => return Err(err),
+            Err(err) => break Err(Error::Io(dst.to_path_buf(), err)),
+        }
+    };
+    for entry in replaced {
+        let _ = std::fs::remove_dir_all(entry);
+    }
+    placed
+}
+
+/// Test-only: entries that can't be moved, each with the error for it.
+#[cfg(test)]
+pub(crate) static UNMOVABLE: std::sync::Mutex<Vec<(PathBuf, io::ErrorKind)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Move the entry away, unless another install that replaces it too has just done that.
+fn move_aside(dst: &Path, aside: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    if let Some((_, kind)) = UNMOVABLE
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(entry, _)| entry == dst)
+    {
+        return Err((*kind).into());
+    }
+    match std::fs::rename(dst, aside) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        moved => moved,
+    }
+}
+
+/// Free the name `dst`, which Windows refuses while a program has a file in it open.
+fn make_way(dst: &Path, aside: &Path) -> io::Result<()> {
+    with_transient_retry(|| match move_aside(dst, aside) {
+        // A folder in the lower layer of a container image. Its files can go one by one.
+        Err(e) if e.kind() == io::ErrorKind::CrossesDevices => aube_store::remove_entry(dst),
+        moved => moved,
+    })
+}
+
+/// Whether the folder `old` has all that `new` has, with the same content. What a build added
+/// to `old` doesn't count.
+fn has_all_of(new: &Path, old: &Path) -> io::Result<bool> {
+    for entry in std::fs::read_dir(new)? {
+        let (new, old) = entry.map(|entry| (entry.path(), old.join(entry.file_name())))?;
+        let is_same = if aube_util::fs::is_real_dir(&new) {
+            aube_util::fs::is_real_dir(&old) && has_all_of(&new, &old)?
+        } else if let Ok(target) = std::fs::read_link(&new) {
+            std::fs::read_link(&old)? == target
+        } else {
+            std::fs::read(&new)? == std::fs::read(&old)?
+        };
+        if !is_same {
+            return Ok(false);
         }
     }
+    Ok(true)
 }
 
 fn is_transient_rename_error(err: &io::Error) -> bool {
     if matches!(
         err.kind(),
         io::ErrorKind::AlreadyExists
+            // An entry that another process moved away right after the rename met it.
+            | io::ErrorKind::DirectoryNotEmpty
             | io::ErrorKind::PermissionDenied
             | io::ErrorKind::Interrupted
             | io::ErrorKind::WouldBlock
@@ -108,7 +206,7 @@ fn is_transient_rename_error(err: &io::Error) -> bool {
     // unrelated errno that must not be treated as a retriable rename.
     #[cfg(windows)]
     {
-        return crate::sweep::is_transient_fs_error(err);
+        crate::sweep::is_transient_fs_error(err)
     }
     #[cfg(not(windows))]
     false
@@ -127,7 +225,7 @@ fn is_transient_rename_error(err: &io::Error) -> bool {
 /// retry: they already fall through to this copy, so retrying them too would
 /// double the worst-case stall per file for no added recovery.
 fn copy_through_transients(src: &Path, dst: &Path) -> io::Result<()> {
-    crate::sweep::with_transient_retry(|| replacing_name(dst, || copy_new_file(src, dst)))
+    with_transient_retry(|| replacing_name(dst, || copy_new_file(src, dst)))
 }
 
 /// Run `create`, which must fail rather than open an existing `dst`. If the
@@ -384,13 +482,15 @@ impl Linker {
                         index.len()
                     )
                 });
-        let pkg_nm_dir = self
-            .virtual_store
-            .join(subdir)
-            .join("node_modules")
-            .join(&pkg.name);
+        let final_entry = self.virtual_store.join(subdir);
+        let pkg_nm_dir = final_entry.join("node_modules").join(&pkg.name);
 
-        if pkg_nm_dir.exists() {
+        let is_changed = || pkg.lookup_patch(&self.patches).is_some() || has_build(&pkg_nm_dir);
+        if pkg_nm_dir.exists()
+            && self
+                .store
+                .shared_copy_stays(&final_entry, &pkg_nm_dir, index, is_changed)
+        {
             self.reconcile_virtual_store_entry(dep_path, graph, pkg, nested_link_targets)?;
             trace!("virtual store hit: {dep_path}");
             stats.packages_cached += 1;
@@ -427,7 +527,6 @@ impl Linker {
 
         // Atomically move the dep_path entry from the temp dir to the final location.
         let tmp_entry = tmp_base.join(subdir);
-        let final_entry = self.virtual_store.join(subdir);
 
         // Ensure the parent of the final entry exists (e.g. for scoped packages).
         if let Some(parent) = final_entry.parent()
@@ -437,7 +536,7 @@ impl Linker {
             return Err(e);
         }
 
-        match place_materialized_entry(&tmp_entry, &final_entry) {
+        match place_materialized_entry(&tmp_entry, &final_entry, pkg) {
             Ok(MaterializePlacement::Placed) => {
                 trace!("atomically placed {subdir} in virtual store");
             }
@@ -455,7 +554,7 @@ impl Linker {
             }
             Err(e) => {
                 let _ = std::fs::remove_dir_all(&tmp_base);
-                return Err(Error::Io(final_entry, e));
+                return Err(e);
             }
         }
 
@@ -501,6 +600,7 @@ impl Linker {
             graph,
             pkg,
             nested_link_targets,
+            || {},
         )
     }
 
@@ -509,6 +609,9 @@ impl Linker {
     /// what its dependencies resolved to, so a compatibility database edge moves
     /// or drops a link while the key stays. In the shared store that changes the
     /// entry's hash instead, so only this layout needs the dropped links removed.
+    ///
+    /// A build was made with what the links led to, so the package is built again where
+    /// one leads elsewhere now, as under pnpm.
     pub(crate) fn reconcile_aube_dir_entry(
         &self,
         aube_dir: &Path,
@@ -518,6 +621,10 @@ impl Linker {
         nested_link_targets: Option<&BTreeMap<String, PathBuf>>,
     ) -> Result<(), Error> {
         let entry = self.aube_dir_entry_name(dep_path);
+        let modules = aube_dir.join(&entry).join("node_modules");
+        let forget_build = || {
+            let _ = std::fs::remove_file(build_marker_path(&modules.join(&pkg.name), &pkg.name));
+        };
         self.reconcile_dep_links(
             aube_dir,
             &entry,
@@ -525,18 +632,15 @@ impl Linker {
             graph,
             pkg,
             nested_link_targets,
+            forget_build,
         )?;
         let mut keep: HashSet<&str> = pkg.dependencies.keys().map(String::as_str).collect();
         keep.insert(&pkg.name);
-        sweep_stale_top_level_entries(
-            &aube_dir.join(entry).join("node_modules"),
-            &keep,
-            None,
-            &crate::Unlisted::Sweep,
-        );
+        sweep_stale_top_level_entries(&modules, &keep, None, &crate::Unlisted::Sweep);
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn reconcile_dep_links(
         &self,
         root: &Path,
@@ -545,6 +649,7 @@ impl Linker {
         graph: &LockfileGraph,
         pkg: &LockedPackage,
         nested_link_targets: Option<&BTreeMap<String, PathBuf>>,
+        before_change: impl Fn(),
     ) -> Result<(), Error> {
         let pkg_nm_parent = root.join(entry).join("node_modules");
         for (dep_name, dep_version) in &pkg.dependencies {
@@ -584,6 +689,7 @@ impl Linker {
             if dir_link_is_current(&symlink_path, &target) {
                 continue;
             }
+            before_change();
             if let Some(parent) = symlink_path.parent() {
                 mkdirp(parent)?;
             }
@@ -645,13 +751,7 @@ impl Linker {
                 &mut store_stats,
                 nested_link_targets,
             )?;
-            try_remove_entry(&local_aube_entry);
-            if std::fs::symlink_metadata(&local_aube_entry).is_ok() {
-                return Err(Error::Io(
-                    local_aube_entry,
-                    io::Error::other("failed to remove a stale entry before ejecting the package"),
-                ));
-            }
+            clear_store_entry(&local_aube_entry, pkg)?;
             return self.ensure_in_aube_dir(
                 aube_dir,
                 dep_path,
@@ -681,9 +781,9 @@ impl Linker {
             // materialized git/remote sources per-project — may have
             // left a real directory or a stale symlink here. Clear
             // either shape before pointing the entry at the shared
-            // store (`try_remove_entry` handles dir, symlink, and
+            // store (`clear_store_entry` handles dir, symlink, and
             // dangling-link cases).
-            try_remove_entry(&local_aube_entry);
+            clear_store_entry(&local_aube_entry, pkg)?;
         }
         if let Some(parent) = local_aube_entry.parent() {
             mkdirp(parent)?;
@@ -717,7 +817,7 @@ impl Linker {
     ) -> Result<(), Error> {
         let subdir = self.aube_dir_entry_name(dep_path);
         let final_entry = aube_dir.join(&subdir);
-        if final_entry.exists() {
+        if copy_stays(&final_entry) {
             stats.packages_cached += 1;
             crate::quarantine::strip_cached_entry(&final_entry, &pkg.name, index);
             return Ok(());
@@ -750,7 +850,7 @@ impl Linker {
             return Err(e);
         }
 
-        match place_materialized_entry(&tmp_entry, &final_entry) {
+        match place_materialized_entry(&tmp_entry, &final_entry, pkg) {
             Ok(MaterializePlacement::Placed) => {}
             Ok(MaterializePlacement::LostRace) => {
                 stats.packages_linked = stats.packages_linked.saturating_sub(1);
@@ -761,7 +861,7 @@ impl Linker {
             }
             Err(e) => {
                 let _ = std::fs::remove_dir_all(&tmp_base);
-                return Err(Error::Io(final_entry, e));
+                return Err(e);
             }
         }
 
@@ -880,6 +980,7 @@ impl Linker {
         // create_dir_all that the set was deduplicating in the first
         // place.
         let mut parents: Vec<PathBuf> = Vec::with_capacity(index.len() / 4 + 4);
+        let files_dir = aube_util::path::dir_for_files(&pkg_nm_dir, index.keys());
         // The whole-dir clone already created `pkg_nm_dir` and every
         // per-file subdir under it, and `clonefile(2)` REQUIRES its
         // destination not pre-exist — so in the CloneDir case we must
@@ -897,7 +998,7 @@ impl Linker {
         for rel_path in index.keys() {
             validate_index_key(rel_path)?;
             if !used_clonedir {
-                let target = pkg_nm_dir.join(rel_path);
+                let target = files_dir.join(rel_path);
                 if let Some(parent) = target.parent() {
                     parents.push(parent.to_path_buf());
                 }
@@ -944,7 +1045,7 @@ impl Linker {
             }
             // Key already validated in the parent-collection loop
             // above. The index is immutable between the two loops.
-            let target = pkg_nm_dir.join(rel_path);
+            let target = files_dir.join(rel_path);
 
             if let Err(e) = self.link_file_fresh(stored, rel_path, &target, pkg_nm_dir_fd.as_ref())
             {
@@ -978,9 +1079,9 @@ impl Linker {
         // patched bytes live alongside the unpatched ones at a
         // distinct subdir (the graph hash callback is responsible for
         // making sure that's true).
-        if let Some((patch_key, patch_text)) = pkg.lookup_patch(&self.patches) {
-            apply_multi_file_patch(&pkg_nm_dir, patch_text)
-                .map_err(|msg| Error::Patch(patch_key, msg))?;
+        if let Some((package, patch)) = pkg.lookup_patch(&self.patches) {
+            let applied = patch.apply(&pkg_nm_dir, &package);
+            applied.map_err(|e| Error::Patch(package, e))?;
         }
 
         // Every file this package will ever have now exists, so this is
@@ -1775,12 +1876,62 @@ mod transient_error_tests {
 
     #[test]
     fn mapped_error_kinds_stay_retriable_everywhere() {
-        assert!(is_transient_rename_error(&io::Error::from(
-            io::ErrorKind::AlreadyExists
-        )));
+        for kind in [
+            io::ErrorKind::AlreadyExists,
+            io::ErrorKind::DirectoryNotEmpty,
+        ] {
+            assert!(is_transient_rename_error(&io::Error::from(kind)));
+        }
         assert!(!is_transient_rename_error(&io::Error::from(
             io::ErrorKind::NotFound
         )));
+    }
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::*;
+    use std::time::Instant;
+
+    /// To replace an entry is to move it away and then a new one in. Here another process is in
+    /// between, a little later in each round.
+    #[test]
+    fn a_damaged_entry_that_another_process_replaces_too_is_replaced() {
+        for round in 0..200 {
+            let dir = tempfile::tempdir().unwrap();
+            let entry = |name: &str, content: &str| {
+                let entry = dir.path().join(name);
+                std::fs::create_dir(&entry).unwrap();
+                std::fs::write(entry.join("index.js"), content).unwrap();
+                entry
+            };
+            let (dst, new) = (entry("foo@1.0.0", "damaged"), entry("new", "whole"));
+            std::fs::write(dst.join(format!(".{}-replace", aube_util::prog())), "").unwrap();
+            assert!(!copy_stays(&dst));
+            let theirs = entry("theirs", "whole");
+            let start = std::sync::Barrier::new(2);
+            thread::scope(|scope| {
+                scope.spawn(|| {
+                    let wait = |micros| {
+                        let since = Instant::now();
+                        while since.elapsed() < Duration::from_micros(micros) {}
+                    };
+                    start.wait();
+                    wait(round / 4);
+                    if std::fs::rename(&dst, dir.path().join("away")).is_ok() {
+                        wait(100);
+                        let _ = std::fs::rename(&theirs, &dst);
+                    }
+                });
+                start.wait();
+                let placed = place_materialized_entry(&new, &dst, &Default::default()).unwrap();
+                if matches!(placed, MaterializePlacement::LostRace) {
+                    assert!(dst.exists(), "round {round}: theirs isn't there yet");
+                }
+            });
+            let content = std::fs::read_to_string(dst.join("index.js")).unwrap();
+            assert_eq!(content, "whole", "round {round}");
+        }
     }
 }
 

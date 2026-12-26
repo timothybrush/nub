@@ -16,7 +16,7 @@ use crate::{
 };
 use aube_manifest::PackageJson;
 use aube_manifest::catalogs::catalog_range;
-use aube_util::overrides::{Above, Blocks, OverrideMap};
+use aube_util::overrides::{Above, Blocks, Declared, OverrideMap, Section};
 use aube_util::path::normalize_dep_path;
 use aube_util::pkg::{NpmSpec, parse_npm_spec};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -115,9 +115,11 @@ impl LockfileGraph {
                     continue;
                 }
                 let range = catalog_range(spec, name, workspace_catalogs).unwrap_or(spec);
+                let declared_in = section.map_or(Section::Peer, Section::from);
+                let declared = Declared::new(name, spec, Some(declared_in)).with_range(range);
                 let overridden = selections
                     .iter()
-                    .find_map(|it| Some((it, it.pick(&rules, name, spec, range, above)?)));
+                    .find_map(|it| Some((it, it.pick(&rules, declared, above)?)));
                 // Where a path starts.
                 let (range, folder) = match overridden {
                     Some((it, value)) if it.starts_at_root(value) => (value, "."),
@@ -170,12 +172,41 @@ impl LockfileGraph {
         if abandoned.is_empty() {
             return;
         }
+        self.unlink_optional_peers(|target| abandoned.contains(target));
+    }
+
+    /// Drops each package that only optional peers bring in and that another one depends on,
+    /// such as its own plugin. Bun drops it from a lockfile (`held_at_load` in its
+    /// `lockfile.rs`), so its frozen install refuses one that has it. It keeps a package that
+    /// nothing but an optional peer names.
+    pub fn drop_what_optional_peers_hold(&mut self) {
+        let key =
+            |target: &LockedPackage| crate::npm::canonical_key_from_dep_path(&target.dep_path);
+        let mut held: HashSet<String> = HashSet::new();
+        for package in self.packages.values() {
+            let names = package.dependencies.keys();
+            let names = names.filter(|name| !is_optional_peer(package, name));
+            held.extend(names.filter_map(|name| self.dependency(package, name).map(key)));
+        }
+        let direct = self.importers.values().flatten();
+        let kept = self.closure_along(direct.map(|dep| dep.dep_path.as_str()), |package, name| {
+            let is_held = |target: &LockedPackage| held.contains(&key(target));
+            !is_optional_peer(package, name) || !self.dependency(package, name).is_some_and(is_held)
+        });
+        if kept.len() < self.packages.len() {
+            self.unlink_optional_peers(|target| !kept.contains(target));
+            self.retain_reached();
+        }
+    }
+
+    /// Unlinks the optional peers that are one of the packages `gone`.
+    fn unlink_optional_peers(&mut self, gone: impl Fn(&str) -> bool) {
         let mut unlinked = Vec::new();
         for (dep_path, package) in &self.packages {
             for (name, value) in &package.dependencies {
                 if is_optional_peer(package, name)
                     && let Some(target) = self.edge_target(name, value)
-                    && abandoned.contains(&target)
+                    && gone(&target)
                 {
                     unlinked.push((dep_path.clone(), name.clone()));
                 }

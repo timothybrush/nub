@@ -7,7 +7,7 @@ use crate::commands::inject;
 use crate::diagnostic::IntoDiagnostic;
 use crate::state;
 use miette::{Context, miette};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Resolve the layout mode. CLI override wins, then `.npmrc` /
 /// `pnpm-workspace.yaml`, then default (Isolated). `pnp` is a hard error
@@ -41,6 +41,30 @@ pub(super) fn resolve_node_linker(
             aube_settings::resolved::NodeLinker::Isolated => Ok(aube_linker::NodeLinker::Isolated),
         }
     }
+}
+
+/// Names the dependencies that a link has brought nothing for, each with its project.
+fn unlinked_message(unlinked: &[(&str, &str)]) -> Option<String> {
+    const SHOWN: usize = 3;
+    let missing = match unlinked.len() {
+        0 => return None,
+        1 => "1 dependency is".to_string(),
+        count => format!("{count} dependencies are"),
+    };
+    let shown = unlinked.iter().take(SHOWN).map(|(importer, name)| {
+        let project = aube_lockfile::project_label(importer);
+        format!("{name} of {project}")
+    });
+    let shown = shown.collect::<Vec<_>>().join(", ");
+    let more = match unlinked.len().saturating_sub(SHOWN) {
+        0 => String::new(),
+        more => format!(", and {more} more"),
+    };
+    let prog = aube_util::prog();
+    Some(format!(
+        "{missing} missing from node_modules after this install: {shown}{more}. This looks like \
+         a bug in {prog}. Please report it with the lockfile"
+    ))
 }
 
 pub(super) struct LinkPhaseInput<'a> {
@@ -99,6 +123,8 @@ pub(super) struct LinkPhaseOutput {
     pub(super) patch_hashes: BTreeMap<String, String>,
     pub(super) managed_bin_links: ManagedBinLinks,
     pub(super) injected_copies: inject::Copies,
+    /// See [`crate::patch_package::patched_packages`].
+    pub(super) patched: BTreeSet<String>,
 }
 
 /// Whether the link phase removes the entries of the project's virtual store whose
@@ -155,11 +181,16 @@ fn reusable_hoisted_placements(
                 .is_some_and(aube_lockfile::LocalSource::is_git_prepared)
         })
     };
-    let unchanged: std::collections::HashSet<String> = current
+    let mut unchanged: std::collections::HashSet<String> = current
         .into_iter()
         .filter(|(dep_path, hash)| prior.get(dep_path) == Some(hash) && !is_git_prepared(dep_path))
         .map(|(dep_path, _)| dep_path)
         .collect();
+    for (dep_path, dir) in placements.iter() {
+        if !aube_store::copy_stays(dir) {
+            unchanged.remove(dep_path);
+        }
+    }
     tracing::debug!(
         "hoisted: {} of {} packages unchanged (rest wiped + refilled)",
         unchanged.len(),
@@ -167,6 +198,10 @@ fn reusable_hoisted_placements(
     );
     aube_linker::ReusableHoisted::new(unchanged, &placements)
 }
+
+/// What npm and Yarn record in `node_modules` about the tree they made.
+pub(super) const OTHER_RECORDS: [&str; 3] =
+    [".package-lock.json", ".yarn-integrity", ".yarn-state.yml"];
 
 /// What an install does with entries of `node_modules` it doesn't place. pnpm
 /// takes out what its last install put there and leaves the rest, such as a
@@ -192,7 +227,7 @@ fn unlisted_entries(cwd: &std::path::Path, modules_dir_name: &str) -> aube_linke
     let placements = crate::state::read_hoisted_placements(cwd, modules_dir_name);
     // Where a package that another tool hoisted, or Nub before it recorded
     // where, looks like a directory of the project's own.
-    let hoisted_by_another = [".package-lock.json", ".yarn-integrity", ".yarn-state.yml"]
+    let hoisted_by_another = OTHER_RECORDS
         .iter()
         .any(|record| modules.join(record).exists());
     let hoisted = pnpm.node_linker.as_deref() == Some("hoisted")
@@ -288,7 +323,18 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
     // collective project-local hidden hoist tree over the ejected set. Standalone
     // aube installs no hook, so the plan is the seed verbatim — byte-for-byte the
     // prior behavior.
-    let dm_plan = aube_linker::expand_disk_materialize(graph_for_link, &disk_materialize_packages);
+    let patched = crate::patch_package::patched_packages(cwd, manifests);
+    // Without the shared store every package is the project's already.
+    let dm_plan = if shared_store {
+        aube_linker::expand_disk_materialize(
+            graph_for_link,
+            package_indices,
+            &disk_materialize_packages,
+            &patched,
+        )
+    } else {
+        aube_linker::DiskMaterializePlan::default()
+    };
 
     let mut linker = aube_linker::Linker::new(store, strategy)
         .with_shamefully_hoist(shamefully_hoist)
@@ -381,11 +427,6 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
     //     deps)` under different node / arch combos from stomping on
     //     each other; pure-JS packages with no build-allowed
     //     descendants get engine-agnostic hashes and stay shared.
-    let patch_hash_fn = |name: &str, version: &str| -> Option<String> {
-        let key = format!("{name}@{version}");
-        patch_hashes.get(&key).cloned()
-    };
-
     if linker.uses_global_virtual_store() {
         // Source-backed deps that get shared globally (git / remote
         // tarball) carry no registry integrity, so their graph-hash
@@ -456,22 +497,14 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
         let graph_hashes = if let Some(arc) = cached_hashes {
             arc.as_ref().clone()
         } else {
-            let engine = aube_lockfile::graph_hash::engine_name(node_version);
-            let allow = |pkg: &aube_lockfile::LockedPackage| {
-                super::build_may_key_engine(build_policy, pkg, default_trust_enabled)
-            };
-            let sources = crate::state::no_integrity_sources(cwd, graph_for_link);
-            let content_hash_fn = |dep_path: &str| -> Option<String> {
-                let known = content_hashes.get(dep_path);
-                known.or_else(|| sources.get(dep_path)).cloned()
-            };
-            aube_lockfile::graph_hash::compute_graph_hashes_full(
-                graph_for_link,
-                &allow,
-                Some(&engine),
-                &patch_hash_fn,
-                &content_hash_fn,
-            )
+            super::GraphHashing {
+                project_dir: cwd,
+                build_policy,
+                default_trust_enabled,
+                node_version,
+                patch_hashes: &patch_hashes,
+            }
+            .hash(graph_for_link, &content_hashes)
         };
         linker = linker.with_graph_hashes(graph_hashes);
     }
@@ -553,6 +586,14 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
             return Err(miette::Report::new(error)).wrap_err(context);
         }
     };
+    let unlinked = linker.unlinked(cwd, graph_for_link);
+    if let Some(message) = unlinked_message(&unlinked) {
+        debug_assert!(false, "{message}");
+        tracing::warn!(
+            code = aube_codes::warnings::WARN_AUBE_DEPENDENCY_NOT_LINKED,
+            "{message}"
+        );
+    }
     if linker.uses_global_virtual_store() {
         super::super::gvs_registry::register_project(&store.virtual_store_dir(), cwd, aube_dir)
             .wrap_err("failed to record project entries in the global virtual store")?;
@@ -652,5 +693,39 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
         patch_hashes,
         managed_bin_links,
         injected_copies,
+        patched,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unlinked_message;
+
+    #[test]
+    fn a_dependency_that_nothing_was_linked_for_is_named_with_its_project() {
+        let unlinked = [
+            ("packages/app", "card"),
+            (".", "lib"),
+            ("packages/ui", "card"),
+            ("packages/ui", "tag"),
+        ];
+        let said = |count: usize| unlinked_message(&unlinked[..count]);
+        assert_eq!(said(0), None);
+        let one = said(1).unwrap();
+        assert!(
+            one.starts_with(
+                "1 dependency is missing from node_modules after this install: card of \
+                 packages/app. "
+            ),
+            "{one}"
+        );
+        let all = said(4).unwrap();
+        assert!(all.starts_with("4 dependencies are missing "), "{all}");
+        assert!(
+            all.contains(
+                ": card of packages/app, lib of the root project, card of packages/ui, and 1 more. "
+            ),
+            "{all}"
+        );
+    }
 }

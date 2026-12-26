@@ -15,7 +15,7 @@
     {
       "name": "ERR_AUBE_LOCKFILE_UNSUPPORTED_FORMAT",
       "category": "Lockfile",
-      "description": "Lockfile filename was recognized but its format isn't supported on this aube version.",
+      "description": "A pnpm lockfile that aube can't read: a `lockfileVersion` other than 9 (pnpm 8.x and earlier, or pnpm 12's v13 format), a malformed version, or a v9 header over a pre-v9 body.",
       "exit_code": 12
     },
     {
@@ -71,12 +71,6 @@
       "category": "Lockfile",
       "description": "A bun.lock was not written: packages in it each need a nested copy of the next, without an end.",
       "exit_code": 95
-    },
-    {
-      "name": "ERR_AUBE_UNSUPPORTED_PNPM_LOCKFILE_VERSION",
-      "category": "Lockfile",
-      "description": "A pnpm lockfile aube cannot read: a `lockfileVersion` older than 9 (the pnpm 8.x and earlier formats), a malformed version, or a v9 header over a pre-v9 body.",
-      "exit_code": 93
     },
     {
       "name": "ERR_AUBE_NO_MATCHING_VERSION",
@@ -289,6 +283,12 @@
       "exit_code": 44
     },
     {
+      "name": "ERR_AUBE_INVALID_AUTH_SETTING",
+      "category": "Registry / network",
+      "description": "A login in pnpm's `_auth` doesn't have the form that pnpm reads.",
+      "exit_code": null
+    },
+    {
       "name": "ERR_AUBE_REGISTRY_WRITE_REJECTED",
       "category": "Registry / network",
       "description": "Registry rejected a publish/deprecate/owner write with a non-2xx response.",
@@ -459,7 +459,7 @@
     {
       "name": "ERR_AUBE_WORKSPACE_PKG_NOT_FOUND",
       "category": "Manifest / workspace",
-      "description": "A `workspace:` dependency named a package that is not a member of this workspace.",
+      "description": "A `workspace:` dependency, or a name that a command got with `--workspace`, named a package that is not a member of this workspace.",
       "exit_code": null
     },
     {
@@ -475,9 +475,21 @@
       "exit_code": null
     },
     {
+      "name": "ERR_AUBE_INVALID_OVERRIDE",
+      "category": "Manifest / workspace",
+      "description": "An override for `pkg@` named more than one package, or its value was no exact version.",
+      "exit_code": null
+    },
+    {
       "name": "ERR_AUBE_PNPMFILE_NOT_FOUND",
       "category": "Manifest / workspace",
       "description": "A pnpmfile named by `--pnpmfile`, `--global-pnpmfile` or the `pnpmfile` / `globalPnpmfile` settings does not exist.",
+      "exit_code": null
+    },
+    {
+      "name": "ERR_AUBE_PNPMFILE_FAIL",
+      "category": "Manifest / workspace",
+      "description": "A pnpmfile couldn't be loaded, or one of its hooks failed.",
       "exit_code": null
     },
     {
@@ -969,6 +981,12 @@
       "exit_code": null
     },
     {
+      "name": "WARN_AUBE_PATCH_NOT_APPLIED",
+      "category": "Settings / config validation",
+      "description": "A patch doesn't fit its package, which was installed all the same. That's so in projects of pnpm 9 and 10 whose `patchedDependencies` key names no version, and with pnpm 10's `ignorePatchFailures`.",
+      "exit_code": null
+    },
+    {
       "name": "WARN_AUBE_INVALID_SAVE_PREFIX",
       "category": "Settings / config validation",
       "description": "`save-prefix` was something other than `^`, `~`, `=`, or empty. Falling back to `^`.",
@@ -1181,13 +1199,19 @@
     {
       "name": "WARN_AUBE_SKIPPED_OPTIONAL_NO_MATCHING_VERSION",
       "category": "Resolver",
-      "description": "No version of an optional dep matched its range, so the dep was skipped instead of failing the install.",
+      "description": "No version of an optional dep matched its range, or none of something that it requires, so the dep was skipped instead of failing the install.",
       "exit_code": null
     },
     {
       "name": "WARN_AUBE_SKIPPED_OPTIONAL_OFFLINE",
       "category": "Resolver",
       "description": "An offline install skipped an optional dep from a yarn v1 lockfile whose files are not in the store, instead of failing the install.",
+      "exit_code": null
+    },
+    {
+      "name": "WARN_AUBE_OPTIONAL_NOT_FETCHED",
+      "category": "Resolver",
+      "description": "The registry could not be reached, or it answered with an error, when aube asked for an optional dependency or for something that it requires, so the install went without it. An archive that can't be fetched has the same result, and the lockfile keeps such a package. An optional dependency that the registry doesn't have is left out without this warning if the lockfile has no version of it. The install stops instead where the project's package manager does. That is the case if `pnpm-lock.yaml` or aube's lockfile already has a version, except in projects of a pnpm before 11.11, and if a project declares it and uses pnpm 12.30 or later.",
       "exit_code": null
     },
     {
@@ -1230,6 +1254,12 @@
       "name": "WARN_AUBE_PROJECT_NOT_IN_LOCKFILE",
       "category": "Lockfile",
       "description": "Bun before 1.4.4 left a workspace project out of `bun.lock`, because the root project has a registry package of the same name. As in Bun, a frozen install takes the lockfile and installs nothing for that project.",
+      "exit_code": null
+    },
+    {
+      "name": "WARN_AUBE_OPTIONAL_NOT_IN_LOCKFILE",
+      "category": "Lockfile",
+      "description": "npm's lockfile has no entry for an optional dependency of a package, such as the binary of a tool for another platform, although the registry has it. npm can write such a lockfile where `node_modules` has the packages for one platform only. A frozen install goes without the package, as npm before 11.6.2 does. An install without `--frozen-lockfile` adds it.",
       "exit_code": null
     },
     {
@@ -1368,6 +1398,12 @@
       "name": "WARN_AUBE_NAMED_REGISTRIES_MERGED",
       "category": "Supply chain (add-time)",
       "description": "Two packages of one name and version were wanted, one from an entry of `namedRegistries` and one from another registry. The lockfile of pnpm before 11.20 can't tell them apart, so every dependent gets the one from the named registry. pnpm 11.20 and later keep both.",
+      "exit_code": null
+    },
+    {
+      "name": "WARN_AUBE_DEPENDENCY_NOT_LINKED",
+      "category": "Linker",
+      "description": "After an install, `node_modules` has nothing for a dependency that a project declares, so the project can't load it. What the install leaves out on purpose isn't named, such as an optional dependency for another platform or what `--prod` skips. This is a bug in aube: please report it with the lockfile.",
       "exit_code": null
     },
     {

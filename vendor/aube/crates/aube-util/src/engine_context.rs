@@ -25,6 +25,7 @@
 //! [`Embedder`] fallback.
 
 use crate::named_registry::NamedRegistries;
+use crate::overrides::{EmptyRange, KeySyntax, RangeMatching};
 use crate::pkg::{MemberPick, PlainRanges};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -309,6 +310,9 @@ pub enum WorkspaceMembership {
     /// Those, and the ones that a project of the workspace lists in turn: Yarn 2 and
     /// later.
     ListedInTurn,
+    /// None, not even the root: pnpm's `--ignore-workspace`. The workspace's safeguards
+    /// still apply, as they do to a project that it doesn't list.
+    NoProject,
 }
 
 /// An embedder's list of `packageExtensions`, `selector -> body` with npm's and
@@ -551,8 +555,8 @@ pub struct EngineContext {
     pub weighs_versions: bool,
 
     /// Whether a range takes a `latest` it admits although that release is
-    /// deprecated and it admits another that isn't, as in pnpm before 11.28.0 and
-    /// Bun before 1.4.4. npm and later releases of both pass such a `latest` over.
+    /// deprecated and it admits another that isn't, as in Bun before 1.4.4 and in the
+    /// releases of pnpm without [`Self::pnpm_passes_deprecated`]. npm passes it over.
     pub takes_deprecated_latest: bool,
 
     /// What a dist-tag stands for while the version it names is too new.
@@ -579,6 +583,11 @@ pub struct EngineContext {
     /// 10 compares it against no checksum, so a frozen install fails; an
     /// embedder mirroring a pnpm 9 or 10 incumbent sets it `false`.
     pub ignored_pnpmfile_keeps_checksum: bool,
+
+    /// Whether a `pnpm-lock.yaml` has the checksums of pnpm 9 and older, of each patch,
+    /// the `packageExtensions` and the pnpmfile. pnpm 10 changed all of them, and either
+    /// refuses a frozen install with the other's; an embedder mirroring pnpm 9 sets it.
+    pub pnpm_9_checksums: bool,
 
     /// Whether a `pnpm-lock.yaml` names a patch's file beside its hash, as pnpm 9
     /// and 10 write and require it. pnpm 11 reads that and writes the hash alone;
@@ -901,6 +910,13 @@ pub struct EngineContext {
     /// out: both tools record what they do to a package.
     pub manifest_extensions: Option<ManifestExtensions>,
 
+    /// Whether the `npm ci` of the project adds the optional packages that the lockfile
+    /// lacks, and so refuses that lockfile. npm 11.6.2 began that. `false` (default) where
+    /// the project declares no npm, since an older one can be what it uses.
+    pub npm_ci_adds_optionals: bool,
+
+    pub pack_json: PackJson,
+
     /// Bundled ecosystem `packageExtensions` defaults an embedder supplies,
     /// applied as the LOWEST-precedence layer on top of the user/project
     /// extensions and the vendored catalogs. Additive only — `apply_package_extensions` uses
@@ -961,6 +977,17 @@ pub struct ManifestExtensions {
     /// Whether the project asks for a version of its package manager that has the feature.
     /// If not, an older one can have written the lockfile and ignored the field.
     pub is_pinned: bool,
+}
+
+/// What `pack --json` prints for one package and for several.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PackJson {
+    /// The package, or a list of several, as in pnpm.
+    OneOrList,
+    /// A list, as in npm up to 11.
+    List,
+    /// An object with the packages by name, as in npm since 12.
+    ByName,
 }
 
 /// Whose rules [`ManifestExtensions`] follow.
@@ -1080,6 +1107,7 @@ impl Default for EngineContext {
             pins_github_tag_ids: false,
             declared_pnpm: None,
             ignored_pnpmfile_keeps_checksum: true,
+            pnpm_9_checksums: false,
             patches_record_path: true,
             global_pnpmfile_duplicate_hashed: true,
             lockfile_dir_moves_named_pnpmfiles: true,
@@ -1125,6 +1153,8 @@ impl Default for EngineContext {
             embedder_package_extensions: None,
             database_extends_first: false,
             manifest_extensions: None,
+            npm_ci_adds_optionals: false,
+            pack_json: PackJson::OneOrList,
             bundled_package_extensions: None,
             enforce_package_extensions_checksum: false,
             default_script_shell: None,
@@ -1143,11 +1173,25 @@ impl EngineContext {
             .is_some_and(|from| declared.intersects(&from))
     }
 
+    /// Whether a package is installed all the same where its patch doesn't fit. pnpm 9 and 10
+    /// do that for a patch whose key names no version, and from 10.7.0 on the project can set
+    /// it for each: `ignorePatchFailures`.
+    pub fn is_patch_lenient(&self, names_version: bool, ignores_failures: Option<bool>) -> bool {
+        let setting = ignores_failures.filter(|_| self.pnpm_reaches((10, 7, 0)));
+        let is_older = self.pnpm_9_checksums || !self.pnpm_reaches((11, 0, 0));
+        is_older && setting.unwrap_or(!names_version)
+    }
+
     /// Whether the build of a package from one of the `namedRegistries` is approved
     /// as `tool@work:1.0.0` and by no name alone: pnpm 12's rule. A project that
     /// declares no pnpm keeps the older one.
     pub fn approves_builds_by_registry(&self) -> bool {
         self.declared_pnpm.is_some() && self.pnpm_reaches((12, 0, 0))
+    }
+
+    /// Whether Yarn 2 or later installs the project. A Yarn of unknown version counts.
+    pub fn is_yarn_berry(&self) -> bool {
+        self.read_yarn_config && !self.yarn_is_classic
     }
 
     /// Whether the project's pnpm has `addMissingPeerTypes`.
@@ -1213,9 +1257,25 @@ impl EngineContext {
     }
 
     /// Whether the project's pnpm also installs without an optional dependency that only
-    /// requires what the trust policy refuses, as it does since 12.9.
-    pub fn lacks_what_needs_refused(&self) -> bool {
+    /// requires what the trust policy refuses or the registry doesn't give, as it does since
+    /// 12.9.
+    pub fn lacks_what_needs_missing(&self) -> bool {
         self.pnpm_reaches((12, 9, 0))
+    }
+
+    /// Whether the project's pnpm stops where the request for an optional dependency fails.
+    /// Since 11.11 it does if the lockfile has a version of it (`is_locked`), and since 12.30
+    /// also if a project or a local package declares it (`is_own`), because a frozen install
+    /// refuses a lockfile without that.
+    pub fn stops_without_optional(&self, is_own: bool, is_locked: bool) -> bool {
+        is_locked && self.pnpm_has_change((11, 0), (0, 0))
+            || is_own && self.read_branded_pnpm_config && self.pnpm_reaches((12, 30, 0))
+    }
+
+    /// Whether a resolve of the project's pnpm goes on where the archive of an optional
+    /// package can't be fetched, as it does since 12.0. A frozen install always does.
+    pub fn resolves_without_archives(&self) -> bool {
+        self.pnpm_reaches((12, 0, 0))
     }
 
     /// Whether the project's pnpm has a change that a release of 11 and one of 12 brought,
@@ -1223,6 +1283,28 @@ impl EngineContext {
     pub fn pnpm_has_change(&self, in_11: (u64, u64), in_12: (u64, u64)) -> bool {
         let reaches = |major, (minor, patch)| self.pnpm_reaches((major, minor, patch));
         reaches(11, in_11) && (!reaches(12, (0, 0)) || reaches(12, in_12))
+    }
+
+    /// Whether the project's pnpm takes a deprecated version, `latest` included, only where
+    /// a range admits no other.
+    pub fn pnpm_passes_deprecated(&self) -> bool {
+        self.pnpm_has_change((28, 0), (6, 0))
+    }
+
+    /// How the project's package manager reads the keys of its overrides.
+    pub fn override_keys(&self) -> KeySyntax {
+        let (empty_range, patterns) = match self.override_selections[0].ranges {
+            RangeMatching::Nub => return KeySyntax::CURRENT,
+            RangeMatching::Pnpm if self.pnpm_has_change((13, 0), (0, 0)) => {
+                (EmptyRange::Admitting, self.pnpm_reaches((12, 17, 0)))
+            }
+            RangeMatching::Pnpm | RangeMatching::Npm => (EmptyRange::Absent, false),
+            RangeMatching::Bun | RangeMatching::BunNames => (EmptyRange::Nothing, false),
+        };
+        KeySyntax {
+            empty_range,
+            patterns,
+        }
     }
 }
 
@@ -1311,6 +1393,40 @@ mod tests {
             let mut names = names.to_vec();
             names.retain(|name| release >= pnpm_yaml_since(name));
             assert_eq!(names.len(), read, "pnpm {release:?} reads {names:?}");
+        }
+    }
+
+    #[test]
+    fn a_patch_that_does_not_fit_stops_an_install_as_in_the_projects_pnpm() {
+        // The key names no version or one, each without `ignorePatchFailures`, with
+        // `false`, and with `true`.
+        let by_key = "yes yes yes | no no no";
+        let by_setting = "yes no yes | no no yes";
+        let never = "no no no | no no no";
+        for (declared, pnpm_9_checksums, expected) in [
+            (None, false, never),
+            (None, true, by_setting),
+            (Some("9.15.9"), true, by_key),
+            (Some("10.6.5"), false, by_key),
+            (Some("10.7.0"), false, by_setting),
+            (Some("10.34.10"), false, by_setting),
+            (Some(">=10"), false, never),
+            (Some("11.0.0"), false, never),
+            (Some("12.30.1"), false, never),
+        ] {
+            let context = EngineContext {
+                declared_pnpm: declared.and_then(aube_semver::Range::parse),
+                pnpm_9_checksums,
+                ..EngineContext::default()
+            };
+            let answers = [false, true].map(|names_version| {
+                [None, Some(false), Some(true)].map(|setting| {
+                    let goes_on = context.is_patch_lenient(names_version, setting);
+                    if goes_on { "yes" } else { "no" }
+                })
+            });
+            let answers = answers.map(|it| it.join(" ")).join(" | ");
+            assert_eq!(answers, expected, "{declared:?}, {pnpm_9_checksums}");
         }
     }
 
@@ -1422,9 +1538,37 @@ mod tests {
             let answer = (
                 context.lacks_refused_optional(false),
                 context.lacks_refused_optional(true),
-                context.lacks_what_needs_refused(),
+                context.lacks_what_needs_missing(),
             );
             assert_eq!(answer, (of_package, own, above), "{declared:?}");
+        }
+    }
+
+    #[test]
+    fn an_optional_dependency_that_cannot_be_fetched_stops_the_pnpm_releases_that_it_does() {
+        for (declared, reads_pnpm_config, own, locked, archive) in [
+            (None, true, true, true, false),
+            // A project of Nub's own.
+            (None, false, false, true, false),
+            (Some("10.34.10"), true, false, false, true),
+            (Some("11.10.0"), true, false, false, true),
+            (Some("11.11.0"), true, false, true, true),
+            (Some("12.0.0"), true, false, true, false),
+            (Some("12.29.0"), true, false, true, false),
+            (Some("12.30.0"), true, true, true, false),
+        ] {
+            let context = EngineContext {
+                declared_pnpm: declared.and_then(aube_semver::Range::parse),
+                read_branded_pnpm_config: reads_pnpm_config,
+                ..EngineContext::default()
+            };
+            let answer = (
+                context.stops_without_optional(true, false),
+                context.stops_without_optional(false, true),
+                !context.resolves_without_archives(),
+            );
+            assert_eq!(answer, (own, locked, archive), "{declared:?}");
+            assert!(!context.stops_without_optional(false, false));
         }
     }
 

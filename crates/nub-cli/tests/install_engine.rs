@@ -1650,7 +1650,17 @@ fs.copyFileSync(`${root}/builds`, "addon");
     let [cached] = cached.as_slice() else {
         panic!("the build is cached: {cached:?}");
     };
+    // The marker beside the package has the hash of what it held before the build, which
+    // was the name of the build.
+    let package = std::fs::canonicalize(builds.join("node_modules/dep")).unwrap();
+    let mut beside = paths_in(package.parent().unwrap()).into_iter().map(read);
+    let marker = beside.find(|text| text.starts_with("v2\n"));
+    let marker = marker.expect("a marker beside the package");
+    let content = marker.lines().nth(2).unwrap();
     for engine in paths_in(cached) {
+        for build in paths_in(&engine) {
+            std::fs::rename(build, engine.join(content)).unwrap();
+        }
         let before = without_number(engine.file_name().unwrap().to_str().unwrap());
         assert!(before.ends_with(if cfg!(unix) { "-bash" } else { "-sh" }));
         std::fs::rename(&engine, cached.join(before)).unwrap();
@@ -1793,7 +1803,17 @@ fn failed_dependency_builds_are_all_reported_and_exit_with_the_first_scripts_cod
 /// `node`, so scrubbing cannot take the interpreter with it.
 #[test]
 fn jailed_build_that_never_needs_node_gyp_survives_a_failed_bootstrap() {
-    let dir = pm_tmpdir("jail-no-gyp");
+    // A script has the lazy shim on PATH, which works in no jail.
+    for (name, args) in [
+        ("jail-no-gyp", &["install"][..]),
+        ("jail-no-gyp-in-script", &["run", "setup"][..]),
+    ] {
+        check_jailed_build_without_node_gyp(name, args);
+    }
+}
+
+fn check_jailed_build_without_node_gyp(name: &str, args: &[&str]) {
+    let dir = pm_tmpdir(name);
     let dep = dir.join("plainbuild");
     std::fs::create_dir_all(&dep).unwrap();
     // `echo x > file` is spelled the same for sh and cmd.exe, so this needs no
@@ -1805,7 +1825,7 @@ fn jailed_build_that_never_needs_node_gyp_survives_a_failed_bootstrap() {
     .unwrap();
     std::fs::write(
         dir.join("package.json"),
-        r#"{"name":"app","version":"1.0.0","private":true,"dependencies":{"plainbuild":"file:./plainbuild"},"allowScripts":{"plainbuild@file:./plainbuild":true}}"#,
+        r#"{"name":"app","version":"1.0.0","private":true,"dependencies":{"plainbuild":"file:./plainbuild"},"scripts":{"setup":"\"$npm_execpath\" install"},"allowScripts":{"plainbuild@file:./plainbuild":true}}"#,
     )
     .unwrap();
     std::fs::write(
@@ -1829,7 +1849,7 @@ fn jailed_build_that_never_needs_node_gyp_survives_a_failed_bootstrap() {
     });
 
     let mut cmd = scratch::nub();
-    cmd.arg("install").current_dir(&dir);
+    cmd.args(args).current_dir(&dir);
     if let Some(p) = scrubbed {
         cmd.env("PATH", p);
     }
@@ -3320,27 +3340,18 @@ fn a_tree_linked_by_an_older_version_is_linked_again() {
             }
             files
         };
-        let states = revised();
-        assert!(
-            !states.is_empty(),
-            "{kind:?}: the state must record the revision"
-        );
-        for (path, text) in states {
-            std::fs::write(path, text).unwrap();
-        }
-        assert!(revised().is_empty(), "{kind:?}: the revision must be gone");
-
-        let (stderr, code) = run(&["prune"]);
-        assert_eq!(
-            code != 0,
-            relinks,
-            "{kind:?} prune of the older tree: {stderr}"
-        );
-        assert!(
-            dir.join("node_modules/.store/react-dom@18.3.1_react@18.3.1/node_modules/react-dom/package.json")
-                .exists(),
-            "{kind:?}: prune must not remove react-dom: {stderr}"
-        );
+        let make_older = || {
+            let states = revised();
+            assert!(
+                !states.is_empty(),
+                "{kind:?}: the state must record the revision"
+            );
+            for (path, text) in states {
+                std::fs::write(path, text).unwrap();
+            }
+            assert!(revised().is_empty(), "{kind:?}: the revision must be gone");
+        };
+        make_older();
         // Only an install that linked writes the state.
         let (stderr, code) = run(&install);
         assert_eq!(
@@ -3372,10 +3383,20 @@ fn a_tree_linked_by_an_older_version_is_linked_again() {
             );
         };
         settled("the relink");
+        if relinks {
+            make_older();
+        }
         let (stderr, code) = run(&["prune"]);
+        assert_eq!(code, 0, "{kind:?} prune of the older tree: {stderr}");
         assert_eq!(
-            code, 0,
-            "{kind:?} prune of the relinked tree failed: {stderr}"
+            stderr.contains("by an older version"),
+            relinks,
+            "{kind:?} prune of the older tree: {stderr}"
+        );
+        assert!(
+            dir.join("node_modules/.store/react-dom@18.3.1_react@18.3.1/node_modules/react-dom/package.json")
+                .exists(),
+            "{kind:?}: prune must not remove react-dom: {stderr}"
         );
         settled("a prune");
     }

@@ -3,19 +3,24 @@ mod fetch;
 mod seed;
 pub(crate) mod vulnerable;
 
+pub(crate) use driver::attach_integrity_to_git_source;
+pub use driver::set_manifest_fields;
+
 use crate::asked::Overrides;
 use crate::local_source::{importer_specifier, is_non_registry_specifier};
 use crate::manifest_rewrite::rewrite_projects;
-use crate::peer_context::{PickedPeers, ProjectCopies, hoist_missing_peers, hoist_picked_peers};
+use crate::peer_context::{
+    PickedPeers, ProjectCopies, hoist_missing_peers, hoist_picked_peers, hoist_required_peers,
+};
 use crate::semver_util::version_satisfies;
-use crate::{Error, FxHashMap, PeerContextOptions, Resolver, catalog, hoist_auto_installed_peers};
+use crate::{Error, FxHashMap, FxHashSet, PeerContextOptions, Resolver, catalog};
 use aube_lockfile::npm::JudgedFinds;
 use aube_lockfile::{
     DirectDep, LocalSource, LockedPackage, LockfileGraph, ProjectFold, SectionPrecedence,
     without_peers,
 };
 use aube_manifest::PackageJson;
-use aube_util::overrides::{Above, Blocks, OverrideMap};
+use aube_util::overrides::{Above, Blocks, Declared, OverrideMap, Section};
 use aube_util::pkg::MemberPick;
 use aube_util::{CandidatePeers, PeerHoisting};
 use aube_workspace::{Member, Members};
@@ -236,7 +241,7 @@ impl Resolver {
             });
         !range.contains(':')
             && !is_non_registry_specifier(range)
-            && !self.override_rules.iter().any(|it| it.target.name == name)
+            && !self.override_rules.iter().any(|it| it.target.names(name))
             && !workspace_hit
     }
 
@@ -271,13 +276,24 @@ impl Resolver {
         name: &str,
         spec: &str,
     ) -> Option<&str> {
+        if !self.overrides_projects {
+            return None;
+        }
         let catalog = self.resolve_catalog_spec(name, spec).ok().flatten();
         let range = catalog.as_ref().map_or(spec, |(_, range)| range);
         let importer = aube_lockfile::project_ident(path, manifest, self.override_selection);
         let parents = importer.as_slice();
         let above = Above { parents, blocks };
+        let sections = [
+            Section::Optional,
+            Section::Prod,
+            Section::Dev,
+            Section::Peer,
+        ];
+        let section = manifest.first_with(name, sections);
+        let declared = Declared::new(name, spec, section).with_range(range);
         self.override_selection
-            .pick(&self.override_rules, name, spec, range, above)
+            .pick(&self.override_rules, declared, above)
     }
 
     pub(crate) fn overrides_in_effect(&self) -> Overrides<'_> {
@@ -343,34 +359,9 @@ impl Resolver {
         )
     }
 
-    /// The overrides a lockfile records: pnpm stores catalog-expanded values in
-    /// its header, not the raw `catalog:` references. Every valid selector is
-    /// resolved, so even an override that matched nothing in this graph is
-    /// serialized in the same canonical form. Invalid or missing catalog
-    /// references stay raw; a matching task reports the catalog diagnostic
-    /// during resolve.
+    /// The overrides as a lockfile records them.
     pub(crate) fn recorded_overrides(&self) -> OverrideMap {
-        let mut recorded = self.overrides.clone();
-        for rule in &self.override_rules {
-            let Some(catalog_name) = rule
-                .replacement
-                .as_deref()
-                .and_then(|value| value.strip_prefix("catalog:"))
-                .map(|name| if name.is_empty() { "default" } else { name })
-            else {
-                continue;
-            };
-            let Some(real_range) = self
-                .catalogs
-                .get(catalog_name)
-                .and_then(|catalog| catalog.get(&rule.target.name))
-                .filter(|range| !aube_util::pkg::is_catalog_spec(range))
-            else {
-                continue;
-            };
-            recorded.insert(rule.raw_key.clone(), real_range.clone());
-        }
-        recorded
+        aube_lockfile::overrides_with_catalogs(&self.overrides, &self.catalogs)
     }
 
     /// Build the final `LockfileGraph` from accumulated resolver state.
@@ -447,6 +438,7 @@ impl Resolver {
             patched_dependencies: BTreeMap::new(),
             patched_dependency_hashes: self.patch_hashes.clone(),
             stacked_patches: BTreeMap::new(),
+            unlocked_resolutions: Vec::new(),
             trusted_dependencies: None,
             runtimes: BTreeMap::new(),
             extra_fields: BTreeMap::new(),
@@ -459,6 +451,7 @@ impl Resolver {
             package_extensions_checksum: None,
             pnpmfile_checksum: None,
             registries_in_keys,
+            is_unfinished: false,
         };
         // Before the peers bind, so that the tree is what the lockfile can say.
         if !canonical.names_registries() {
@@ -492,17 +485,13 @@ impl Resolver {
         // installed for the first project that misses it, and the rest take it
         // from the graph.
         let recorded = self.recorded_peers(existing);
+        let recorded = recorded.map(|recorded| recorded.beside(picked_peers));
         let recorded = recorded.as_ref();
-        let mut auto_installed_peers = hoist_picked_peers(&mut canonical, picked_peers);
-        let hoisted = if self.auto_install_peers {
-            let (hoisted, installed) = hoist_auto_installed_peers(canonical, &peer_options);
-            for (project, peers) in installed {
-                let of_project = auto_installed_peers.entry(project).or_default();
-                of_project.extend(peers);
-            }
-            hoisted
+        let picked = hoist_picked_peers(&mut canonical, picked_peers);
+        let (hoisted, auto_installed_peers) = if self.auto_install_peers {
+            hoist_required_peers(canonical, picked, &peer_options)
         } else {
-            canonical
+            (canonical, picked)
         };
 
         // Third pass: compute peer-context suffixes for every reachable
@@ -550,7 +539,13 @@ impl Resolver {
             graph.retain_reached();
             graph
         } else if self.lockfile_per_project {
-            hoisted.map_projects(bind_peers)
+            let mut unlinked = self.unlinked_in_projects(&hoisted, existing);
+            hoisted.map_projects(|mut project| {
+                let importer = project.importers.keys().next();
+                let unlinked = importer.and_then(|importer| unlinked.remove(importer));
+                project.packages.extend(unlinked.into_iter().flatten());
+                bind_peers(project)
+            })
         } else {
             bind_peers(hoisted)
         };
@@ -584,6 +579,41 @@ impl Resolver {
         }
 
         Ok(contextualized)
+    }
+
+    /// Project -> the packages of `graph` that nothing depends on and that its own lockfile
+    /// has: until the peer pass, a peer that only the lockfile still has is one of them.
+    fn unlinked_in_projects(
+        &self,
+        graph: &LockfileGraph,
+        existing: Option<&LockfileGraph>,
+    ) -> BTreeMap<String, Vec<(String, LockedPackage)>> {
+        let mut of_projects = BTreeMap::new();
+        let reached = graph.reached_keys();
+        let packages = graph.packages.iter();
+        let unlinked: Vec<_> = packages
+            .filter(|(key, _)| !reached.contains(*key))
+            .collect();
+        let Some(locked) = existing.or(self.recorded_lockfile.as_deref()) else {
+            return of_projects;
+        };
+        if unlinked.is_empty() {
+            return of_projects;
+        }
+        for importer in graph.importers.keys() {
+            let own = locked.project(importer).unwrap_or_default();
+            let own: FxHashSet<_> = own
+                .packages
+                .values()
+                .map(|it| (it.name.as_str(), it.version_in_key()))
+                .collect();
+            let unlinked = unlinked.iter().copied();
+            let kept =
+                unlinked.filter(|(_, it)| own.contains(&(it.name.as_str(), it.version_in_key())));
+            let kept = kept.map(|(key, it)| (key.clone(), it.clone())).collect();
+            of_projects.insert(importer.clone(), kept);
+        }
+        of_projects
     }
 }
 

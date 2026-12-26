@@ -8,9 +8,11 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use anyhow::{Context, Result, bail};
 use nub_core::node::spawn::Reach;
+use nub_core::workspace::shell_escape::command_to_copy;
 
 use crate::leading::{OwnOption, command_table};
 use crate::pm_engine::output::Reporter;
+use crate::setting_options;
 use crate::switches::option_width;
 
 /// Stable, branded error codes for nub-cli's own (non-engine) failure paths.
@@ -1915,7 +1917,8 @@ pub(crate) fn install_to_add_args(rest: &[String]) -> Option<Vec<String>> {
             }
             // A bare token in operand position is a package spec.
             route_to_add |= !arg.starts_with('-');
-            i += option_width(&flags, arg).unwrap_or(1);
+            let known = option_width(&flags, arg).or_else(|| setting_options::span(&body[i..]));
+            i += known.unwrap_or(1);
         }
     }
     if !route_to_add {
@@ -2361,6 +2364,16 @@ fn run_nub() -> Result<i32> {
             || std::path::Path::new(first).extension().is_some();
 
         if is_node_passthrough {
+            if let Some(at) = script_without_run(&rest) {
+                // Nub's own options are off `rest`, all of them ahead of the name.
+                let (ahead, behind) = raw_args.split_at(raw_args.len() - rest.len() + at);
+                let line = [ahead, &["run".to_string()], &behind[..1]].concat();
+                let line = command_to_copy("nub", &line);
+                bail!(
+                    "nub: \"{}\" is not a nub command — did you mean `{line}`?",
+                    behind[0]
+                );
+            }
             run_file_with_compat(&rest, compat)
         } else {
             // No magic auto-run (deliberate divergence from pnpm/bun, which run
@@ -2401,8 +2414,8 @@ fn run_nub() -> Result<i32> {
                             let foreign = detect_package_manager(&env::current_dir()?);
                             bail!(
                                 "nub: \"{other}\" is not a nub command — run it with your \
-                                 package manager:\n\x20\x20{foreign} {}",
-                                rest.join(" ")
+                                 package manager:\n\x20\x20{}",
+                                command_to_copy(&foreign, &rest)
                             );
                         }
                     };
@@ -2411,14 +2424,14 @@ fn run_nub() -> Result<i32> {
                         .collect();
                     bail!(
                         "nub: \"{first}\" is not a nub command — nub spells it `{nub_verb}`:\n\
-                         \x20\x20nub {}",
-                        nub_args.join(" ")
+                         \x20\x20{}",
+                        command_to_copy("nub", &nub_args)
                     );
                 }
                 bail!(
                     "nub: \"{first}\" is not a nub command — run it with your package manager:\n\
-                     \x20\x20{pm} {}",
-                    rest.join(" ")
+                     \x20\x20{}",
+                    command_to_copy(&pm, &rest)
                 );
             }
             // External-subcommand fallthrough (git `git-foo` / cargo `cargo-foo`):
@@ -2684,6 +2697,20 @@ fn dispatch_subcommand(rest: Vec<String>) -> Result<i32> {
     }
 
     let forwards = FORWARDING_SUBCOMMANDS.contains(&subcommand.as_str());
+
+    // What is left names a setting. The commands above have tables of their own, and take it
+    // off the line by those.
+    let rest = if matches!(subcommand.as_str(), "watch" | "init" | "upgrade" | "help") {
+        rest
+    } else {
+        match crate::switches::take_settings(Cli::command(), rest, FORWARDING_SUBCOMMANDS) {
+            Ok(rest) => rest,
+            Err(message) => {
+                eprintln!("{}", crate::switches::usage_error(&message));
+                return Ok(2);
+            }
+        }
+    };
 
     let (prefix, suffix) = if forwards {
         split_subcommand_argv(rest)
@@ -3190,6 +3217,7 @@ fn dispatch_subcommand(rest: Vec<String>) -> Result<i32> {
                 force,
                 node_linker,
                 shamefully_hoist,
+                stays_in_project: false,
                 registry,
                 dir,
                 allow_all_builds: false,
@@ -4870,6 +4898,28 @@ fn run_file(args: &[String]) -> Result<i32> {
     run_file_with_compat(args, false)
 }
 
+/// Where `args` names a script of the project or its workspace without `run`, behind options
+/// (see [`crate::leading::script_place`]).
+fn script_without_run(args: &[String]) -> Option<usize> {
+    let place = crate::leading::script_place(args)?;
+    let name = &args[place.at];
+    let has_it = |manifest: &serde_json::Value| {
+        nub_core::workspace::scripts::resolve_script(manifest, name).is_some()
+    };
+    let dir = env::current_dir().ok()?.join(place.dir);
+    let project = nub_core::workspace::detect::detect_project(&dir)?;
+    if has_it(&project.manifest) {
+        return Some(place.at);
+    }
+    crate::pm_engine::engine_brand_preflight();
+    let members = aube_workspace::find_workspace_packages(project.workspace_root.as_deref()?);
+    let mut members = members.ok()?.into_iter();
+    let has_it = |dir: PathBuf| {
+        nub_core::package_json::load(dir.join("package.json")).is_ok_and(|it| has_it(&it))
+    };
+    members.any(has_it).then_some(place.at)
+}
+
 fn run_file_with_compat(args: &[String], compat_mode: bool) -> Result<i32> {
     let cwd = env::current_dir()?;
     // A plain file run (`nub <file>`, the `node`-hijack descendant) — not a bin
@@ -5393,10 +5443,13 @@ fn run_workspace_target(
     let project =
         nub_core::workspace::detect::detect_project(&cwd).ok_or_else(|| no_manifest_error(&cwd))?;
     let project = &project;
+    // The project is the only one then, and its own root.
+    let is_alone = crate::pm_engine::ignores_workspace();
     let ws_root = project
         .workspace_root
         .as_deref()
-        .or(if ws.workspace_root {
+        .filter(|_| !is_alone)
+        .or(if ws.workspace_root || is_alone {
             Some(project.root.as_path())
         } else {
             None
@@ -5419,6 +5472,7 @@ fn run_workspace_target(
     if project.workspace_root.is_none()
         && member_dirs.iter().all(|dir| dir == ws_root)
         && !ws.include_workspace_root
+        && !is_alone
     {
         bail!("no workspace packages found under {}", ws_root.display());
     }
@@ -5597,11 +5651,7 @@ fn run_workspace_target(
 
     // Execute chunks.
     let mut total_failed = 0;
-    // Packages that actually ran the script (had it declared). Drives the
-    // pnpm "none of the selected packages has a <script> script" error below:
-    // a recursive run where every selected package skipped the script is the
-    // only missing-script failure, and `--if-present` (or `test`) waives even
-    // that.
+    // Packages that have the script. A run where none does is an error below.
     let mut ran_count = 0usize;
     let bail = ws.bail;
 
@@ -5747,17 +5797,21 @@ fn run_workspace_target(
         }
     }
 
-    // A recursive run where no selected package declared the script is a
-    // clean exit-0 no-op with an informational notice on stdout, matching
-    // pnpm 10.x's observed behavior — it prints "None of the selected
-    // packages has a \"<script>\" script" and exits 0 rather than failing.
-    // `--if-present` and `test` (npm/pnpm treat a missing `test` as success)
-    // suppress even the notice. Only `Script` targets reach this; a `Bin` run
-    // already errors per-member on a missing bin.
-    if let WorkspaceTarget::Script(script, _) = target {
-        if ran_count == 0 && total_failed == 0 && !ws.if_present && script != "test" {
-            println!("None of the selected packages has a \"{script}\" script");
+    // Up to 10.28.0, pnpm only says so where projects are left out. A missing `test` is
+    // never an error.
+    if let WorkspaceTarget::Script(script, _) = target
+        && ran_count == 0
+        && total_failed == 0
+        && !ws.if_present
+        && script != "test"
+    {
+        let all = selected == total_projects;
+        let projects = if all { "packages" } else { "selected packages" };
+        let missing = format!("None of the {projects} has a \"{script}\" script");
+        if all || aube_util::engine_context().pnpm_reaches((10, 28, 1)) {
+            bail!("{missing}");
         }
+        println!("{missing}");
     }
 
     if reporter_is_ndjson() {
@@ -6348,12 +6402,15 @@ fn build_script_command(
     command.args(&shell_args);
     command.current_dir(&project.root);
 
-    // PATH: shim dir (when augmenting) → `.bin` walk-up chain → system PATH.
+    // Written on each run, for a script to install the real one with when it needs it.
+    let node_gyp_js = aube::commands::install::node_gyp_bootstrap::lazy_js_shim_path().ok();
+
+    // PATH: shim dir (when augmenting) → `.bin` walk-up chain → system PATH → `node-gyp`.
     // `bin_path` is already `<.bin dirs>:<system PATH>`, so prepending the bare
     // shim dir gives `shim:.bin:system` — `.bin` BEFORE the system PATH so a local
     // tool shadows a global one (npm/pnpm parity), with the system PATH appearing
     // exactly once.
-    let path: std::ffi::OsString = match aug.as_ref().and_then(|a| a.shim_dir.as_deref()) {
+    let mut path: std::ffi::OsString = match aug.as_ref().and_then(|a| a.shim_dir.as_deref()) {
         Some(shim) => {
             let mut combined = std::ffi::OsString::from(shim);
             if !bin_path.is_empty() {
@@ -6364,6 +6421,12 @@ fn build_script_command(
         }
         None => std::ffi::OsString::from(bin_path.clone()),
     };
+    // npm and pnpm bring a `node-gyp` for scripts. Last, for the project's and the user's own
+    // to go first, as in the engine's lifecycle scripts.
+    if let Some(dir) = node_gyp_js.as_deref().and_then(Path::parent) {
+        path.push(nub_core::PATH_LIST_SEPARATOR);
+        path.push(dir);
+    }
     command.env("PATH", path);
 
     // Default-on compile cache for script children (same decision as spawn_node,
@@ -6464,7 +6527,7 @@ fn build_script_command(
     // user-set value still wins; the bootstrap markers are nub-internal env
     // (brand-exempt) and only meaningful to the shim. Failure to write the
     // (cheap) shim degrades to leaving the var unset — same as a plain Node.
-    if let Ok(node_gyp_js) = aube::commands::install::node_gyp_bootstrap::lazy_js_shim_path() {
+    if let Some(node_gyp_js) = &node_gyp_js {
         command.env("npm_config_node_gyp", node_gyp_js);
         command.env("AUBE_NODE_GYP_EXE", &nub_binary);
         command.env("AUBE_NODE_GYP_PROJECT_DIR", &project.root);
@@ -8651,7 +8714,10 @@ pub(crate) fn platform_target() -> Option<&'static str> {
 /// and centralized so there is a single place the scoped `@nubjs/nub` name is
 /// emitted — the regression guard test pins it.
 fn npm_upgrade_command(target: &str) -> String {
-    format!("npm install -g {NPM_PACKAGE}@{target}")
+    command_to_copy(
+        "npm",
+        &["install", "-g", &format!("{NPM_PACKAGE}@{target}")],
+    )
 }
 
 /// The Homebrew self-upgrade refreshes the tap before upgrading (#375):
@@ -8757,8 +8823,8 @@ fn run_upgrade(version: Option<&str>, dry_run: bool, _yes: bool) -> Result<i32> 
         let source = mise_request_source(tool).map_err(|e| anyhow::anyhow!("nub upgrade: {e}"))?;
         let args = mise_upgrade_args(tool, version_spec, &source);
         println!(
-            "running `mise {}` (the request is in {})",
-            args.join(" "),
+            "running `{}` (the request is in {})",
+            command_to_copy("mise", &args),
             display_path(&source)
         );
         let status = std::process::Command::new("mise").args(&args).status()?;
@@ -8796,7 +8862,7 @@ fn run_upgrade(version: Option<&str>, dry_run: bool, _yes: bool) -> Result<i32> 
                 match mise_request_source(tool) {
                     Ok(source) => {
                         let args = mise_upgrade_args(tool, target, &source);
-                        println!("  command: mise {}", args.join(" "));
+                        println!("  command: {}", command_to_copy("mise", &args));
                         println!("  request: {}", display_path(&source));
                         // mise's own dry run names the version it would
                         // install and the file it would rewrite.
@@ -10999,6 +11065,7 @@ fn switch_pm(
     cwd: &Path,
     before: &mut crate::pm_engine::use_align::FilesBefore,
 ) -> Result<i32> {
+    use crate::pm_engine::builds_move::{BuildsField, BuildsMove};
     use crate::pm_engine::pnpm_settings::{SettingsBefore, SettingsMove};
     use crate::pm_engine::use_align::Alignment;
     use nub_core::pm::resolve;
@@ -11056,7 +11123,11 @@ fn switch_pm(
         true => crate::pm_engine::use_nub::WorkspaceMove::plan(&root, name)?,
         false => None,
     };
+    let rules = (from_pnpm && name == "bun")
+        .then(|| crate::pm_engine::use_nub::RulesForBun::find(&root))
+        .transpose()?;
     // Read by the rules of the package manager the project has now.
+    let builds = BuildsMove::find(&root, alignment.source())?;
     let settings = (name == "pnpm").then(|| SettingsBefore::read(&root));
     let settings = settings.transpose()?;
 
@@ -11093,15 +11164,25 @@ fn switch_pm(
         crate::pm_engine::engine_brand_preflight();
     }
     let patches_moved = alignment.write_patches(&root, name)?;
+    if let Some(rules) = &rules {
+        rules.write(&root)?;
+    }
+    let builds_field = BuildsField::of(name, &version);
+    builds.write(&root, builds_field)?;
     if let Some(workspace) = &workspace {
         workspace.write_manifest(&root)?;
         // Yarn 2+ reads no `.npmrc`.
-        if name != "yarn" || resolve::yarn_range_major(&version) == Some(1) {
+        if builds_field != BuildsField::DependenciesMeta {
             workspace.write_npmrc(&root)?;
         }
     }
     match name {
-        "bun" => crate::pm_engine::use_nub::add_yarnrc_catalogs_to_manifest(&root, true)?,
+        "bun" => {
+            crate::pm_engine::use_nub::add_yarnrc_catalogs_to_manifest(&root, true)?;
+            if !from_bun {
+                crate::pm_engine::use_nub::leave_out_missing_projects(&root)?;
+            }
+        }
         // `use pnpm` regenerates pnpm-workspace.yaml from the nub-mode package.json
         // homes (workspaces + catalogs, top-level overrides/patchedDependencies/
         // allowScripts) — the reverse of `use nub`'s migration, plus a legacy
@@ -11133,7 +11214,10 @@ fn switch_pm(
     }
     alignment.apply(&root, name)?;
     if let Some(workspace) = workspace {
-        workspace.clear_yaml(&root, name, patches_moved)?;
+        let patches = patches_moved.then_some("patchedDependencies");
+        let rules = rules.iter().flat_map(|rules| rules.in_yaml());
+        let others: Vec<_> = patches.into_iter().chain(rules).collect();
+        workspace.clear_yaml(&root, name, &others)?;
     }
 
     let catalogs_home = match name {
@@ -12224,7 +12308,7 @@ fn shim_nub_refusal_message(
     // drop the redirect line rather than echoing argv back as advice, matching
     // `shim_refusal_message`'s read-only handling.
     let run_instead = match args.first().filter(|a| !a.starts_with('-')) {
-        Some(_) => format!("\x20 run instead:  nub {}\n", args.join(" ")),
+        Some(_) => format!("\x20 run instead:  {}\n", command_to_copy("nub", args)),
         None => String::new(),
     };
     format!(
@@ -13605,6 +13689,11 @@ mod tests {
         assert_eq!(
             npm_upgrade_command("1.2.3"),
             "npm install -g @nubjs/nub@1.2.3"
+        );
+        let quote = if cfg!(windows) { '"' } else { '\'' };
+        assert_eq!(
+            npm_upgrade_command(">=1.2"),
+            format!("npm install -g {quote}@nubjs/nub@>=1.2{quote}")
         );
     }
 

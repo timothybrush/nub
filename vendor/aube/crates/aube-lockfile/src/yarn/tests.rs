@@ -1432,7 +1432,7 @@ fn berry_yarn_resolution_takes_the_first_rule_that_applies_to_the_declarer() {
     .iter()
     .map(|(k, v)| (k.to_string(), v.to_string()))
     .collect();
-    let get = |from, name, range| yarn_resolution(&rules, from, name, range);
+    let get = |from, name, range| yarn_resolution(&rules, from, name, range).map(|(_, to)| to);
     let root = Some(("rroot", "workspace:."));
     assert_eq!(
         get(root, "leaf", "./direct").as_deref(),
@@ -1479,8 +1479,8 @@ fn berry_yarn_resolution_takes_the_first_rule_that_applies_to_the_declarer() {
         "file:./direct".to_string(),
     )];
     assert_eq!(
-        yarn_resolution(&rules, root, "leaf", "npm:>=1.0.0 <2.0.0").as_deref(),
-        Some("file:./direct")
+        yarn_resolution(&rules, root, "leaf", "npm:>=1.0.0 <2.0.0"),
+        Some(("rroot/leaf@>=1.0.0 <2.0.0", "file:./direct".to_string()))
     );
 }
 
@@ -5228,6 +5228,10 @@ fn classic_local_source_classification() {
         is("foo@portal:./x", None),
         ClassicSource::Local(_)
     ));
+    for folder in ["/libs/x", "C:/libs/x", r"C:\libs\x"] {
+        let expected = ClassicSource::Local(LocalSource::Directory(folder.into()));
+        assert_eq!(is(&format!("foo@{folder}"), None), expected);
+    }
     // Git deps resolve from the block's `resolved` URL. A `git+…#<sha>` URL
     // → `LocalSource::Git`; a hosted-shorthand's codeload archive →
     // `RemoteTarball { git_hosted: true }`. Both the explicit-protocol and the
@@ -5428,7 +5432,7 @@ fn test_berry_member_links_workspace_sibling() {
     for (member, body) in [
         (
             "app",
-            r#"{ "name": "@x/app", "version": "1.0.0", "dependencies": { "@x/utils": "workspace:*", "@x/lib": "2.0.0" } }"#,
+            r#"{ "name": "@x/app", "version": "1.0.0", "dependencies": { "@x/utils": "workspace:*", "@x/lib": "2.0.0", "tools": "npm:@x/utils@^1.0.0" } }"#,
         ),
         ("utils", r#"{ "name": "@x/utils", "version": "1.0.0" }"#),
         ("lib", r#"{ "name": "@x/lib", "version": "2.0.0" }"#),
@@ -5450,6 +5454,7 @@ fn test_berry_member_links_workspace_sibling() {
   dependencies:
     "@x/lib": "npm:2.0.0"
     "@x/utils": "workspace:*"
+    tools: "npm:@x/utils@^1.0.0"
   languageName: unknown
   linkType: soft
 
@@ -5459,7 +5464,7 @@ fn test_berry_member_links_workspace_sibling() {
   languageName: unknown
   linkType: soft
 
-"@x/utils@workspace:*, @x/utils@workspace:packages/utils":
+"@x/utils@workspace:*, @x/utils@workspace:packages/utils, tools@npm:@x/utils@^1.0.0":
   version: 0.0.0-use.local
   resolution: "@x/utils@workspace:packages/utils"
   languageName: unknown
@@ -5490,17 +5495,24 @@ fn test_berry_member_links_workspace_sibling() {
         "a workspace-sibling dep must NOT have a packages entry"
     );
     assert!(graph.importers.contains_key("packages/utils"));
+    // The linker looks for a sibling called `tools` where there is no such entry.
+    let aliased = app.iter().find(|d| d.name == "tools").unwrap();
+    assert_eq!(
+        graph.packages[&aliased.dep_path].local_source,
+        Some(LocalSource::Link("packages/utils".into()))
+    );
 
     // Converted, each sibling is a link carrying the member's own range.
     let pnpm_lock = root.join("pnpm-lock.yaml");
     crate::pnpm::write(&pnpm_lock, &graph, &manifest).unwrap();
     let written = std::fs::read_to_string(&pnpm_lock).unwrap();
     for (name, specifier, dir) in [
-        ("@x/lib", "2.0.0", "lib"),
-        ("@x/utils", "workspace:*", "utils"),
+        ("'@x/lib'", "2.0.0", "lib"),
+        ("'@x/utils'", "workspace:*", "utils"),
+        ("tools", "npm:@x/utils@^1.0.0", "utils"),
     ] {
         let entry =
-            format!("'{name}':\n        specifier: {specifier}\n        version: link:../{dir}\n");
+            format!("{name}:\n        specifier: {specifier}\n        version: link:../{dir}\n");
         assert!(
             written.contains(&entry),
             "{name} must convert to {entry:?}:\n{written}"
@@ -5802,5 +5814,347 @@ fn berry_reads_a_lockfile_with_the_projects_settings() {
         let dep = dep.unwrap_or_else(|| panic!("{name} is not installed"));
         let source = graph.packages[&dep.dep_path].local_source.as_ref();
         assert_eq!(source, Some(&folder));
+    }
+}
+
+/// What `lockfile` has as the `leaf` of each dependency in `direct`, and what it is to be
+/// resolved from instead.
+fn leaves_with_resolutions(
+    lockfile: &str,
+    direct: &str,
+    resolutions: serde_json::Value,
+) -> (String, String) {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(tmp.path(), lockfile).unwrap();
+    let direct: Vec<_> = direct
+        .split(' ')
+        .map(|it| it.split_once('@').unwrap_or((it, "1.0.0")))
+        .collect();
+    let mut manifest = make_manifest(&direct, &[]);
+    manifest.extra.insert("resolutions".into(), resolutions);
+    let graph = parse(tmp.path(), &manifest).unwrap();
+    let leaves = graph.importers["."].iter().map(|dep| {
+        let package = graph.packages.get(&dep.dep_path);
+        let leaf = package.and_then(|it| it.dependencies.get("leaf"));
+        format!("{} {}", dep.name, leaf.unwrap_or(&dep.dep_path))
+    });
+    let unlocked = graph.unlocked_resolutions.iter().map(|it| {
+        let entry = it.entry.as_deref().unwrap_or("none");
+        let askers: Vec<_> = it.projects.iter().chain(&it.packages).cloned().collect();
+        format!("{entry}: {}@{} for {}", it.name, it.range, askers.join(" "))
+    });
+    let [leaves, unlocked] = [leaves.collect::<Vec<_>>(), unlocked.collect()];
+    (leaves.join(", "), unlocked.join(", "))
+}
+
+/// Yarn 1 installs what `resolutions` say now, and goes back to the declared range where they
+/// say nothing any more. It has one package for each pattern, whatever asks for it.
+#[test]
+fn a_classic_lockfile_is_read_with_the_resolutions_of_now() {
+    use serde_json::json;
+    const OLD: &[(&str, &str)] = &[("leaf@^1.0.0, leaf@^1.1.0", "1.1.0")];
+    const NEW: &[(&str, &str)] = &[("leaf@3.0.0, leaf@^1.0.0, leaf@^1.1.0", "3.0.0")];
+    const BOTH: &[(&str, &str)] = &[
+        ("leaf@3.0.0", "3.0.0"),
+        ("leaf@^1.0.0, leaf@^1.1.0", "1.1.0"),
+    ];
+    let (old, new) = ("a 1.1.0, b 1.1.0, c 1.1.0", "a 3.0.0, b 3.0.0, c 3.0.0");
+    let every = |entry: &str| format!("{entry} for a@1.0.0 b@1.0.0 c@1.0.0");
+    for (about, locked, direct, resolutions, leaves, unlocked) in [
+        ("none", OLD, "a b c", json!({}), old, String::new()),
+        (
+            "locked",
+            NEW,
+            "a b c",
+            json!({ "leaf": "3.0.0" }),
+            new,
+            String::new(),
+        ),
+        (
+            "new",
+            OLD,
+            "a b c",
+            json!({ "leaf": "3.0.0" }),
+            old,
+            every("leaf: leaf@3.0.0"),
+        ),
+        (
+            "changed",
+            NEW,
+            "a b c",
+            json!({ "leaf": "2.0.0" }),
+            new,
+            every("leaf: leaf@2.0.0"),
+        ),
+        (
+            "met already",
+            OLD,
+            "a b c",
+            json!({ "leaf": "~1.1.0" }),
+            old,
+            String::new(),
+        ),
+        (
+            "a folder",
+            OLD,
+            "a b c",
+            json!({ "leaf": "file:./mine" }),
+            old,
+            every("leaf: leaf@file:./mine"),
+        ),
+        (
+            "a tag",
+            OLD,
+            "a b c",
+            json!({ "leaf": "latest" }),
+            old,
+            String::new(),
+        ),
+        (
+            "for nothing here",
+            OLD,
+            "a b c",
+            json!({ "other": "9.0.0", "other/leaf": "9.0.0" }),
+            old,
+            String::new(),
+        ),
+        (
+            "for one of two with a pattern",
+            OLD,
+            "a b c",
+            json!({ "a/leaf": "3.0.0" }),
+            old,
+            "a/leaf: leaf@3.0.0 for a@1.0.0 b@1.0.0".into(),
+        ),
+        // Yarn wrote this one, and left the pattern of `a` and `b` where it was.
+        (
+            "locked for one of two",
+            BOTH,
+            "a b c",
+            json!({ "a/leaf": "3.0.0" }),
+            old,
+            String::new(),
+        ),
+        (
+            "locked for something else",
+            BOTH,
+            "a b c d",
+            json!({ "leaf": "3.0.0" }),
+            "a 3.0.0, b 3.0.0, c 3.0.0, d 3.0.0",
+            String::new(),
+        ),
+        (
+            "removed",
+            NEW,
+            "a b c",
+            json!({}),
+            new,
+            "none: leaf@^1.0.0 for a@1.0.0 b@1.0.0, none: leaf@^1.1.0 for c@1.0.0".into(),
+        ),
+        (
+            "changed to the declared range",
+            NEW,
+            "a b c",
+            json!({ "leaf": "^1.0.0" }),
+            new,
+            every("leaf: leaf@^1.0.0"),
+        ),
+        (
+            "changed to one package",
+            NEW,
+            "a b c",
+            json!({ "a/leaf": "3.0.0" }),
+            new,
+            "none: leaf@^1.1.0 for c@1.0.0".into(),
+        ),
+        (
+            "changed to one package's declared range",
+            NEW,
+            "a b c",
+            json!({ "a/leaf": "^1.0.0" }),
+            new,
+            "a/leaf: leaf@^1.0.0 for a@1.0.0 b@1.0.0, none: leaf@^1.1.0 for c@1.0.0".into(),
+        ),
+        (
+            "one package's declared range beside another version for all",
+            NEW,
+            "a c",
+            json!({ "a/leaf": "^1.0.0", "leaf": "3.0.0" }),
+            "a 3.0.0, c 3.0.0",
+            "a/leaf: leaf@^1.0.0 for a@1.0.0".into(),
+        ),
+        // Yarn 1 writes the same for these two as for the second entry alone.
+        (
+            "the same, and one of the others asks for that range",
+            NEW,
+            "a b c",
+            json!({ "a/leaf": "^1.0.0", "leaf": "3.0.0" }),
+            new,
+            String::new(),
+        ),
+        (
+            "the same, and the entry for all has the range",
+            NEW,
+            "a b c",
+            json!({ "b/leaf": "3.0.0", "leaf": "^1.0.0" }),
+            new,
+            String::new(),
+        ),
+        (
+            "for one of two, locked for something else",
+            BOTH,
+            "a b c d",
+            json!({ "a/leaf": "3.0.0" }),
+            "a 1.1.0, b 1.1.0, c 1.1.0, d 3.0.0",
+            String::new(),
+        ),
+        (
+            "was for one package, and the project asks for the same",
+            BOTH,
+            "a leaf@^1.0.0",
+            json!({ "leaf": "3.0.0" }),
+            "a 3.0.0, leaf leaf@3.0.0",
+            String::new(),
+        ),
+        (
+            "a prerelease",
+            &[("leaf@^1.0.0, leaf@^1.1.0", "1.2.0-beta.1")],
+            "a b c",
+            json!({}),
+            "a 1.2.0-beta.1, b 1.2.0-beta.1, c 1.2.0-beta.1",
+            String::new(),
+        ),
+        (
+            "no entry of its own",
+            &[("leaf@3.0.0", "3.0.0")],
+            "a",
+            json!({ "leaf": "3.0.0" }),
+            "a 3.0.0",
+            String::new(),
+        ),
+        (
+            "the project asks for the same",
+            OLD,
+            "a leaf@^1.0.0",
+            json!({ "leaf": "3.0.0" }),
+            "a 1.1.0, leaf leaf@1.1.0",
+            "leaf: leaf@3.0.0 for . a@1.0.0".into(),
+        ),
+        (
+            "the project asks for another",
+            &[("leaf@^1.0.0, leaf@1.1.0", "1.1.0")],
+            "a leaf@1.1.0",
+            json!({ "leaf": "3.0.0" }),
+            "a 1.1.0, leaf leaf@1.1.0",
+            "leaf: leaf@3.0.0 for a@1.0.0".into(),
+        ),
+    ] {
+        let mut lockfile = "# yarn lockfile v1\n".to_string();
+        for (name, range) in [
+            ("a", "^1.0.0"),
+            ("b", "^1.0.0"),
+            ("c", "^1.1.0"),
+            ("d", "3.0.0"),
+        ] {
+            lockfile += &format!(
+                "\n{name}@1.0.0:\n  version \"1.0.0\"\n  dependencies:\n    leaf \"{range}\"\n"
+            );
+        }
+        for (patterns, version) in locked {
+            lockfile += &format!(
+                "\n{patterns}:\n  version \"{version}\"\n  \
+                 resolved \"https://registry.example.com/leaf/-/leaf-{version}.tgz\"\n"
+            );
+        }
+        let read = leaves_with_resolutions(&lockfile, direct, resolutions);
+        assert_eq!(read, (leaves.to_string(), unlocked), "{about}");
+    }
+}
+
+/// Yarn 4 locks a dependency under what one of `resolutions` has for it, and under nothing else.
+#[test]
+fn a_berry_lockfile_is_read_with_the_resolutions_of_now() {
+    use serde_json::json;
+    const OLD: &[(&str, &str)] = &[("leaf@npm:^1.0.0, leaf@npm:^1.1.0", "1.1.0")];
+    const NEW: &[(&str, &str)] = &[("leaf@npm:3.0.0", "3.0.0")];
+    let old = "a 1.1.0, c 1.1.0";
+    for (about, locked, direct, resolutions, expected) in [
+        (
+            "locked",
+            NEW,
+            "a c",
+            json!({ "leaf": "3.0.0" }),
+            Ok("a 3.0.0, c 3.0.0"),
+        ),
+        (
+            "new",
+            OLD,
+            "a c",
+            json!({ "leaf": "3.0.0" }),
+            Err("leaf: leaf@3.0.0 for a@1.0.0 c@1.0.0"),
+        ),
+        (
+            "met already",
+            OLD,
+            "a c",
+            json!({ "leaf": "~1.1.0" }),
+            Err("leaf: leaf@~1.1.0 for a@1.0.0 c@1.0.0"),
+        ),
+        (
+            "for one package",
+            OLD,
+            "a c",
+            json!({ "a/leaf": "3.0.0" }),
+            Err("a/leaf: leaf@3.0.0 for a@1.0.0"),
+        ),
+        (
+            "for one range",
+            OLD,
+            "a c",
+            json!({ "leaf@^1.1.0": "3.0.0" }),
+            Err("leaf@^1.1.0: leaf@3.0.0 for c@1.0.0"),
+        ),
+        (
+            "for nothing here",
+            OLD,
+            "a c",
+            json!({ "leaf@^1.5.0": "3.0.0", "other/leaf": "3.0.0" }),
+            Ok(old),
+        ),
+        (
+            "no key that Yarn reads",
+            OLD,
+            "a c",
+            json!({ "**/leaf": "3.0.0", "a/**/leaf": "3.0.0" }),
+            Ok(old),
+        ),
+        (
+            "for the project",
+            OLD,
+            "a c leaf@^1.0.0",
+            json!({ "leaf": "3.0.0" }),
+            Err("leaf: leaf@3.0.0 for . a@1.0.0 c@1.0.0"),
+        ),
+    ] {
+        let mut lockfile = "__metadata:\n  version: 8\n".to_string();
+        let mut entry = |keys: &str, resolution: &str, version: &str, dependencies: &str| {
+            lockfile += &format!(
+                "\n\"{keys}\":\n  version: {version}\n  resolution: \"{resolution}\"\n\
+                 {dependencies}  languageName: node\n  linkType: hard\n"
+            );
+        };
+        for (name, range) in [("a", "^1.0.0"), ("c", "^1.1.0")] {
+            let dependencies = format!("  dependencies:\n    leaf: \"npm:{range}\"\n");
+            let key = format!("{name}@npm:1.0.0");
+            entry(&key, &key, "1.0.0", &dependencies);
+        }
+        for (keys, version) in locked {
+            entry(keys, &format!("leaf@npm:{version}"), version, "");
+        }
+        let (leaves, unlocked) = leaves_with_resolutions(&lockfile, direct, resolutions);
+        match expected {
+            Ok(expected) => assert_eq!((&*leaves, &*unlocked), (expected, ""), "{about}"),
+            Err(expected) => assert_eq!(unlocked, expected, "{about}"),
+        }
     }
 }

@@ -3,10 +3,12 @@ use crate::{
     DepType, DirectDep, LocalSource, LockfileGraph, LockfileKind, Projects, SectionPrecedence,
     dep_type_label,
 };
-use aube_manifest::catalogs::catalog_range;
+use aube_manifest::catalogs::{CatalogMap, catalog_range};
 use aube_util::name_match::NamePatternSet;
-use aube_util::overrides::{Above, Blocks, OverrideMap, OverrideRule, target_name};
-use aube_util::pkg::{NpmSpec, is_path_spec, parse_npm_spec};
+use aube_util::overrides::{
+    Above, Blocks, Declared, OverrideMap, OverrideRule, Section, Segment, target,
+};
+use aube_util::pkg::{NpmSpec, catalog_name, is_catalog_spec, is_path_spec, parse_npm_spec};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// What the check of one project takes from the workspace around it.
@@ -509,12 +511,21 @@ impl LockfileGraph {
     }
 
     /// Drop each importer that is no longer one of `projects`, nor a directory a
-    /// `file:` dependency links to, with the packages only it reached. Returns
-    /// whether there was one. pnpm compares the projects it has and installs
-    /// nothing for the rest, while a plain install rewrites the lockfile without
-    /// them.
+    /// `file:` dependency links to, with the packages only it reached and the link
+    /// that npm makes to every project at the root. Returns whether there was one.
+    /// pnpm compares the projects it has and installs nothing for the rest, while a
+    /// plain install rewrites the lockfile without them.
     pub fn retain_projects(&mut self, projects: &[(String, aube_manifest::PackageJson)]) -> bool {
         let gone = self.gone_projects(projects);
+        let leads_there = |dep: &DirectDep| {
+            let path = self.link_importer(dep).filter(|_| dep.specifier.is_none());
+            path.is_some_and(|path| gone.contains(path))
+        };
+        let rows = self.importers.get(".").into_iter().flatten();
+        let kept: Vec<DirectDep> = rows.filter(|dep| !leads_there(dep)).cloned().collect();
+        if let Some(rows) = self.importers.get_mut(".") {
+            *rows = kept;
+        }
         for path in &gone {
             self.importers.remove(path);
             self.skipped_optional_dependencies.remove(path);
@@ -563,7 +574,7 @@ impl LockfileGraph {
         workspace_ignored_optional: &[String],
         workspace_catalogs: &BTreeMap<String, BTreeMap<String, String>>,
     ) -> Option<String> {
-        let locked = resolve_catalog_refs_in_overrides(&self.overrides, workspace_catalogs);
+        let locked = overrides_with_catalogs(&self.overrides, workspace_catalogs);
         overrides_drift_reason(&locked, effective).or_else(|| {
             let mut effective_ignored = manifest.pnpm_ignored_optional_dependencies();
             effective_ignored.extend(workspace_ignored_optional.iter().cloned());
@@ -591,7 +602,7 @@ impl LockfileGraph {
         &self,
         kind: LockfileKind,
         effective_paths: &BTreeMap<String, String>,
-        effective_hashes: &BTreeMap<String, String>,
+        effective_hashes: &BTreeMap<String, crate::pnpm::RecordedHash>,
     ) -> DriftStatus {
         if !matches!(
             kind,
@@ -654,7 +665,7 @@ impl LockfileGraph {
             if let (Some(effective_hash), Some(locked_hash)) = (
                 effective_hashes.get(selector),
                 self.patched_dependency_hashes.get(selector),
-            ) && effective_hash != locked_hash
+            ) && !effective_hash.matches(locked_hash)
             {
                 return DriftStatus::Stale {
                     reason: format!(
@@ -680,7 +691,7 @@ impl LockfileGraph {
     fn check_patched_dependency_hashes_drift(
         &self,
         effective_paths: &BTreeMap<String, String>,
-        effective_hashes: &BTreeMap<String, String>,
+        effective_hashes: &BTreeMap<String, crate::pnpm::RecordedHash>,
     ) -> DriftStatus {
         for selector in self
             .patched_dependency_hashes
@@ -717,7 +728,7 @@ impl LockfileGraph {
                         };
                     }
                 },
-                Some(locked_hash) if locked_hash != effective_hash => {
+                Some(locked_hash) if !effective_hash.matches(locked_hash) => {
                     return DriftStatus::Stale {
                         reason: format!(
                             "patchedDependencies.{selector}: patch file contents changed (hash mismatch)"
@@ -770,7 +781,14 @@ impl LockfileGraph {
     /// member's subtree without it, and `npm install` leaves that one unrepaired
     /// too (measured on npm 10.8, 10.9 and 11.21). Real lockfiles carry such holes:
     /// usebruno/bruno's has no `csstype` for a member's `@types/react`.
+    ///
+    /// What [`Self::unlocked_resolutions`] has comes first: it says which entry of
+    /// `resolutions` the missing one is for.
     pub fn check_required_entries(&self, kind: LockfileKind) -> DriftStatus {
+        if let Some(unlocked) = self.unlocked_resolutions.first() {
+            let reason = unlocked.reason();
+            return DriftStatus::Stale { reason };
+        }
         let missing = self.required_edges_without_entry(kind.is_npm(), |_, _| true);
         match missing.first() {
             Some((dep_path, name, tail)) => DriftStatus::Stale {
@@ -951,8 +969,11 @@ impl LockfileGraph {
     /// checksum, under an embedder that stamps it on each one it writes
     /// (`EngineContext::enforce_package_extensions_checksum`); the caller gates
     /// on both.
-    pub fn check_package_extensions_drift(&self, effective_checksum: Option<&str>) -> DriftStatus {
-        if self.package_extensions_checksum.as_deref() == effective_checksum {
+    pub fn check_package_extensions_drift(
+        &self,
+        effective_checksum: Option<&crate::pnpm::RecordedHash>,
+    ) -> DriftStatus {
+        if records_hash(&self.package_extensions_checksum, effective_checksum) {
             DriftStatus::Fresh
         } else {
             DriftStatus::Stale {
@@ -964,8 +985,11 @@ impl LockfileGraph {
     /// Compare the lockfile's recorded `pnpmfileChecksum` against the one the
     /// project's pnpmfiles give now (`None` when none exports hooks): pnpm's
     /// `pnpmfileChecksum` lockfile setting. Only pnpm lockfiles record it.
-    pub fn check_pnpmfile_drift(&self, expected: Option<&str>) -> DriftStatus {
-        if self.pnpmfile_checksum.as_deref() == expected {
+    pub fn check_pnpmfile_drift(
+        &self,
+        expected: Option<&crate::pnpm::RecordedHash>,
+    ) -> DriftStatus {
+        if records_hash(&self.pnpmfile_checksum, expected) {
             DriftStatus::Fresh
         } else {
             DriftStatus::Stale {
@@ -1070,9 +1094,10 @@ impl LockfileGraph {
         let records_peer_override = |name: &str, recorded: &str| {
             matches!(kind, Some(LockfileKind::Aube | LockfileKind::Pnpm))
                 && manifest.peer_dependencies.get(name).is_some_and(|range| {
+                    let declared = Declared::new(name, range, Some(Section::Peer));
                     selections.iter().any(|selection| {
                         selection
-                            .pick(override_rules, name, range, range, above)
+                            .pick(override_rules, declared, above)
                             .is_some_and(|value| selection.records(recorded, value, importer_path))
                     })
                 })
@@ -1172,8 +1197,13 @@ impl LockfileGraph {
             // What the project's pnpm records for this dependency when an
             // override replaces it, for each way it may have selected one.
             let range = catalog_range(spec, name, workspace.catalogs).unwrap_or(spec);
+            let declared_in = match installed.contains_key(name.as_str()) {
+                true => Section::from(section),
+                false => Section::Peer,
+            };
+            let declared = Declared::new(name, spec, Some(declared_in)).with_range(range);
             let mut overridden = selections.iter().map(|selection| {
-                let value = selection.pick(override_rules, name, spec, range, above);
+                let value = selection.pick(override_rules, declared, above);
                 (selection, value)
             });
             // A lockfile written under another selection may keep a declaration
@@ -1427,6 +1457,13 @@ impl LockfileGraph {
     }
 }
 
+fn records_hash(recorded: &Option<String>, expected: Option<&crate::pnpm::RecordedHash>) -> bool {
+    match (recorded, expected) {
+        (Some(recorded), Some(expected)) => expected.matches(recorded),
+        (recorded, expected) => recorded.is_none() && expected.is_none(),
+    }
+}
+
 fn retained_peer_spec_is_compatible(peer_range: &str, locked_spec: &str) -> bool {
     if peer_range == locked_spec {
         return true;
@@ -1481,12 +1518,15 @@ impl LockfileGraph {
     /// without that override takes nothing the range excludes. One that `overrides`
     /// still names keeps its range.
     pub fn pin_excluded_versions(&mut self) {
-        let targets = self.overrides.keys().filter_map(|key| target_name(key));
-        let overridden: BTreeSet<String> = targets.collect();
+        let overridden: Vec<Segment> = self
+            .overrides
+            .keys()
+            .filter_map(|key| target(key))
+            .collect();
         let mut pins = Vec::new();
         for (key, package) in &self.packages {
             for (name, range) in &package.declared_dependencies {
-                if overridden.contains(name) {
+                if overridden.iter().any(|target| target.names(name)) {
                     continue;
                 }
                 let locked = self.dependency(package, name);
@@ -1516,7 +1556,7 @@ impl LockfileGraph {
         catalogs: &BTreeMap<String, BTreeMap<String, String>>,
     ) -> Option<String> {
         let rules = aube_util::overrides::compile(overrides);
-        let overridden = |name: &str| rules.iter().any(|rule| rule.target.name == name);
+        let overridden = |name: &str| rules.iter().any(|rule| rule.target.names(name));
         let mut rows = manifests.iter().flat_map(|(path, manifest)| {
             let deps = self.importers.get(path).into_iter().flatten();
             deps.map(move |dep| (path, manifest, dep))
@@ -1655,7 +1695,7 @@ fn url_of_dependency<'a>(
 ) -> Option<&'a str> {
     let mut about_name = rules
         .iter()
-        .filter(|rule| rule.target.name == name)
+        .filter(|rule| rule.target.names(name))
         .peekable();
     let source = if about_name.peek().is_none() {
         range
@@ -1666,9 +1706,8 @@ fn url_of_dependency<'a>(
             parents: &[(owner.0.to_string(), owner.1.to_string())],
             blocks: &Blocks::default(),
         };
-        selection
-            .pick(rules, name, spec, range, above)
-            .unwrap_or(range)
+        let declared = Declared::new(name, spec, None).with_range(range);
+        selection.pick(rules, declared, above).unwrap_or(range)
     };
     LocalSource::looks_like_remote_tarball_url(source).then_some(source)
 }
@@ -1696,31 +1735,51 @@ pub fn effective_overrides(
         overrides.insert(k.clone(), v.clone());
     }
     manifest.resolve_override_refs(&mut overrides);
-    resolve_catalog_refs_in_overrides(&overrides, workspace_catalogs)
+    let overrides = spell_out_overrides(overrides, workspace_catalogs);
+    overrides_with_catalogs(&overrides, workspace_catalogs)
 }
 
-/// Rewrite `catalog:` / `catalog:<name>` override values to the catalog's
-/// resolved range. pnpm writes resolved override values into the lockfile
-/// and compares against the resolved form on re-install, so both sides
-/// of the drift check have to see the catalog-substituted map — otherwise
-/// a `"lodash": "catalog:"` workspace-yaml override reads as stale against
-/// a lockfile that recorded `"lodash": "4.17.21"`. Unresolvable references
-/// (missing catalog or missing entry) pass through untouched; the caller
-/// would have errored at resolve time if this ever reached a real install,
-/// so a drift-mismatch here is fine.
-fn resolve_catalog_refs_in_overrides(
-    overrides: &OverrideMap,
-    workspace_catalogs: &BTreeMap<String, BTreeMap<String, String>>,
-) -> OverrideMap {
-    overrides
-        .iter()
-        .map(|(k, v)| {
-            let resolved = target_name(k)
-                .and_then(|package_name| catalog_range(v, &package_name, workspace_catalogs))
-                .unwrap_or(v);
-            (k.clone(), resolved.to_string())
-        })
-        .collect()
+/// `overrides` with one for each package in a catalog in place of a pattern that takes its
+/// versions from there, such as `"@acme/*": "catalog:"`, as pnpm records them. One that
+/// is declared by its name stands, and so does a pattern that finds none. A key that ends in
+/// an `@` gets the version itself, for that decides what it applies to.
+pub fn spell_out_overrides(overrides: OverrideMap, catalogs: &CatalogMap) -> OverrideMap {
+    let mut spelled_out = OverrideMap::new();
+    for (key, value) in overrides {
+        let entries = catalog_name(&value).and_then(|catalog| catalogs.get(catalog));
+        let target = entries.and_then(|_| target(&key));
+        let converges = target.as_ref().filter(|target| target.converges());
+        let version = converges.and_then(|target| entries?.get(&target.name));
+        let value = version.cloned().unwrap_or(value);
+        let pattern = target.filter(Segment::is_pattern);
+        let at = (pattern.as_ref()).and_then(|pattern| key.rfind(&pattern.to_string()));
+        let mut found = Vec::new();
+        if let Some(((entries, pattern), at)) = entries.zip(pattern).zip(at) {
+            let (before, after) = (&key[..at], &key[at + pattern.name.len()..]);
+            let names = entries.keys().filter(|name| pattern.names(name));
+            found.extend(names.map(|name| format!("{before}{name}{after}")));
+        }
+        if found.is_empty() {
+            spelled_out.insert(key, value);
+            continue;
+        }
+        for key in found {
+            spelled_out.entry(key).or_insert_with(|| value.clone());
+        }
+    }
+    spelled_out
+}
+
+/// `overrides` with what the catalogs have in place of each `catalog:` value, which is how
+/// a lockfile records them, also one that no dependency meets. A reference that leads
+/// nowhere, or to another one, stays: the resolve of a dependency that needs it says so.
+pub fn overrides_with_catalogs(overrides: &OverrideMap, catalogs: &CatalogMap) -> OverrideMap {
+    let with_catalogs = overrides.iter().map(|(key, value)| {
+        let entry = target(key).and_then(|it| catalog_range(value, &it.name, catalogs));
+        let entry = entry.filter(|range| !is_catalog_spec(range));
+        (key.clone(), entry.unwrap_or(value).to_string())
+    });
+    with_catalogs.collect()
 }
 
 /// Compare two override maps and return a human-readable reason
@@ -1840,6 +1899,18 @@ fn kind_specifies_every_declaration(kind: Option<LockfileKind>) -> bool {
     kind.is_some_and(LockfileKind::is_npm)
 }
 
+impl crate::UnlockedResolution {
+    pub fn reason(&self) -> String {
+        let Self { name, range, .. } = self;
+        match &self.entry {
+            Some(entry) => format!(
+                "`resolutions` in package.json has {range} for {entry}, and the lockfile has no entry for {name}@{range}"
+            ),
+            None => format!("{name}@{range} is locked to a version that isn't in the range"),
+        }
+    }
+}
+
 /// True for importer specifiers that point at a local on-disk source
 /// (`link:` / `file:` / `portal:` / `exec:`) rather than a registry range
 /// or workspace alias — the same set `LocalSource::parse` recognizes. The
@@ -1957,15 +2028,21 @@ mod drift_tests {
     #[test]
     fn package_extensions_drift_fires_on_checksum_mismatch() {
         let mut graph = make_graph(&[("lodash", "^4.17.0", "lodash@4.17.21")]);
-        graph.package_extensions_checksum = Some("sha256-abc".to_string());
+        let [extensions, edited] = ["1.0.0", "2.0.0"].map(|version| {
+            let extension = serde_json::json!({ "dependencies": { "b": version } });
+            crate::pnpm::package_extensions_checksum(
+                &[("a".to_string(), extension)].into_iter().collect(),
+            )
+        });
+        graph.package_extensions_checksum = extensions.as_ref().map(|h| h.written().to_string());
 
         // Match → Fresh; both-absent → Fresh; any divergence → Stale.
         assert_eq!(
-            graph.check_package_extensions_drift(Some("sha256-abc")),
+            graph.check_package_extensions_drift(extensions.as_ref()),
             DriftStatus::Fresh
         );
         assert!(matches!(
-            graph.check_package_extensions_drift(Some("sha256-xyz")),
+            graph.check_package_extensions_drift(edited.as_ref()),
             DriftStatus::Stale { .. }
         ));
         // Extensions removed from the project (effective None) drifts a
@@ -1983,7 +2060,7 @@ mod drift_tests {
             DriftStatus::Fresh
         );
         assert!(matches!(
-            graph.check_package_extensions_drift(Some("sha256-abc")),
+            graph.check_package_extensions_drift(extensions.as_ref()),
             DriftStatus::Stale { .. }
         ));
     }
@@ -2771,7 +2848,7 @@ mod drift_tests {
         )]);
 
         assert_eq!(
-            resolve_catalog_refs_in_overrides(&overrides, &catalogs),
+            overrides_with_catalogs(&overrides, &catalogs),
             OverrideMap::from([
                 ("parent/lodash@>=4.0.0".to_string(), "4.17.21".to_string(),),
                 ("parent/@scope/pkg@>1.0.0".to_string(), "2.0.0".to_string(),),
@@ -4395,6 +4472,21 @@ mod drift_tests {
             .collect()
     }
 
+    /// Each patch's hash, from its text.
+    fn hashes(patches: &[(&str, &str)]) -> BTreeMap<String, crate::pnpm::RecordedHash> {
+        patches
+            .iter()
+            .map(|(key, text)| (key.to_string(), crate::pnpm::patch_hash(text)))
+            .collect()
+    }
+
+    fn recorded(patches: &[(&str, &str)]) -> BTreeMap<String, String> {
+        hashes(patches)
+            .into_iter()
+            .map(|(key, hash)| (key, hash.written().to_string()))
+            .collect()
+    }
+
     // --- patched-dependency drift (issue #15) ---
     //
     // A pnpm lockfile records the patch's per-file *hash* as the
@@ -4406,12 +4498,12 @@ mod drift_tests {
     #[test]
     fn pnpm_patched_dep_fresh_when_hash_matches() {
         let graph = LockfileGraph {
-            patched_dependency_hashes: map(&[("ms@2.1.3", "abc123")]),
+            patched_dependency_hashes: recorded(&[("ms@2.1.3", "abc123")]),
             ..Default::default()
         };
         // The project declares the patch (path + freshly computed hash).
         let effective_paths = map(&[("ms@2.1.3", "patches/ms@2.1.3.patch")]);
-        let effective_hashes = map(&[("ms@2.1.3", "abc123")]);
+        let effective_hashes = hashes(&[("ms@2.1.3", "abc123")]);
         assert_eq!(
             graph.check_patched_dependencies_drift(
                 LockfileKind::Pnpm,
@@ -4425,11 +4517,11 @@ mod drift_tests {
     #[test]
     fn pnpm_patched_dep_stale_when_hash_differs() {
         let graph = LockfileGraph {
-            patched_dependency_hashes: map(&[("ms@2.1.3", "abc123")]),
+            patched_dependency_hashes: recorded(&[("ms@2.1.3", "abc123")]),
             ..Default::default()
         };
         let effective_paths = map(&[("ms@2.1.3", "patches/ms@2.1.3.patch")]);
-        let effective_hashes = map(&[("ms@2.1.3", "def456")]);
+        let effective_hashes = hashes(&[("ms@2.1.3", "def456")]);
         match graph.check_patched_dependencies_drift(
             LockfileKind::Pnpm,
             &effective_paths,
@@ -4444,7 +4536,7 @@ mod drift_tests {
     fn pnpm_patched_dep_stale_when_declared_but_lockfile_missing() {
         let graph = LockfileGraph::default();
         let effective_paths = map(&[("ms@2.1.3", "patches/ms@2.1.3.patch")]);
-        let effective_hashes = map(&[("ms@2.1.3", "abc123")]);
+        let effective_hashes = hashes(&[("ms@2.1.3", "abc123")]);
         assert!(matches!(
             graph.check_patched_dependencies_drift(
                 LockfileKind::Pnpm,
@@ -4465,7 +4557,7 @@ mod drift_tests {
             patched_dependencies: map(&[("ms@2.1.3", "patches/ms@2.1.3.patch")]),
             ..Default::default()
         };
-        let effective_hashes = map(&[("ms@2.1.3", "abc123")]);
+        let effective_hashes = hashes(&[("ms@2.1.3", "abc123")]);
         assert_eq!(
             graph.check_patched_dependencies_drift(
                 LockfileKind::Pnpm,
@@ -4484,7 +4576,7 @@ mod drift_tests {
         }
         // A path-only entry the project no longer declares is stale too.
         assert!(matches!(
-            graph.check_patched_dependencies_drift(LockfileKind::Pnpm, &map(&[]), &map(&[])),
+            graph.check_patched_dependencies_drift(LockfileKind::Pnpm, &map(&[]), &hashes(&[])),
             DriftStatus::Stale { .. }
         ));
     }
@@ -4505,9 +4597,9 @@ mod drift_tests {
         ] {
             let mut dep = LockedPackage::without_version("dep", source.clone());
             dep.version_unrecorded = !is_recorded;
-            let hashes = map(&[(selector, "abc123")]);
+            let hashes = hashes(&[(selector, "abc123")]);
             let graph = LockfileGraph {
-                patched_dependency_hashes: hashes.clone(),
+                patched_dependency_hashes: recorded(&[(selector, "abc123")]),
                 packages: BTreeMap::from([(dep.dep_path.clone(), dep)]),
                 ..Default::default()
             };
@@ -4533,11 +4625,11 @@ mod drift_tests {
         // (which is what the old path-against-empty-map comparison produced
         // for the Aube kind after a `nub pm use nub` conversion).
         let graph = LockfileGraph {
-            patched_dependency_hashes: map(&[("ms@2.1.3", "abc123")]),
+            patched_dependency_hashes: recorded(&[("ms@2.1.3", "abc123")]),
             ..Default::default()
         };
         let effective_paths = map(&[("ms@2.1.3", "patches/ms@2.1.3.patch")]);
-        let effective_hashes = map(&[("ms@2.1.3", "abc123")]);
+        let effective_hashes = hashes(&[("ms@2.1.3", "abc123")]);
         assert_eq!(
             graph.check_patched_dependencies_drift(
                 LockfileKind::Aube,
@@ -4548,13 +4640,13 @@ mod drift_tests {
         );
         // And a changed hash is still Stale under the Aube kind.
         let stale = LockfileGraph {
-            patched_dependency_hashes: map(&[("ms@2.1.3", "abc123")]),
+            patched_dependency_hashes: recorded(&[("ms@2.1.3", "abc123")]),
             ..Default::default()
         };
         match stale.check_patched_dependencies_drift(
             LockfileKind::Aube,
             &effective_paths,
-            &map(&[("ms@2.1.3", "def456")]),
+            &hashes(&[("ms@2.1.3", "def456")]),
         ) {
             DriftStatus::Stale { reason } => assert!(reason.contains("ms@2.1.3"), "{reason}"),
             other => panic!("expected stale on changed hash, got {other:?}"),
@@ -4571,7 +4663,7 @@ mod drift_tests {
             patched_dependencies: map(&[("ms@2.1.3", "patches/ms@2.1.3.patch")]),
             ..Default::default()
         };
-        let effective_hashes = map(&[("ms@2.1.3", "abc123")]);
+        let effective_hashes = hashes(&[("ms@2.1.3", "abc123")]);
         assert_eq!(
             graph.check_patched_dependencies_drift(
                 LockfileKind::Bun,
@@ -4597,7 +4689,7 @@ mod drift_tests {
             graph.check_patched_dependencies_drift(
                 LockfileKind::Bun,
                 &map(&[("ms@2.1.3", "patches/ms@2.1.3.patch")]),
-                &map(&[("ms@2.1.3", "abc123")]),
+                &hashes(&[("ms@2.1.3", "abc123")]),
             )
         };
         assert_eq!(declares(&graph), DriftStatus::Fresh);
@@ -4883,6 +4975,55 @@ mod unasked_version_tests {
             graph.overrides.clear();
             graph.pin_excluded_versions();
             assert_eq!(pinned(&graph), expected, "{range}");
+        }
+    }
+
+    /// As pnpm 12.30 records them. A pattern without an entry of its catalog stays.
+    #[test]
+    fn an_override_that_goes_by_a_catalog_is_spelled_out_where_its_key_needs_it() {
+        let map = |entries: &[(&str, &str)]| -> BTreeMap<String, String> {
+            let entries = entries.iter().map(|(k, v)| (k.to_string(), v.to_string()));
+            entries.collect()
+        };
+        let default = map(&[("@acme/ui", "1.0.0"), ("leaf", "1.1.0"), ("leap", "1.2.0")]);
+        let catalogs = BTreeMap::from([
+            ("default".to_string(), default),
+            ("old".to_string(), map(&[("leaf", "1.0.0")])),
+        ]);
+        type Rules<'a> = &'a [(&'a str, &'a str)];
+        let expected: &[(Rules, Rules)] = &[
+            (
+                &[("lea*", "catalog:")],
+                &[("leaf", "catalog:"), ("leap", "catalog:")],
+            ),
+            (&[("lea*", "catalog:old")], &[("leaf", "catalog:old")]),
+            (&[("@*/*", "catalog:")], &[("@acme/ui", "catalog:")]),
+            (
+                &[("mi*>*f@^1.0.0:prod", "catalog:")],
+                &[("mi*>leaf@^1.0.0:prod", "catalog:")],
+            ),
+            (
+                &[("leap", "1.0.0"), ("lea*", "catalog:")],
+                &[("leap", "1.0.0"), ("leaf", "catalog:")],
+            ),
+            (
+                &[("lea*", "catalog:"), ("leap", "1.0.0")],
+                &[("leaf", "catalog:"), ("leap", "1.0.0")],
+            ),
+            (&[("none*", "catalog:")], &[("none*", "catalog:")]),
+            (&[("lea*", "1.0.0")], &[("lea*", "1.0.0")]),
+            (&[("mi*>leaf", "catalog:")], &[("mi*>leaf", "catalog:")]),
+            (&[("leaf@", "catalog:")], &[("leaf@", "1.1.0")]),
+        ];
+        // An override that is declared before another one goes first.
+        let ordered = |rules: Rules| -> OverrideMap {
+            let rules = rules.iter().map(|(k, v)| (k.to_string(), v.to_string()));
+            rules.collect()
+        };
+        for (declared, recorded) in expected {
+            let (declared, recorded) = (ordered(declared), ordered(recorded));
+            let got = spell_out_overrides(declared.clone(), &catalogs);
+            assert_eq!(got, recorded, "{declared:?}");
         }
     }
 

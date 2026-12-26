@@ -164,6 +164,7 @@ impl ProjectFold {
             catalogs,
             times,
             mut skipped_optional_dependencies,
+            is_unfinished,
             workspace_extra_fields,
             // One for the workspace, which this graph has.
             settings: _,
@@ -174,6 +175,7 @@ impl ProjectFold {
             patched_dependencies: _,
             patched_dependency_hashes: _,
             stacked_patches: _,
+            unlocked_resolutions: _,
             trusted_dependencies: _,
             registries_in_keys,
             // Of a workspace, which `project` isn't.
@@ -196,6 +198,7 @@ impl ProjectFold {
         self.graph.kept_npm_copies.clear();
         self.graph.bun_file = Default::default();
         self.graph.registries_in_keys |= registries_in_keys;
+        self.graph.is_unfinished |= is_unfinished;
         self.graph.nested_peers.extend(nested_peers);
         self.graph.importers.extend(importers);
         self.graph.required_peers.extend(required_peers);

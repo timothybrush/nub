@@ -864,18 +864,21 @@ When `no-downgrade` (the default), aube rejects a newly resolved version that
 carries weaker trust evidence than any earlier-published version of the same
 package. Versions already present in the active lockfile are trusted without
 re-fetching their publishing evidence.
-Recognized evidence: npm staged-publish approval metadata (`approver`)
+Recognized evidence: npm staged-publish approval metadata (`_npmUser.approver`)
 outranks structured npm trusted-publisher metadata
 (`_npmUser.trustedPublisher.id`), which outranks structured SLSA provenance
-metadata (`dist.attestations.provenance.predicateType`). Set to `off` to
+metadata (`dist.attestations.provenance.predicateType`). An approval counts for
+the version that has it: a later version needs a trusted publisher, not another
+approval. Set to `off` to
 disable, or use `trustPolicyExclude` to whitelist specific packages or
 versions. This policy validates registry metadata shape; it does not
 cryptographically verify the attached attestation bundle.
 
 A pnpm project that sets the policy itself gets the check of its own pnpm.
 pnpm 10 counts any trusted publisher and any provenance attestation. pnpm 11
-and later count a trusted publisher only with a provenance attestation, and a
-staged publish (`_npmUser.approver`) for more than both. They check the versions
+and later count a trusted publisher only with a provenance attestation, and an
+approval for more than both, so they want another one for every later version.
+They check the versions
 in the lockfile as well, unless `trustLockfile` is on.
 """
 sources.cli = []
@@ -1001,17 +1004,17 @@ examples = [
 ]
 
 [hoistWorkspacePackages]
-description = "Symlink workspace packages into node_modules."
+description = "Hoist workspace packages to the root node_modules too."
 type = "bool"
 default = "true"
 docs = """
-Controls whether workspace packages get their own symlinks in each
-importer's `node_modules/`. When true (the default), every importer
-gets a `node_modules/<ws-pkg>` symlink to every workspace package it
-depends on, matching pnpm. When false, those symlinks are omitted —
-cross-importer `workspace:` dependencies still resolve through the
-lockfile, but a top-level `require('<ws-pkg>')` from a package that
-doesn't declare the workspace dep stops working.
+Controls whether `publicHoistPattern` and `shamefullyHoist` apply to
+workspace packages too. When true (the default), the ones they match
+get a symlink in the root's `node_modules/`, so a package can load
+them without a dependency on them. When false, they don't.
+
+An importer always gets a symlink to every workspace package it
+depends on.
 """
 sources.cli = []
 sources.env = ["npm_config_hoist_workspace_packages", "NPM_CONFIG_HOIST_WORKSPACE_PACKAGES", "AUBE_HOIST_WORKSPACE_PACKAGES"]
@@ -2212,37 +2215,31 @@ examples = []
 npmShared = true
 
 [fetchTimeout]
-description = "Max time (ms) to wait for an HTTP request."
+description = "Fail a request when the registry stays silent for this long (ms)."
 type = "int"
-default = "300000"
+default = "60000"
 docs = """
-Per-request HTTP timeout, applied via `reqwest`'s single-knob
-`.timeout()` so it covers headers + body together. A request that
-exceeds this limit fails with a transport error, which is then
-retriable (see `fetchRetries`). Default matches npm's 5 minutes.
+Counts the wait for the response headers, and starts anew with every part
+of the body that arrives, as in npm, pnpm, and Bun. A large package on a slow
+link downloads for as long as it keeps moving, and the time spent on writing
+its files doesn't count. A request that reaches the limit fails with a
+transport error, which is then retried once. Set to `0` for no limit.
 """
 sources.cli = ["fetch-timeout"]
 sources.env = ["npm_config_fetch_timeout", "NPM_CONFIG_FETCH_TIMEOUT", "AUBE_FETCH_TIMEOUT"]
 sources.npmrc = ["fetch-timeout", "fetchTimeout"]
 sources.workspaceYaml = ["fetchTimeout"]
-examples = ["aube add lodash --fetch-timeout=60000"]
+examples = ["aube add lodash --fetch-timeout=120000"]
 npmShared = true
+explicitAccessor = true
 
 [fetchStallTimeout]
-description = "Fail a request that delivers no data for this long (ms)."
+description = "An older name for `fetchTimeout` (ms)."
 type = "int"
-default = "60000"
+default = "undefined"
 docs = """
-Idle timeout, applied via `reqwest`'s `.read_timeout()`. The clock
-resets on every chunk the registry delivers, so a large-but-progressing
-response is never cut off; only a connection that goes *silent* trips
-it. This is the bound that matters in practice, because `fetchTimeout`
-is a whole-request budget and a stalled stream burns all 5 minutes of
-it before anything fails.
-
-Applies to the wait for response headers as well as to the body, so a
-connection that is accepted and then never answered fails here too. Set
-to `0` to disable and rely on `fetchTimeout` alone.
+Means the same as `fetchTimeout`. With both set, the shorter one counts, and
+`0` leaves it to `fetchTimeout`.
 """
 sources.env = ["npm_config_fetch_stall_timeout", "NPM_CONFIG_FETCH_STALL_TIMEOUT", "AUBE_FETCH_STALL_TIMEOUT"]
 sources.npmrc = ["fetch-stall-timeout", "fetchStallTimeout"]
@@ -2459,7 +2456,8 @@ default = "false"
 docs = """
 When true, any unmet peer dependency (missing, or resolved to a version
 outside the declared range) fails the install with a diagnostic
-listing every mismatch. This is also the only way aube surfaces peer
+listing every mismatch. An install that goes by the lockfile doesn't
+check. This is also the only way aube surfaces peer
 mismatches — by default aube is silent, matching bun/npm/yarn. Set
 this to `false` (the default) to disable.
 """
@@ -3120,15 +3118,17 @@ docs = """
 When `true` or `"deep"`, `aube add <name>` checks the workspace for
 a package whose `name` matches the spec before falling back to the registry.
 A match wires the dep up as a workspace link; the manifest specifier
-written to `package.json` is controlled by `saveWorkspaceProtocol`.
+written to `package.json` is controlled by `saveWorkspaceProtocol`. In an npm
+project it is a plain range, and in a Bun one always `workspace:*`.
 
 If the user typed an explicit range (`aube add pkg@^1.2.0`), the
 sibling's version must satisfy it — otherwise the spec falls through
 to the registry path so an incompatible local copy isn't silently
 linked.
 
-`aube add` prefers the registry's copy unless this is on. Set it in
-`pnpm-workspace.yaml` when you want every `aube add` to take the sibling.
+With `false`, `aube add` takes the registry's copy. Unset, it does so in a pnpm
+project, and every other project takes the sibling. A dist-tag
+(`aube add pkg@latest`) asks the registry there.
 
 An install links the sibling a project's plain range (`^1.2.0`) meets when
 this is on. With `false` it takes the registry's copy, so that only
@@ -3489,27 +3489,6 @@ examples = [
     "echo 'registry-supports-time-field=true' >> .npmrc",
 ]
 
-[forceMetadataPrimer]
-description = "Force the bundled metadata primer on for custom registries."
-type = "bool"
-default = "false"
-docs = """
-By default aube only uses its bundled npm metadata primer when the
-effective registry is npmjs.org, because the primer is generated from
-npmjs metadata. Enable this for trusted npm-compatible mirrors and
-controlled benchmarks where the mirror serves the same packages but
-uses a different registry URL. When forced, aube rewrites primer
-tarball URLs to the configured registry before seeding the cache, so
-tarball bytes still come from the mirror rather than npmjs.org.
-"""
-sources.cli = []
-sources.env = ["npm_config_force_metadata_primer", "NPM_CONFIG_FORCE_METADATA_PRIMER", "AUBE_FORCE_METADATA_PRIMER"]
-sources.npmrc = ["force-metadata-primer", "forceMetadataPrimer"]
-examples = [
-    "echo 'force-metadata-primer=true' >> .npmrc",
-]
-notInPnpm = true
-
 [extendNodePath]
 description = "Set NODE_PATH in command shims."
 type = "bool"
@@ -3756,14 +3735,12 @@ description = "Maximum concurrent package materialization/linking tasks."
 type = "int"
 default = "platform-specific"
 docs = """
-Caps the dedicated linker worker pool used for filesystem-heavy
-materialization: creating package directories,
-reflinking / hardlinking files, and writing dependency symlinks.
-Defaults are platform-aware because APFS reflink metadata work and
-Linux hardlink work saturate at different points (currently 4 on
-macOS, 16 elsewhere, bounded by available parallelism). Set this when
-you know your filesystem prefers a different amount of link-phase
-parallelism.
+Caps how many packages are linked at once: creating their directories,
+reflinking / hardlinking their files, and writing dependency symlinks.
+The default is 4 on Windows and 16 elsewhere, bounded by available
+parallelism. Outside Windows it only sets the start while packages are
+still being downloaded, and goes up from there. Set this when you know
+your filesystem prefers a different amount of link-phase parallelism.
 """
 sources.cli = []
 sources.env = ["npm_config_link_concurrency", "NPM_CONFIG_LINK_CONCURRENCY", "AUBE_LINK_CONCURRENCY"]

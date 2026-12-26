@@ -391,7 +391,7 @@ pub(crate) fn build_policy_from_manifest_sources<'a>(
         // per-package deny — fold it into the same denylist as
         // `neverBuiltDependencies`. Neutral package.json field, so it
         // applies for every incumbent.
-        never_built.extend(manifest.dependencies_meta_built_false());
+        never_built.extend(manifest.dependencies_meta_built(false));
     }
     for (k, v) in workspace.allow_builds_raw() {
         merged
@@ -703,7 +703,9 @@ pub(crate) async fn run_dep_lifecycle_scripts(
     aube_dir: &std::path::Path,
     graph: &aube_lockfile::LockfileGraph,
     policy: &aube_scripts::BuildPolicy,
-    // The `defaultTrust` floor, consulted only when `policy` leaves a
+    // By dep path, for each package that the policy or the floor lets build.
+    graph_hashes: &std::collections::BTreeMap<String, String>,
+    // The `defaultTrust` floor, consulted only when the build policy leaves a
     // package `Unspecified`.
     floor: &super::default_trust::DefaultTrustFloor,
     virtual_store_dir_max_length: usize,
@@ -807,7 +809,7 @@ pub(crate) async fn run_dep_lifecycle_scripts(
             if !scheduled.insert(package_dir.clone()) {
                 continue;
             }
-            let Some(readable_dir) = readable_dir(&package_dir, &pkg.name)? else {
+            let Some(readable_dir) = readable_dir(&package_dir, &pkg.name) else {
                 // An ALLOWED build that cannot even be attempted. Nothing
                 // downstream would otherwise say so — no job means no
                 // `run_script` span, and the package is not unreviewed, so
@@ -827,7 +829,7 @@ pub(crate) async fn run_dep_lifecycle_scripts(
                 unbuilt.push(pkg.build_key());
                 continue;
             };
-            if unchanged && build_ended(&package_dir, &pkg.name)? {
+            if unchanged && build_ended(&package_dir, &pkg.name) {
                 continue;
             }
             // With the global virtual store on Windows, changing directory through
@@ -900,8 +902,13 @@ pub(crate) async fn run_dep_lifecycle_scripts(
             if !aube_scripts::has_dep_lifecycle_work(&readable_dir, &dep_manifest) {
                 continue;
             }
-            let record =
-                BuildRecord::new(side_effects_cache, &pkg.name, &pkg.version, &package_dir)?;
+            let record = BuildRecord::new(
+                side_effects_cache,
+                &pkg.name,
+                &pkg.version,
+                &graph_hashes[dep_path],
+                &package_dir,
+            );
             if via_floor && !floor_trusted.contains(&pkg.spec_key()) {
                 floor_trusted.push(pkg.spec_key());
             }
@@ -1198,7 +1205,6 @@ pub(crate) async fn run_dep_lifecycle_scripts(
                 // (The side-effects-cache restore branch above returns early;
                 // its `copy_dir` removes and recreates the package dir, so a
                 // restored package never reaches a live store link here.)
-                #[cfg(unix)]
                 {
                     let package_dir = job.package_dir.clone();
                     let name = job.name.clone();

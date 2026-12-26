@@ -110,27 +110,178 @@ fn read(path: &Path) -> String {
 
 const MANIFEST: &str = r#"{"name":"pmfam-fixture","version":"1.2.3","files":["index.js"]}"#;
 
-/// `nub pack` builds the tarball offline, names it `<name>-<version>.tgz`,
-/// and `--json` reports the same filename as data on stdout.
-#[test]
-fn pack_writes_the_tarball_and_reports_it_as_json() {
-    let ctx = Ctx::new("pack", MANIFEST);
-    std::fs::write(ctx.project.join("index.js"), "module.exports = 1;\n").unwrap();
+/// A workspace in which `@acme/b` depends on `@acme/a`, and `n` has no version.
+fn packable(manager: &str) -> Ctx {
+    let mut root = serde_json::json!({ "name": "app", "version": "1.0.0", "private": true,
+        "files": [], "workspaces": ["packages/*"] });
+    if !manager.is_empty() {
+        root["packageManager"] = manager.into();
+    }
+    let ctx = Ctx::new("pack", &root.to_string());
+    if manager.starts_with("pnpm") {
+        let yaml = ctx.project.join("pnpm-workspace.yaml");
+        std::fs::write(yaml, "packages: ['packages/*']\n").unwrap();
+    }
+    for (folder, manifest) in [
+        ("a", r#"{"name":"@acme/a","version":"1.2.0"}"#),
+        (
+            "b",
+            r#"{"name":"@acme/b","version":"2.0.0","private":true,"dependencies":{"@acme/a":"workspace:*"}}"#,
+        ),
+        ("n", r#"{"name":"n"}"#),
+    ] {
+        let dir = ctx.project.join("packages").join(folder);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("package.json"), manifest).unwrap();
+        std::fs::write(dir.join("index.js"), "").unwrap();
+    }
+    ctx
+}
 
-    let (stdout, stderr, code) = ctx.run(&["pack", "--json"]);
-    assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
-    assert!(
-        ctx.project.join("pmfam-fixture-1.2.3.tgz").is_file(),
-        "pack must write the tarball next to package.json: {stdout}"
-    );
-    // pnpm-compatible shape: an array of per-package results.
-    let json: serde_json::Value = serde_json::from_str(&stdout)
-        .unwrap_or_else(|e| panic!("pack --json stdout must be JSON ({e}): {stdout}"));
-    assert_eq!(
-        json[0]["filename"].as_str(),
-        Some("pmfam-fixture-1.2.3.tgz"),
-        "pack --json must name the tarball: {stdout}"
-    );
+/// Scripts read `pack --json`, so it has the shape that the project's own package manager
+/// prints. pnpm prints one package as an object and several as a list. npm prints a list,
+/// and since 12 an object with the packages by name. Yarn and Bun have nothing like it.
+#[test]
+fn pack_prints_the_json_that_the_projects_package_manager_does() {
+    for (manager, shape) in [
+        ("", "pnpm"),
+        ("pnpm@10.34.10", "pnpm"),
+        ("pnpm@12.30.1", "pnpm"),
+        ("npm@11.21.3", "list"),
+        ("npm@12.0.0", "by name"),
+        ("yarn@4.19.0", "list"),
+        ("bun@1.5.0", "list"),
+    ] {
+        let ctx = packable(manager);
+        let pack = |args: &[&str]| -> serde_json::Value {
+            let args = [&["pack", "--json", "--dry-run"], args].concat();
+            let (stdout, stderr, code) = ctx.run(&args);
+            assert_eq!(code, 0, "{manager}: {stdout}\n{stderr}");
+            serde_json::from_str(&stdout)
+                .unwrap_or_else(|e| panic!("{manager} {args:?} must print JSON ({e}): {stdout}"))
+        };
+        let one = pack(&["--filter", "@acme/a"]);
+        let a = match shape {
+            "pnpm" => &one,
+            "list" => &one[0],
+            _ => &one["@acme/a"],
+        };
+        assert_eq!(a["name"], "@acme/a", "{manager}: {one}");
+        let tarball = ctx.project.join("acme-a-1.2.0.tgz");
+        assert_eq!(a["filename"], tarball.to_str().unwrap(), "{manager}: {one}");
+        assert_eq!(a["files"][0]["path"], "index.js", "{manager}: {one}");
+
+        let all = pack(&["-r"]);
+        let last = match shape {
+            "by name" => &all["@acme/b"],
+            _ => &all[2],
+        };
+        assert_eq!(last["version"], "2.0.0", "{manager}: {all}");
+    }
+}
+
+/// Every tarball goes where the command was started, by `--out` or `--pack-destination`
+/// from there, and the report names it so that a script finds it.
+#[test]
+fn pack_writes_the_tarballs_where_the_command_was_started() {
+    fn files(dir: &Path, found: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            match entry.path() {
+                path if path.is_dir() => files(&path, found),
+                path => found.push(path),
+            }
+        }
+    }
+    let ctx = packable("");
+    let mut sources = Vec::new();
+    files(&ctx.project, &mut sources);
+    for (started_in, args, expected) in [
+        ("packages/a", &["pack"][..], &["acme-a-1.2.0.tgz"][..]),
+        ("packages/a", &["pack", "--out", "my.tgz"], &["my.tgz"]),
+        (
+            "packages/a",
+            &["pack", "--out", "./x/%s-%v.tgz"],
+            &["x/acme-a-1.2.0.tgz"],
+        ),
+        ("", &["pack", "--filter", "@acme/a"], &["acme-a-1.2.0.tgz"]),
+        (
+            "packages/b",
+            &["pack", "--filter", "@acme/a"],
+            &["acme-a-1.2.0.tgz"],
+        ),
+        (
+            "",
+            &["-r", "pack", "--out", "x/%s.tgz"],
+            &["x/acme-a.tgz", "x/acme-b.tgz", "x/app.tgz"],
+        ),
+        (
+            "",
+            &["pack", "-r", "--pack-destination", "./x"],
+            &[
+                "x/acme-a-1.2.0.tgz",
+                "x/acme-b-2.0.0.tgz",
+                "x/app-1.0.0.tgz",
+            ],
+        ),
+        ("", &["pack", "--filter", "n"], &[]),
+        ("", &["pack", "--filter", "nobody"], &[]),
+    ] {
+        let dir = ctx.project.join(started_in);
+        let (stdout, stderr, code) = ctx.run_in(&dir, args);
+        assert_eq!(code, 0, "{args:?}: {stdout}\n{stderr}");
+        let mut written = Vec::new();
+        files(&ctx.project, &mut written);
+        written.retain(|file| !sources.contains(file));
+        written.sort();
+        let at = |file: &str| -> PathBuf { dir.join(file).components().collect() };
+        let expected: Vec<PathBuf> = expected.iter().map(|file| at(file)).collect();
+        assert_eq!(written, expected, "{args:?}: {stdout}\n{stderr}");
+
+        // As text, since a path equals the same one with a `.` in it.
+        let named = stdout.lines().map(str::trim);
+        let mut named: Vec<String> = named
+            .filter(|line| line.ends_with(".tgz"))
+            .map(|line| match Path::new(line).is_absolute() {
+                true => line.to_string(),
+                false => at(line).display().to_string(),
+            })
+            .collect();
+        named.sort();
+        let paths = expected.iter().map(|path| path.display().to_string());
+        assert_eq!(named, paths.collect::<Vec<_>>(), "{args:?}: {stdout}");
+        assert_eq!(
+            expected.is_empty(),
+            stderr.contains("No projects matched") || stderr.contains("There are no packages"),
+            "{args:?}: {stderr}"
+        );
+        written
+            .iter()
+            .for_each(|file| std::fs::remove_file(file).unwrap());
+    }
+    for args in [
+        &["pack", "--out", "x.tgz", "--pack-destination", "x"][..],
+        &["pack", "--out", ".."],
+    ] {
+        let (_, stderr, code) = ctx.run_in(&ctx.project.join("packages/a"), args);
+        assert!(code != 0 && stderr.contains("--out"), "{args:?}: {stderr}");
+    }
+
+    // A published folder gets its own tarball, unless a filter selected the project.
+    let ctx = packable("pnpm@10.34.10");
+    let manifest = r#"{"name":"@acme/a","version":"1.2.0","publishConfig":{"directory":"dist"}}"#;
+    let project = ctx.project.join("packages/a");
+    std::fs::create_dir_all(project.join("dist")).unwrap();
+    for file in ["package.json", "dist/package.json"] {
+        std::fs::write(project.join(file), manifest).unwrap();
+    }
+    for (args, expected) in [
+        (&["pack"][..], "dist/acme-a-1.2.0.tgz"),
+        (&["pack", "--filter", "@acme/a"], "acme-a-1.2.0.tgz"),
+    ] {
+        let (stdout, stderr, code) = ctx.run_in(&project, args);
+        assert_eq!(code, 0, "{args:?}: {stdout}\n{stderr}");
+        assert!(project.join(expected).is_file(), "{args:?}: {stdout}");
+    }
 }
 
 /// The tarball is written all the same, as npm does, so the warning is all that
@@ -195,7 +346,7 @@ fn an_injected_workspace_member_is_bundled_like_a_linked_one() {
         let (stdout, stderr, code) = ctx.run_in(&app, &["pack", "--json"]);
         assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
         let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
-        let files = json[0]["files"].as_array().expect("the packed files");
+        let files = json["files"].as_array().expect("the packed files");
         files
             .iter()
             .map(|file| file["path"].as_str().unwrap().to_string())
@@ -1342,6 +1493,33 @@ fn config_auth_defaults_to_user_scope_unless_local_is_explicit() {
     assert!(!read(&ctx.home.join(".npmrc")).contains(key));
 }
 
+/// A login closes the file to other users, also one that names no registry. Any other
+/// setting leaves the file as it is.
+#[cfg(unix)]
+#[test]
+fn a_saved_login_is_for_the_files_owner_alone() {
+    use std::os::unix::fs::PermissionsExt;
+    let ctx = Ctx::new("config-login-mode", MANIFEST);
+    for (key, mode) in [
+        ("//registry.example.test/:_authToken", 0o600),
+        ("_authToken", 0o600),
+        ("_auth", 0o600),
+        ("username", 0o600),
+        ("save-exact", 0o644),
+    ] {
+        for (scope, dir) in [("--global", &ctx.home), ("--local", &ctx.project)] {
+            let npmrc = dir.join(".npmrc");
+            std::fs::write(&npmrc, "fetch-retries=3\n").unwrap();
+            std::fs::set_permissions(&npmrc, PermissionsExt::from_mode(0o644)).unwrap();
+            let (_, stderr, code) = ctx.run(&["config", "set", scope, key, "true"]);
+            assert_eq!(code, 0, "{key}, {scope}: {stderr}");
+            assert_eq!(read(&npmrc), format!("fetch-retries=3\n{key}=true\n"));
+            let found = std::fs::metadata(&npmrc).unwrap().permissions().mode() & 0o777;
+            assert_eq!(found, mode, "{key}, {scope}: {found:o}");
+        }
+    }
+}
+
 #[test]
 fn config_init_refuses_existing_files_and_removed_location_flag() {
     let ctx = Ctx::new("config-init-refuse", MANIFEST);
@@ -2045,7 +2223,10 @@ fn logout_names_the_logins_it_leaves() {
         });
         assert_eq!(left, says.iter().collect::<Vec<_>>(), "{row}");
         assert_eq!(stderr.contains("Logged out of"), named.is_none(), "{row}");
-        let kept = read(&ctx.home.join(".npmrc"));
+        let user = ctx.home.join(".npmrc");
+        let from = format!(" from {}", user.display());
+        assert_eq!(stderr.contains(&from), named.is_some(), "{row}");
+        let kept = read(&user);
         assert!(
             !kept.contains(if args == all { ":_authToken" } else { "@acme" }),
             "{row}"

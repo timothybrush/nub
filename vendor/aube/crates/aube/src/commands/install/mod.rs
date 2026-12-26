@@ -4,7 +4,7 @@ use super::{make_client, specifier};
 use crate::diagnostic::IntoDiagnostic;
 use crate::progress::InstallProgress;
 use miette::{Context, miette};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Write;
 
 mod advisory;
@@ -29,6 +29,7 @@ mod lifecycle;
 mod link;
 mod lockfile_write_overlap;
 mod materialize;
+mod old_tree;
 // `pub` (not `pub(crate)`) so an embedder whose `current_exe()` is the binary
 // the lazy node-gyp shim re-execs can reach `bootstrap_node_gyp` to service
 // the re-entry by module path as well as through `embed`. Standalone aube
@@ -41,15 +42,19 @@ mod side_effects_cache;
 mod startup;
 mod summary;
 mod sweep;
+mod unfetched;
 mod unreviewed_builds;
 mod workspace;
 
-pub(crate) use resolve::{lacks_what_projects_ask, read_replaced_members, warn_replaced_members};
+pub(crate) use resolve::{
+    lacks_what_projects_ask, lockfile_lacks_an_edit, read_replaced_members, warn_replaced_members,
+    with_later_npm_fields,
+};
 pub(crate) use unreviewed_builds::defer_ignored_builds;
 
 pub use crate::patches::refuse_yarn_patches;
 use advisory::resolve_osv_routing_settings;
-pub use args::{EmbedderInstallOverrides, InstallArgs, InstallOptions, ProjectStages};
+pub use args::{EmbedderInstallOverrides, InstallArgs, InstallOptions, PeerCheck, ProjectStages};
 pub(crate) use bin_linking::{
     LinkDepBinsInput, ManagedBinLinks, PkgJsonCache, bin_links_changed_by_scripts,
     dep_modules_dir_for, is_built, link_dep_bins, materialized_pkg_dir, packages_in,
@@ -63,8 +68,8 @@ pub use control::{
 };
 pub(crate) use default_trust::{DefaultTrustFloor, complete_commits, decide_with_floor};
 pub use dep_selection::DepSelection;
-pub(crate) use fetch::coded;
 pub(super) use fetch::fetch_packages;
+pub(crate) use fetch::{coded, fetch_failure};
 use fetch::{fetch_packages_with_root, import_local_source, version_from_dep_path, whole_commits};
 pub use frozen::{FrozenMode, FrozenOverride, GlobalVirtualStoreFlags};
 pub use git_prepare::{CheckoutPreparer, GitCheckout, prepare_checkout, set_checkout_preparer};
@@ -75,8 +80,11 @@ pub(crate) use lifecycle::{
     run_dep_lifecycle_scripts, run_importer_lifecycle,
 };
 use lifecycle::{resolve_link_strategy, run_import_on_blocking, run_root_lifecycle_script};
+use old_tree::OldTree;
+pub(crate) use resolve::lockfile_to_update;
 pub use resolve::{
-    adapt_projects, backfill_imported_graph, members_to_link, record_overrides, refuse_to_convert,
+    adapt_checksums, adapt_projects, backfill_imported_graph, members_to_link, prepare_to_convert,
+    record_overrides,
 };
 pub(crate) use sweep::linked_entries;
 pub use workspace::{
@@ -86,8 +94,7 @@ pub use workspace::{
 pub(crate) use workspace::{
     importer_project_dir, into_workspace_frame, link_npm_peers, link_projects_of_update,
     link_workspace_projects, order_lifecycle_manifests, parse_installed_graph,
-    parse_member_lockfile_with_kind, parse_project_lockfile, per_project_lockfile_root,
-    project_lockfile_graph,
+    parse_project_lockfile, per_project_lockfile_root, project_lockfile_graph,
 };
 
 /// Record the project's pnpm pin in `pnpm-lock.yaml`'s env document after
@@ -149,11 +156,11 @@ async fn sync_with_manifests(
 
 pub(crate) use layout::{configured_lockfile_dir, shares_lockfile};
 use materialize::{
-    GvsPrewarmInputs, MaterializeSender, VirtualStorePlanInputs, combine_install_pipeline_errors,
-    plan_virtual_store, spawn_gvs_prewarm,
+    GvsPrewarmInputs, MaterializeSender, MaterializerExited, VirtualStorePlanInputs,
+    combine_install_pipeline_errors, plan_virtual_store, spawn_gvs_prewarm,
 };
-pub(crate) use settings::PeerDependencyRules;
 pub(crate) use settings::allowed_sources;
+pub(crate) use settings::check_resolved_peers;
 pub(crate) use settings::declared_overrides;
 pub(crate) use settings::maybe_cleanup_unused_catalogs;
 pub(crate) use settings::resolve_catalog_prune;
@@ -168,9 +175,8 @@ pub(crate) use side_effects_cache::{
 };
 
 use settings::{
-    check_unmet_peers, default_streaming_network_concurrency, resolve_git_shallow_hosts,
-    resolve_link_concurrency, resolve_network_concurrency, resolve_side_effects_cache,
-    resolve_side_effects_cache_readonly, resolve_strict_peer_dependencies,
+    default_streaming_network_concurrency, resolve_git_shallow_hosts, resolve_link_concurrency,
+    resolve_network_concurrency, resolve_side_effects_cache, resolve_side_effects_cache_readonly,
     resolve_strict_store_pkg_content_check, resolve_verify_store_integrity,
 };
 use startup::{
@@ -179,9 +185,10 @@ use startup::{
     warn_accepted_noop_install_settings,
 };
 use summary::print_already_up_to_date;
+use unfetched::UnfetchedArchives;
 use workspace::{
     discover_workspace_plan, filter_graph_to_importers, fold_member_lockfiles,
-    per_project_write_selection, project_hook_importers,
+    per_project_write_selection, pre_parse_member_lockfile, project_hook_importers,
 };
 
 /// Process-global toggle for the warm-relink store verification depth.
@@ -367,8 +374,10 @@ pub(crate) fn emit_pre_summary(cwd: &std::path::Path, uses_shared_store: bool, i
 /// Load a cached package index for a warm-relink classifier site,
 /// choosing stat depth per the process-global [`warm_store_verify`]
 /// flag: full per-file verify by default (upstream), first-file-only
-/// when an embedder opted into fast-trust. Independent of import-time
-/// SRI / `verifyStoreIntegrity`, which is enforced elsewhere on fetch.
+/// when an embedder opted into fast-trust. A package that this install
+/// suspects ([`aube_store::Store::is_suspect`]) has every file read.
+/// Independent of import-time SRI / `verifyStoreIntegrity`, which is
+/// enforced elsewhere on fetch.
 pub(crate) fn warm_load_index(
     store: &aube_store::Store,
     name: &str,
@@ -390,7 +399,9 @@ pub(crate) fn warm_load_index(
             }
         );
     });
-    if verify {
+    if store.is_suspect(name) {
+        store.load_index_with_contents(name, version, integrity)
+    } else if verify {
         store.load_index_verified(name, version, integrity)
     } else {
         store.load_index(name, version, integrity)
@@ -517,14 +528,69 @@ pub(crate) fn build_may_key_engine(
     }
 }
 
+/// How this project's packages are hashed ([`aube_lockfile::graph_hash`]). The hash
+/// names a package's entry in the shared store, and its build in the side-effects cache
+/// in every layout. The phases of an install hash for themselves, and take what an earlier
+/// one wrote under the same name, so all of them have to hash the same.
+#[derive(Clone, Copy)]
+pub(crate) struct GraphHashing<'a> {
+    pub(crate) project_dir: &'a std::path::Path,
+    pub(crate) build_policy: &'a aube_scripts::BuildPolicy,
+    pub(crate) default_trust_enabled: bool,
+    pub(crate) node_version: Option<&'a str>,
+    /// By `name@version`.
+    pub(crate) patch_hashes: &'a BTreeMap<String, String>,
+}
+
+impl GraphHashing<'_> {
+    /// `contents` has the fingerprints of the packages that a lockfile names by their
+    /// source, by dep path. See [`aube_lockfile::graph_hash::ContentHashFn`].
+    pub(crate) fn hash(
+        &self,
+        graph: &aube_lockfile::LockfileGraph,
+        contents: &aube_util::collections::FxMap<String, String>,
+    ) -> aube_lockfile::graph_hash::GraphHashes {
+        self.hash_below(graph.packages.keys(), graph, contents)
+    }
+
+    /// [`Self::hash`] for `packages` and what they depend on alone.
+    pub(crate) fn hash_below<'g>(
+        &self,
+        packages: impl IntoIterator<Item = &'g String>,
+        graph: &'g aube_lockfile::LockfileGraph,
+        contents: &aube_util::collections::FxMap<String, String>,
+    ) -> aube_lockfile::graph_hash::GraphHashes {
+        let unnamed = crate::state::no_integrity_sources(self.project_dir);
+        aube_lockfile::graph_hash::compute_graph_hashes_below(
+            packages,
+            graph,
+            &|pkg| build_may_key_engine(self.build_policy, pkg, self.default_trust_enabled),
+            Some(&aube_lockfile::graph_hash::engine_name(self.node_version)),
+            &|name, version| {
+                let key = format!("{name}@{version}");
+                self.patch_hashes.get(&key).cloned()
+            },
+            &|dep_path| {
+                let content = contents.get(dep_path).cloned();
+                content.or_else(|| unnamed(&graph.packages[dep_path]))
+            },
+        )
+    }
+}
+
 /// The installed packages that sit on a path of their own in the shared store
 /// because their build is allowed ([`build_may_key_engine`]), by graph key.
 /// Recorded when a tree is linked, so `rebuild` can tell that a package it is
-/// about to build still sits on the path of every project that does not.
+/// about to build still sits on the path of every project that does not, and
+/// can file its build under the name the next install looks for.
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct BuildKeys {
     engine: String,
     packages: BTreeSet<String>,
+    /// The hash of each that names its build in the side-effects cache. A package from Git
+    /// goes by its commit there.
+    #[serde(default)]
+    pub(crate) hashes: BTreeMap<String, String>,
     /// The ones on the default-trust list that passed every gate of the install,
     /// for `rebuild`, which runs none.
     #[serde(default)]
@@ -536,10 +602,8 @@ pub(crate) struct BuildKeys {
 impl BuildKeys {
     pub(crate) fn new(
         linked: &aube_lockfile::LockfileGraph,
-        policy: &aube_scripts::BuildPolicy,
-        default_trust_enabled: bool,
+        hashing: &GraphHashing<'_>,
         floor: &DefaultTrustFloor,
-        node_version: Option<&str>,
         source_scripts: bool,
     ) -> Self {
         let keys_where = |applies: &dyn Fn(&aube_lockfile::LockedPackage) -> bool| {
@@ -549,9 +613,16 @@ impl BuildKeys {
                 .map(|(dep_path, _)| dep_path.clone())
                 .collect()
         };
+        let packages: BTreeSet<String> = keys_where(&|pkg| {
+            build_may_key_engine(hashing.build_policy, pkg, hashing.default_trust_enabled)
+        });
+        let hashes = hashing.hash_below(&packages, linked, &Default::default());
+        let mut hashes = hashes.node_hash;
+        hashes.retain(|dep_path, _| packages.contains(dep_path));
         Self {
-            engine: aube_lockfile::graph_hash::engine_name(node_version).0,
-            packages: keys_where(&|pkg| build_may_key_engine(policy, pkg, default_trust_enabled)),
+            engine: aube_lockfile::graph_hash::engine_name(hashing.node_version).0,
+            packages,
+            hashes,
             trusted: keys_where(&|pkg| floor.trusts(pkg, &linked.times)),
             source_scripts,
         }
@@ -564,6 +635,8 @@ impl BuildKeys {
         if earlier.engine == self.engine {
             self.packages
                 .extend(earlier.packages.into_iter().filter(is_kept));
+            self.hashes
+                .extend(earlier.hashes.into_iter().filter(|(key, _)| is_kept(key)));
         }
         self.trusted
             .extend(earlier.trusted.into_iter().filter(is_kept));
@@ -578,6 +651,16 @@ impl BuildKeys {
     pub(crate) fn covers(&self, dep_path: &str, node_version: Option<&str>) -> bool {
         self.engine == aube_lockfile::graph_hash::engine_name(node_version).0
             && self.packages.contains(dep_path)
+    }
+
+    /// The hashes, if they were made for the engine of `node_version`.
+    pub(crate) fn hashes_on(self, node_version: Option<&str>) -> BTreeMap<String, String> {
+        let is_same = self.engine == aube_lockfile::graph_hash::engine_name(node_version).0;
+        if is_same {
+            self.hashes
+        } else {
+            BTreeMap::new()
+        }
     }
 }
 
@@ -779,10 +862,7 @@ async fn run_scoped(
     let token = lock.token();
     let start = move || {
         let control = opts.control.clone();
-        // Box the large install state machine before stacking task-local scopes.
-        // Keeping it inline overflowed a Tokio worker stack in the parallel-install
-        // regression test once runtime and script-settings scopes were added.
-        let install = Box::pin(run_inner(opts, cwd, nested));
+        let install = boxed_inner(opts, cwd, nested);
         control::scope(
             control,
             crate::runtime::scope(aube_scripts::scope(token, crate::dep_chain::scope(install))),
@@ -793,6 +873,18 @@ async fn run_scoped(
     } else {
         start().await
     }
+}
+
+/// The install, on the heap and compiled in this crate only.
+///
+/// An async function is compiled in every crate that polls it, so without this the binary
+/// has the whole installer twice. Inline, the future overflowed a Tokio worker's stack.
+fn boxed_inner(
+    opts: InstallOptions,
+    cwd: std::path::PathBuf,
+    nested: bool,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = miette::Result<()>> + Send>> {
+    Box::pin(run_inner(opts, cwd, nested))
 }
 
 async fn run_inner(
@@ -941,7 +1033,7 @@ async fn run_inner(
     // and threads through the rest of the pipeline as a manifest with
     // no direct deps would.
     let manifest_path = cwd.join("package.json");
-    let (manifest, root_read) = if manifest_path.is_file() {
+    let (mut manifest, root_read) = if manifest_path.is_file() {
         let (manifest, read) = super::read_manifest(&manifest_path)
             .map_err(miette::Report::new)
             .wrap_err("failed to read package.json")?;
@@ -1090,7 +1182,7 @@ async fn run_inner(
     let has_workspace = workspace_plan.has_workspace;
     let is_workspace_project = workspace_plan.is_workspace_project;
     let link_all_workspace_importers = workspace_plan.link_all_workspace_importers;
-    let manifests = workspace_plan.manifests;
+    let mut manifests = workspace_plan.manifests;
     let mut manifest_reads = workspace_plan.manifest_reads;
     manifest_reads.extend(root_read.map(|read| (".".to_string(), read)));
     let left_out = workspace_plan.left_out;
@@ -1120,6 +1212,17 @@ async fn run_inner(
             !has_workspace || link_all_workspace_importers,
             relinked_importers,
         )
+    };
+    let old_tree = if opts.clean {
+        let importers = manifests.iter().map(|(importer, _)| importer.as_str());
+        let root = std::collections::BTreeSet::from([".".to_string()]);
+        let selected = match per_project_write_selection.as_ref() {
+            None if has_workspace && !link_all_workspace_importers => Some(&root),
+            selected => selected,
+        };
+        OldTree::find(&cwd, &modules_dir_name, &aube_dir, importers, selected)?
+    } else {
+        OldTree::default()
     };
     let (build_policy, policy_warnings) =
         if let Some(override_policy) = opts.build_policy_override.as_deref() {
@@ -1198,8 +1301,12 @@ async fn run_inner(
     let prog = InstallProgress::try_new();
     let prog_ref = prog.as_ref();
 
+    let stays = || {
+        let is_there = settings::detect_aube_dir_gvs_mode(&aube_dir) == Some(false);
+        (opts.stays_in_project && is_there).then_some(false)
+    };
     let use_global_virtual_store_override =
-        gvs::resolve_global_virtual_store_override(&settings_ctx, &manifests);
+        gvs::resolve_global_virtual_store_override(&settings_ctx, &manifests).or_else(stays);
 
     // Remember which lockfile format the project currently uses so
     // every downstream write site (the `--lockfile-only` short-circuit
@@ -1286,9 +1393,10 @@ async fn run_inner(
         lockfile_enabled && (mode != FrozenMode::Frozen || lockfile_only_effective || opts.dry_run);
     let resolve::PreParsedLockfile {
         parsed: lockfile_pre_parse,
-        conflicted: lockfile_conflicted,
+        conflicted: mut lockfile_conflicted,
+        ..
     } = if reads_lockfile {
-        resolve::pre_parse_lockfile(mode, &cwd, &manifest, lockfile_parse_options)?
+        resolve::pre_parse_lockfile(mode, &cwd, &manifest, lockfile_parse_options)?.warn()
     } else {
         Default::default()
     };
@@ -1298,9 +1406,23 @@ async fn run_inner(
     // every member manifest, so each install re-resolved the members from
     // scratch and dropped their locked versions.
     let mut lockfile_pre_parse = if member_lockfiles && reads_lockfile {
-        // A member left out for a config mismatch keeps the graph stale.
+        // A member left out for a config mismatch keeps the graph stale. One that this
+        // install doesn't write can have a lockfile that can't be read.
         let options = lockfile_parse_options;
-        fold_member_lockfiles(lockfile_pre_parse, write_kind, &cwd, &manifests, options).0
+        let lenient = workspace::lenient_reader(&cwd, options);
+        let writes = |importer: &str| {
+            let selected = per_project_write_selection.as_ref();
+            selected.is_none_or(|selected| selected.contains(importer))
+        };
+        let read = |importer: &str, manifest: &_| {
+            if !writes(importer) {
+                return lenient(importer, manifest);
+            }
+            let read = pre_parse_member_lockfile(mode, &cwd, importer, manifest, options)?.warn();
+            lockfile_conflicted |= read.conflicted;
+            Ok(read.parsed.map(|(graph, _)| graph))
+        };
+        fold_member_lockfiles(lockfile_pre_parse, write_kind, &manifests, read)?.0
     } else {
         lockfile_pre_parse
     };
@@ -1327,7 +1449,7 @@ async fn run_inner(
     // The `pnpmfileChecksum` a reused pnpm lockfile must record: the same
     // files and the same function the write path stamps with, so a lockfile
     // this install writes reads back fresh.
-    let pnpmfile_checksum = pnpmfiles.lockfile_checksum().await;
+    let pnpmfile_checksum = pnpmfiles.lockfile_checksum().await?;
 
     // `preResolution` runs here — once, on every install, before any
     // branch on frozen mode or lockfile freshness, which is where pnpm
@@ -1414,6 +1536,30 @@ async fn run_inner(
         &settings::recorded_settings(&settings_ctx),
     );
 
+    let resolver_for = |kind| {
+        let client = make_client(&cwd).with_network_mode(opts.network_mode);
+        let client = client.with_quick_retries(0);
+        let inputs = ResolverConfigInputs {
+            settings_ctx: &settings_ctx,
+            workspace_config: &ws_config_shared,
+            workspace_catalogs: &workspace_catalogs,
+            minimum_release_age_override: opts.minimum_release_age_override,
+            target_lockfile_kind: Some(kind),
+            dependency_policy: dependency_policy.clone(),
+            cache_full_packuments: true,
+        };
+        let resolver = aube_resolver::Resolver::new(std::sync::Arc::new(client));
+        configure_resolver(resolver, &cwd, &manifest, inputs, None)
+    };
+    let missing_optionals = resolve::MissingOptionals {
+        manifests: &manifests,
+        members: &members,
+        network_mode: opts.network_mode,
+        resolver_for: &resolver_for,
+        is_unanswered: Default::default(),
+    };
+    let needs_optionals = !opts.dep_selection.skip_optional();
+
     // `--lockfile-only` short-circuit. Resolves (or reuses a fresh
     // lockfile), writes the new lockfile, and exits before any tarball
     // fetch / link / lifecycle work. `enableModulesDir=false` follows the
@@ -1472,12 +1618,16 @@ async fn run_inner(
                     aube_manifest::PackageJson::from_path(path).ok()
                 },
                 recorded_settings: &settings::recorded_settings(&settings_ctx),
+                missing_optionals: &missing_optionals,
             })
             .await?
             {
                 Ok(selected) => {
                     super::refuse_misplaced_packages(&cwd, &selected.graph, opts.network_mode)
                         .await?;
+                    if needs_optionals {
+                        missing_optionals.check_frozen(&selected).await?;
+                    }
                     vetted = Some((selected.graph, selected.kind));
                 }
                 Err(aube_lockfile::Error::NotFound(_)) if !opts.strict_no_lockfile => {}
@@ -1532,7 +1682,9 @@ async fn run_inner(
             network_mode: opts.network_mode,
             minimum_release_age_override: opts.minimum_release_age_override,
             members: &members,
+            missing_optionals: &missing_optionals,
             write_lockfile: !opts.dry_run,
+            peer_check: opts.peer_check,
             prog_ref,
         })
         .await?;
@@ -1599,7 +1751,35 @@ async fn run_inner(
     let legacy_peer_deps = aube_util::engine_context().legacy_peer_deps;
     let removes_outdated_entries =
         link::removes_outdated_entries(&settings_ctx, resolved_node_linker, &opts);
-    let relinked_importers = workspace::relinked_importers(&cwd, resolved_node_linker, &manifests);
+    // `effective_gvs`, not the raw `requested_gvs`: the callee only compares its
+    // argument against the on-disk tree, so passing the raw request is what
+    // produced the spurious `disabled → enabled` wipe (#71). The reset itself
+    // waits until just before the link phase (#841).
+    let cleans_store = old_tree.holds(&aube_dir);
+    let pending_mode_reset = if cleans_store {
+        None
+    } else {
+        gvs::PendingModeReset::detect(
+            &cwd,
+            &aube_dir,
+            &modules_dir_name,
+            effective_gvs,
+            &settings_ctx,
+        )
+    };
+    let store_goes = cleans_store || pending_mode_reset.is_some();
+    let mut relinked_importers =
+        workspace::relinked_importers(&cwd, resolved_node_linker, &manifests);
+    if pending_mode_reset.is_some() {
+        // The links of every member lead to packages that go.
+        let has_links = |importer: &&String| {
+            importer_project_dir(&cwd, importer)
+                .join(&modules_dir_name)
+                .is_dir()
+        };
+        let importers = manifests.iter().map(|(importer, _)| importer);
+        relinked_importers.extend(importers.filter(has_links).cloned());
+    }
     // A member relinked from this resolution gets its lockfile rewritten to
     // match, or the next `prune` would read the old one.
     let lockfile_write_selection = per_project_write_selection.as_ref().map(|selected| {
@@ -1622,7 +1802,7 @@ async fn run_inner(
         projects: linked_projects(&relinked_importers),
         legacy_peers: (legacy_peer_deps
             && resolved_node_linker == aube_linker::NodeLinker::Isolated)
-            .then_some(manifests.as_slice()),
+            .then(|| manifests.clone()),
         database_peers: settings::resolve_database_peers(
             &settings_ctx,
             resolved_node_linker,
@@ -1633,21 +1813,8 @@ async fn run_inner(
             aube_linker::NamePatterns::new(&aube_settings::resolved::hoist_pattern(&settings_ctx))
         }),
     };
-    // `effective_gvs`, not the raw `requested_gvs`: the callee only compares its
-    // argument against the on-disk tree, so passing the raw request is what
-    // produced the spurious `disabled → enabled` wipe (#71). The reset itself
-    // waits until just before the link phase (#841).
-    let pending_mode_reset = gvs::PendingModeReset::detect(
-        &cwd,
-        &aube_dir,
-        &modules_dir_name,
-        effective_gvs,
-        &settings_ctx,
-    );
-    let mode_reset_pending = pending_mode_reset.is_some();
     // The flat layout has no store in the project to fill ahead of the link phase.
-    let skip_prewarm =
-        mode_reset_pending || resolved_node_linker == aube_linker::NodeLinker::Hoisted;
+    let skip_prewarm = store_goes || resolved_node_linker == aube_linker::NodeLinker::Hoisted;
 
     // The fetch-pipelined materializer (`spawn_gvs_prewarm`) must target the
     // SAME virtual store the link phase reads from, or its work is wasted and
@@ -1664,6 +1831,38 @@ async fn run_inner(
     // 3. Parse or resolve lockfile, streaming tarball fetches during resolution
     let phase_start = std::time::Instant::now();
     let store = std::sync::Arc::new(super::open_store_with_ctx(&cwd, &settings_ctx)?);
+    store.set_project_copies({
+        let (cwd, aube_dir) = (cwd.clone(), aube_dir.clone());
+        let modules_dir_name = modules_dir_name.clone();
+        move || {
+            let placed = crate::state::read_hoisted_placements(&cwd, &modules_dir_name);
+            let hoisted = placed
+                .iter()
+                .flat_map(|placed| placed.iter())
+                .map(|(key, dir)| {
+                    let name = aube_lockfile::dep_path_filename::dep_path_to_filename(
+                        key,
+                        virtual_store_dir_max_length,
+                    );
+                    (name, dir.to_path_buf())
+                });
+            aube_store::entries_in(&aube_dir).chain(hoisted).collect()
+        }
+    });
+    // `patch-package` changes the files of an installed package, which are the store's
+    // own where they are hard links.
+    if opts.force {
+        store.suspect_all();
+    } else {
+        store.suspect(crate::patch_package::patched_packages(&cwd, &manifests));
+    }
+    let tree_record = crate::state::tree_record(&cwd);
+    if opts.force || tree_record == crate::state::TreeRecord::Damaged {
+        store.replace_project_copies();
+    }
+    // A link to a package says nothing of its files, so without a record of an install that
+    // finished, each package is looked for in the store.
+    let trusts_links = tree_record == crate::state::TreeRecord::Readable;
     let _gvs_lock = requested_gvs
         .then(|| super::gvs_registry::lock_for_install(&store.virtual_store_dir()))
         .transpose()?;
@@ -1679,7 +1878,7 @@ async fn run_inner(
     if let Err(e) = store.ensure_shards_exist() {
         tracing::debug!("ensure_shards_exist failed (slow path will cover): {e}");
     }
-    // Linux/macOS fast-path gate: take an exclusive `try_lock` on
+    // Fast-path gate: take an exclusive `try_lock` on
     // `<store>/v1/.install.lock`. If we get it, no other aube install is
     // running against this store right now, so the CAS write path can
     // skip the tempfile + persist_noclobber dance and write straight to
@@ -1691,11 +1890,7 @@ async fn run_inner(
     //
     // Linux normally uses atomic O_TMPFILE+linkat, but direct writes save
     // the anonymous-file publication syscall while this lock excludes other
-    // aube writers. Windows keeps the tempfile path; the fast-path branch
-    // in `aube-store` is unix-only (`OpenOptionsExt::mode`), so gating
-    // the lock acquisition on Unix too avoids opening a lock file that
-    // nothing would consult.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    // aube writers.
     {
         let lock_dir = store
             .root()
@@ -1783,6 +1978,7 @@ async fn run_inner(
         strict_no_lockfile: opts.strict_no_lockfile,
         read_manifest: &read_for_drift,
         recorded_settings: &settings::recorded_settings(&settings_ctx),
+        missing_optionals: &missing_optionals,
     })
     .await?;
     read_package.finish().await;
@@ -1792,9 +1988,12 @@ async fn run_inner(
         edited = selected.edited.take();
     }
     if mode == FrozenMode::Frozen
-        && let Ok(selected) = &lockfile_result
+        && let Ok(selected) = &mut lockfile_result
     {
         super::refuse_misplaced_packages(&cwd, &selected.graph, opts.network_mode).await?;
+        if needs_optionals {
+            selected.behind |= missing_optionals.check_frozen(selected).await?;
+        }
     }
     let selected = lockfile_result.as_ref().ok();
     if let Some(selected) = selected {
@@ -1814,7 +2013,9 @@ async fn run_inner(
         let replaced = resolve::replaced_members(&cwd, graph, *kind, declared_manifests)?;
         warn_replaced_members(*kind, &replaced);
     }
-    let lockfile_behind = selected.is_some_and(|selected| selected.behind || peers_switched);
+    let is_unanswered = missing_optionals.is_unanswered.into_inner();
+    let mut lockfile_behind =
+        selected.is_some_and(|selected| selected.behind || peers_switched || is_unanswered);
 
     // Deprecation messages from freshly-resolved packages. Only the
     // no-lockfile branch below populates this; the lockfile-reuse branch
@@ -1829,8 +2030,7 @@ async fn run_inner(
     // populated by the resolve-from-packuments branch — the frozen
     // lockfile reuse path has no cache to read from, so badges silently
     // degrade to empty rather than triggering extra network.
-    let mut direct_dep_info: std::collections::HashMap<String, aube_resolver::DirectDepInfo> =
-        std::collections::HashMap::new();
+    let mut direct_dep_info: HashMap<String, aube_resolver::DirectDepInfo> = HashMap::new();
 
     // What the prewarm put into the store, for a check in debug builds.
     let mut prewarmed_graph: Option<std::sync::Arc<aube_lockfile::LockfileGraph>>;
@@ -1876,7 +2076,10 @@ async fn run_inner(
     let persist_times = settings::resolve_resolution_mode(&settings_ctx)
         == aube_resolver::ResolutionMode::TimeBased;
     // Takes the full graph, before the host's platform leaves something out.
-    let write_lockfile = |graph: &aube_lockfile::LockfileGraph| -> miette::Result<_> {
+    let write_lockfile = |graph: &aube_lockfile::LockfileGraph,
+                          manifest: &aube_manifest::PackageJson,
+                          manifests: &[(String, aube_manifest::PackageJson)]|
+     -> miette::Result<_> {
         // Strip `time:` on the writer's view (a clone) WITHOUT mutating the
         // graph: the `defaultTrust` floor clones it further down and still
         // needs `graph.times`. Both write paths below consume this same view,
@@ -1897,7 +2100,7 @@ async fn run_inner(
                 // have written and the strip costs no second clone.
                 graph: write_graph.into_owned(),
                 manifest: manifest.clone(),
-                manifests: manifests.clone(),
+                manifests: manifests.to_vec(),
                 cwd: cwd.clone(),
                 write_kind,
                 shared_workspace_lockfile,
@@ -1909,8 +2112,8 @@ async fn run_inner(
         }
         lockfile_write_overlap::write_one(
             &write_graph,
-            &manifest,
-            &manifests,
+            manifest,
+            manifests,
             &cwd,
             write_kind,
             shared_workspace_lockfile,
@@ -1920,16 +2123,26 @@ async fn run_inner(
         )?;
         Ok(None)
     };
-    // An offline install that skipped an optional package for being
-    // unavailable must not leave state that lets the next (online) install
-    // report "already up to date" without it.
-    let mut offline_skipped_optional = false;
+    // An install that skipped an optional package for being unavailable must
+    // not leave state that lets the next one report "already up to date"
+    // without it.
+    let mut lacks_optional = false;
+    let mut unmet_peers = Ok(());
+    let mut unfetched = UnfetchedArchives::default();
+    // `dlx` deletes its project, with the lockfile.
+    let keeps_lockfile = lockfile_enabled && opts.register_in_store;
     let mut optional_engines = BTreeMap::new();
     let advisory_vetting_owed = crate::state::read_state_advisory_vetting_owed(&cwd);
     let locked = match &lockfile_result {
         Ok(selected) => Some(&selected.graph),
         Err(_) => lockfile_pre_parse.as_ref().map(|(graph, _)| graph),
     };
+    if opts.force
+        && opts.network_mode == aube_registry::NetworkMode::Online
+        && let Some(locked) = locked
+    {
+        fetch::forget_checkouts(locked);
+    }
     // Started here, it runs beside the resolve and the downloads.
     let mut locked_gate = LockedGate::start(
         &locked_policy,
@@ -1994,17 +2207,18 @@ async fn run_inner(
                 advisory_vetting_owed,
             );
             let mut missing = std::collections::BTreeSet::new();
-            if !kind.records_package_metadata() {
+            if !graph.records_package_metadata(kind) {
                 missing = resolve::fill_package_metadata_before_fetch(
                     &mut graph,
                     &make_client(&cwd).with_network_mode(opts.network_mode),
                     &packument_cache_dir,
                     &store,
                     &cwd,
+                    &optional_filter.supported,
                 )
                 .await;
                 if opts.network_mode == aube_registry::NetworkMode::Offline {
-                    offline_skipped_optional = resolve::drop_unavailable_optionals(
+                    lacks_optional = resolve::drop_unavailable_optionals(
                         &mut graph,
                         &store,
                         &cwd,
@@ -2086,6 +2300,7 @@ async fn run_inner(
                     inherited_build_policy_for_git_prepare.clone(),
                     resolve_git_shallow_hosts(&settings_ctx),
                     aube_settings::resolved::deploy_all_files(&settings_ctx),
+                    &mut unfetched,
                 )
                 .await?;
                 prefetched += fetched;
@@ -2284,6 +2499,7 @@ async fn run_inner(
                 build_policy: lock_build_policy,
                 removes_outdated_entries,
                 default_trust_enabled,
+                force: opts.force,
             })
             .await?;
             let lock_prewarm_inputs = GvsPrewarmInputs {
@@ -2306,6 +2522,7 @@ async fn run_inner(
                 Default::default()
             };
 
+            unfetched = UnfetchedArchives::of(lock_install_graph.clone(), kind, false);
             let fetch_result = fetch_packages_with_root(
                 &lock_install_graph.packages,
                 &store,
@@ -2334,9 +2551,10 @@ async fn run_inner(
                 // always disables it: the entry on disk was linked against a
                 // different store.
                 /*already_linked_shortcut=*/
-                (!(mode_reset_pending
-                    || explicit_store_dir_override
-                    || has_workspace && warm_store_verify()))
+                (trusts_links
+                    && !(store_goes
+                        || explicit_store_dir_override
+                        || has_workspace && warm_store_verify()))
                 .then_some(&lock_virtual_store_plan),
                 &lock_project_local_dep_paths,
                 virtual_store_dir_max_length,
@@ -2349,6 +2567,7 @@ async fn run_inner(
                 inherited_build_policy_for_git_prepare.clone(),
                 resolve_git_shallow_hosts(&settings_ctx),
                 aube_settings::resolved::deploy_all_files(&settings_ctx),
+                &mut unfetched,
             )
             .await;
             // Don't abort the materializer on fetch err: the failing
@@ -2393,7 +2612,7 @@ async fn run_inner(
             locked_gate.pass(None).await?;
             if let Some(mut graph) = with_new_rows {
                 crate::commands::prepare_resolved_graph_for_lockfile_write(&mut graph);
-                lockfile_write_handle = write_lockfile(&graph)?;
+                lockfile_write_handle = write_lockfile(&graph, &manifest, &manifests)?;
             }
             tracing::debug!(
                 "phase:fetch {:.1?} ({fetched} packages){}",
@@ -2453,6 +2672,8 @@ async fn run_inner(
                 .map(aube_lockfile::LockedPackage::registry_name);
             client.prewarm_connection(declared.chain(locked));
             let tarball_client = client.clone();
+            let completed = with_later_npm_fields(resolve_start.graph, &client, &cwd).await?;
+            let locked = completed.as_ref().or(resolve_start.graph);
 
             // Set up streaming resolver with disk-backed packument cache.
             // Resolver options are applied via `configure_resolver` so the
@@ -2510,6 +2731,9 @@ async fn run_inner(
                 },
                 read_package_hook,
             )?
+            .with_unfetched_optionals(aube_resolver::UnfetchedOptionals::Reported(
+                keeps_lockfile.then_some(write_kind),
+            ))
             .with_locked_reads(resolve_start.reads)
             .with_peers_unlocked(peers_unlocked)
             .with_picks(opts.picks.clone())
@@ -2574,8 +2798,9 @@ async fn run_inner(
             // Each imported (dep_path, index) feeds the GVS-prewarm
             // materializer running concurrently with the rest of fetch. It
             // needs the whole graph, so what is found before that waits here.
+            // So does what the install can go without.
             let (materializer_starts, materializer) =
-                tokio::sync::oneshot::channel::<MaterializeSender>();
+                tokio::sync::oneshot::channel::<(MaterializeSender, UnfetchedArchives)>();
             // Clone the shared deprecations accumulator into the
             // spawned task. The install command reads it back after
             // `filter_graph` prunes the post-resolve graph.
@@ -2626,6 +2851,7 @@ async fn run_inner(
                 let mut handles: tokio::task::JoinSet<
                     miette::Result<(String, aube_store::PackageIndex, Option<String>)>,
                 > = tokio::task::JoinSet::new();
+                let mut fetching: HashMap<tokio::task::Id, String> = HashMap::new();
                 let mut indices: BTreeMap<String, aube_store::PackageIndex> = BTreeMap::new();
                 let mut computed_integrities: BTreeMap<String, String> = BTreeMap::new();
                 let mut cached_count = 0usize;
@@ -2832,7 +3058,8 @@ async fn run_inner(
                     } else {
                         lifecycle::IntegritySource::Registry
                     };
-                    handles.spawn(crate::dep_chain::scope_current(async move {
+                    let key = pkg.dep_path.clone();
+                    let task = handles.spawn(crate::dep_chain::scope_current(async move {
                         let _row = row;
                         let _diag_tar = aube_util::diag::Span::new(aube_util::diag::Category::Fetch, "tarball")
                             .with_meta_fn(|| format!(r#"{{"name":{},"version":{}}}"#,
@@ -3007,22 +3234,31 @@ async fn run_inner(
 
                         Ok::<_, miette::Report>((dep_path, index, computed_integrity))
                     }));
+                    fetching.insert(task.id(), key);
                 }
 
-                let exited = || miette!("materializer task exited before fetch finished");
-                let materialize_tx = materializer.await.map_err(|_| exited())?;
+                let (materialize_tx, mut unfetched) =
+                    materializer.await.map_err(|_| MaterializerExited)?;
                 for (dep_path, index) in &indices {
                     let sent = materialize_tx.send((dep_path.clone(), index.clone()));
-                    sent.await.map_err(|_| exited())?;
+                    sent.await.map_err(|_| MaterializerExited)?;
                 }
 
                 // Collect all fetch results via JoinSet. Drop on
                 // error aborts outstanding siblings.
-                let fetch_count = handles.len();
-                while let Some(joined) = handles.join_next().await {
-                    let (dep_path, index, computed_integrity) = joined.into_diagnostic()??;
+                let mut fetch_count = handles.len();
+                while let Some(joined) = handles.join_next_with_id().await {
+                    let (task, result) = joined.into_diagnostic()?;
+                    let (dep_path, index, computed_integrity) = match result {
+                        Ok(fetched) => fetched,
+                        Err(error) => {
+                            unfetched.go_without(&fetching[&task], error)?;
+                            fetch_count -= 1;
+                            continue;
+                        }
+                    };
                     let sent = materialize_tx.send((dep_path.clone(), index.clone()));
-                    sent.await.map_err(|_| exited())?;
+                    sent.await.map_err(|_| MaterializerExited)?;
                     if let Some(integrity) = computed_integrity {
                         computed_integrities
                             .insert(strip_peer_context_suffix(&dep_path).to_owned(), integrity);
@@ -3036,7 +3272,13 @@ async fn run_inner(
                 if let Some(state) = persistent_for_save.as_ref() {
                     semaphore_for_persist.persist(state, "tarball:default");
                 }
-                Ok::<_, miette::Report>((indices, cached_count, fetch_count, computed_integrities))
+                Ok::<_, miette::Report>((
+                    indices,
+                    cached_count,
+                    fetch_count,
+                    computed_integrities,
+                    unfetched,
+                ))
             });
             let fetch = crate::runtime::scope_current(fetch);
             let fetch = aube_scripts::scope_current(fetch);
@@ -3051,10 +3293,10 @@ async fn run_inner(
                 aube_util::diag::Span::new(aube_util::diag::Category::Install, "phase_resolve");
             let resolve_result = if has_workspace {
                 resolver
-                    .resolve_workspace(&manifests, resolve_start.graph, &members)
+                    .resolve_workspace(&manifests, locked, &members)
                     .await
             } else {
-                resolver.resolve(&manifest, resolve_start.graph).await
+                resolver.resolve(&manifest, locked).await
             }
             .map_err(miette::Report::new)
             .wrap_err("failed to resolve dependencies");
@@ -3066,14 +3308,23 @@ async fn run_inner(
             let mut graph = resolve_result.unwrap();
             let npm_tree_is_one_file =
                 write_kind.is_npm() && (shared_workspace_lockfile || !has_workspace);
+            lockfile_behind |= graph.is_unfinished;
             crate::commands::member_links::assert_members_linked(
                 &cwd,
                 write_kind,
                 &manifests,
                 &graph,
-                resolve_start.graph,
+                locked,
                 &opts.picks,
             );
+            crate::commands::add::save_settled_ranges(
+                &cwd,
+                &opts.picks,
+                &mut graph,
+                &mut manifest,
+                &mut manifests,
+                &mut manifest_reads,
+            )?;
             // Snapshot per-direct-dep packument facts before dropping the
             // resolver — its `cache` field owns the only copy and the
             // install summary printer runs much later, well after the
@@ -3112,7 +3363,7 @@ async fn run_inner(
             // didn't change, which churns the lockfile diff against
             // formats (npm, bun) that preserve them.
             if let Some((prior, _)) = lockfile_pre_parse.as_ref() {
-                graph.overlay_metadata_from(prior);
+                graph.overlay_metadata_from(completed.as_ref().unwrap_or(prior));
             }
             graph.record_project_fields(&manifests, write_kind);
             // A pnpm lockfile's patchedDependencies block describes the
@@ -3132,6 +3383,7 @@ async fn run_inner(
                     aube_lockfile::npm::tree(&cwd.join(write_kind.filename()), &graph, &manifest);
             }
             tracing::debug!("Resolved {} packages", graph.packages.len());
+            unmet_peers = check_resolved_peers(&settings_ctx, &manifest, &graph, opts.peer_check)?;
             // Seed the chain index for diagnostic enrichment. Any
             // post-resolver error wrapping `(name, version)` via
             // `crate::dep_chain::format_chain_for` now sees a
@@ -3265,6 +3517,7 @@ async fn run_inner(
                 build_policy: build_policy_for_prewarm.clone(),
                 removes_outdated_entries,
                 default_trust_enabled,
+                force: opts.force,
             })
             .await?;
             let materialize_inputs = GvsPrewarmInputs {
@@ -3287,7 +3540,8 @@ async fn run_inner(
             let (materialize_tx, materialize_handle) =
                 spawn_gvs_prewarm(skip_prewarm, locked_gate.cleared(), materialize_inputs);
             // Not received if the fetch has failed, which its handle says below.
-            let _ = materializer_starts.send(materialize_tx);
+            let lacking = UnfetchedArchives::of(materialize_graph_arc.clone(), write_kind, true);
+            let _ = materializer_starts.send((materialize_tx, lacking));
 
             // On fetch err, await the materializer (don't abort): the
             // failing fetch task drops its `tx`, so the materializer's
@@ -3323,7 +3577,9 @@ async fn run_inner(
             };
             locked_gate.pass(Some(&graph)).await?;
             control::check_cancelled()?;
-            let (canonical_indices, mut cached, mut fetched, computed_integrities) = fetch_result;
+            let (canonical_indices, mut cached, mut fetched, computed_integrities, lacking) =
+                fetch_result;
+            unfetched = lacking;
             tracing::debug!(
                 "phase:fetch {:.1?} ({fetched} packages, {cached} cached){}",
                 fetch_phase_start.elapsed(),
@@ -3417,7 +3673,7 @@ async fn run_inner(
                     &settings_ctx,
                     &pnpmfiles,
                 )
-                .await;
+                .await?;
                 // Annotate the full (pre-host-filter) graph with pnpm-parity
                 // snapshot metadata (`optional: true`, `transitivePeerDependencies`)
                 // before the write and before the host-only `filter_graph` below.
@@ -3435,7 +3691,7 @@ async fn run_inner(
                         &manifest,
                     );
                 }
-                lockfile_write_handle = write_lockfile(&graph)?;
+                lockfile_write_handle = write_lockfile(&graph, &manifest, &manifests)?;
             } else {
                 tracing::debug!("no lockfile: skipping lockfile write");
             }
@@ -3524,6 +3780,7 @@ async fn run_inner(
                 // (reused > resolved → WARN_AUBE_PROGRESS_OVERFLOW).
                 .filter(|(dep_path, pkg)| {
                     !indices.contains_key(*dep_path)
+                        && !unfetched.contains(dep_path)
                         && !skipped_by_selection(dep_path, pkg)
                         && (pkg.local_source.as_ref().is_none_or(|source| {
                             fetch_defer_scripts && runs_scripts_when_fetched(source)
@@ -3564,9 +3821,10 @@ async fn run_inner(
                         // above: re-enable the workspace `AlreadyLinked`
                         // shortcut only under fast-trust.
                         /*already_linked_shortcut=*/
-                        (!(mode_reset_pending
-                            || explicit_store_dir_override
-                            || has_workspace && warm_store_verify()))
+                        (trusts_links
+                            && !(store_goes
+                                || explicit_store_dir_override
+                                || has_workspace && warm_store_verify()))
                         .then_some(&materialize_virtual_store_plan),
                         &project_local_dep_paths,
                         virtual_store_dir_max_length,
@@ -3579,6 +3837,7 @@ async fn run_inner(
                         inherited_build_policy_for_git_prepare.clone(),
                         resolve_git_shallow_hosts(&settings_ctx),
                         aube_settings::resolved::deploy_all_files(&settings_ctx),
+                        &mut unfetched,
                     )
                     .await?;
                 if !catchup_integrities.is_empty() {
@@ -3659,35 +3918,29 @@ async fn run_inner(
         &graph.catalogs,
     )?;
 
-    // 5a. Under `strict-peer-dependencies=true`, scan the resolved
-    //     graph for unmet required peers and fail the install with the
-    //     list. Default (strict=false) is silent, matching bun/npm/yarn
-    //     — the previous pnpm-style warn-on-every-mismatch default
-    //     produced a lot of noise on real-world trees and buried the
-    //     genuinely actionable ones. Optional peers
-    //     (peerDependenciesMeta.optional) are skipped either way, and
-    //     `peerDependencyRules` escape hatches filter out matches
-    //     before the strict check fires.
-    //
-    //     The `PeerDependencyRules::resolve` call is gated on strict
-    //     because it reads across package.json / .npmrc /
-    //     pnpm-workspace.yaml to build the three escape-hatch lists —
-    //     allocation + file-source iteration nobody consumes on the
-    //     silent default path.
-    if resolve_strict_peer_dependencies(&settings_ctx) {
-        let peer_rules = PeerDependencyRules::resolve(&manifest, &settings_ctx);
-        check_unmet_peers(&graph, &peer_rules)?;
-    }
+    // 5a. The verdict on what was resolved, now that the lockfile is written.
+    //     Without `strict-peer-dependencies`, unmet peers are silent, matching
+    //     bun/npm/yarn: a warning for every mismatch buried the few that matter.
+    unmet_peers?;
 
     // 5b. Apply --prod / --dev / --no-optional filters. Drops the corresponding
     //     direct dep roots from every importer and prunes transitive packages
     //     only reachable through them. The filtered graph is what gets passed
     //     to the linker, so node_modules won't contain the excluded deps.
     //     The lockfile on disk is untouched.
-    let graph_for_link =
+    let mut graph_for_link =
         filter_graph_for_install(&cwd, &workspace_packages, &graph, &opts, &link_scope, true);
+    let later = match keeps_lockfile {
+        true => aube_resolver::AddedLater::ByInstall,
+        false => aube_resolver::AddedLater::ByCommand,
+    };
+    if unfetched.leave_out(&mut graph_for_link, later)? {
+        lacks_optional = true;
+        prewarmed_graph = None;
+        prewarm_graph_hashes = None;
+    }
     // npm's peers can give one version several entries, where the resolve had one.
-    let package_indices = match link_scope.legacy_peers {
+    let package_indices = match &link_scope.legacy_peers {
         Some(_) => remap_indices_to_contextualized(package_indices, &graph_for_link),
         None => package_indices,
     };
@@ -3730,8 +3983,8 @@ async fn run_inner(
     let node_version = crate::engines::effective_node_version(node_version_override.as_deref());
     let build_node_version = crate::engines::build_node_version();
     crate::engines::run_checks(
-        // While a mode reset is pending the tree on disk is the old one.
-        (!mode_reset_pending).then_some(aube_dir.as_path()),
+        // The tree on disk is the old one.
+        (!store_goes).then_some(aube_dir.as_path()),
         &manifest,
         &manifests,
         &graph_for_link,
@@ -3775,13 +4028,18 @@ async fn run_inner(
         inherited_picks,
     )?;
     // Every pre-link gate has passed: only now is it safe to drop a tree
-    // linked under the other virtual-store mode (#841).
-    if let Some(reset) = pending_mode_reset {
+    // linked under the other virtual-store mode (#841), or the one that a
+    // clean install replaces.
+    let kept_dirs = || {
         let mut keep = vec![store.store_v1_dir(), store.virtual_store_dir()];
         let projects = lockfile_projects.iter();
         keep.extend(projects.filter_map(|dir| aube_lockfile::kept_lockfile_dir(dir)));
-        reset.reset(&keep)?;
+        keep
+    };
+    if let Some(reset) = pending_mode_reset {
+        reset.reset(&kept_dirs())?;
     }
+    old_tree.remove(&cwd, &aube_dir, kept_dirs, write_kind)?;
     let tree_change = crate::state::TreeChange::begin(&cwd)
         .into_diagnostic()
         .wrap_err("failed to mark the install as unfinished")?;
@@ -3800,6 +4058,7 @@ async fn run_inner(
         patch_hashes,
         managed_bin_links,
         injected_copies,
+        patched,
     } = link::run_link_phase(link::LinkPhaseInput {
         cwd: &cwd,
         after_unfinished: tree_change.after_unfinished(),
@@ -3880,6 +4139,7 @@ async fn run_inner(
         default_trust_floor: &default_trust_floor,
         jail_policy: &jail_policy,
         stats: &stats,
+        patched: &patched,
         managed_bin_links: &managed_bin_links,
         node_linker,
         has_workspace,
@@ -3923,7 +4183,7 @@ async fn run_inner(
     .await;
     // Finalize writes state before it can still fail on build policy, so
     // drop it on either outcome. What it linked is still what is installed.
-    if offline_skipped_optional {
+    if lacks_optional {
         let _ = crate::state::invalidate_state(&cwd);
     }
     finalized
@@ -3982,121 +4242,44 @@ mod build_may_key_engine_tests {
     }
 }
 
-/// The GVS prewarm ([`materialize`]) and the link phase ([`link`]) hash the same
-/// graph independently, and link REUSES the prewarm's hashes whenever the key
-/// sets match — its filter compares key presence and count, never hash VALUES.
-/// So a gate that folds the engine in one phase but not the other never surfaces
-/// as a mismatch: link silently serves the prewarm's hashes, and a native addon
-/// lands at a virtual-store path shared across Node majors. Nothing at runtime
-/// can catch that, which is why it is pinned here.
 #[cfg(test)]
-mod engine_fold_agreement_tests {
+mod graph_hashing_tests {
     use super::*;
 
-    const LINK_SRC: &str = include_str!("link.rs");
-    const PREWARM_SRC: &str = include_str!("materialize.rs");
-
-    /// The engine-fold gate's arguments at a file's graph-hash site, minus the
-    /// leading policy binding (each phase holds the policy differently) and with
-    /// whitespace collapsed.
-    fn engine_fold_gate(src: &str, file: &str) -> String {
-        let mut calls = src.match_indices("build_may_key_engine(");
-        let (idx, marker) = calls.next().unwrap_or_else(|| {
-            panic!(
-                "{file} no longer gates its graph-hash `allow` closure on \
-                 `build_may_key_engine`; the two phases must agree or link serves \
-                 wrong-ABI hashes"
-            )
-        });
-        assert!(
-            calls.next().is_none(),
-            "{file} gained a second `build_may_key_engine` call — this check only \
-             knows how to compare one graph-hash site per phase"
-        );
-        let open = idx + marker.len();
-        let args = &src[open..open + src[open..].find(')').expect("unterminated call")];
-        let (_policy, rest) = args
-            .split_once(',')
-            .expect("engine-fold gate takes (policy, pkg, default_trust_enabled)");
-        rest.split_whitespace().collect()
-    }
-
     #[test]
-    fn the_prewarm_and_the_link_phase_gate_the_engine_fold_identically() {
-        assert_eq!(
-            engine_fold_gate(PREWARM_SRC, "materialize.rs"),
-            engine_fold_gate(LINK_SRC, "link.rs"),
-            "the prewarm and the link phase disagree on which packages fold the \
-             engine into their virtual-store path; link reuses the prewarm's \
-             hashes on a key-set match without comparing values, so this ships as \
-             a wrong-ABI store path rather than a failure"
-        );
-    }
-
-    #[test]
-    fn a_floor_built_package_taints_its_dependents_under_both_phases_hashers() {
-        // `better-sqlite3` builds off the `defaultTrust` floor rather than an
-        // explicit allow — the case #548 fixed, and the one link's reuse path
-        // hits on a plain warm install.
+    fn a_floor_built_package_keys_its_dependents_to_the_engine() {
+        // `better-sqlite3` builds off the `defaultTrust` floor, without an explicit allow.
         let mut graph = aube_lockfile::LockfileGraph::default();
         let mut consumer = locked("app-db");
         consumer
             .dependencies
             .insert("better-sqlite3".into(), "1.0.0".into());
-        graph.packages.insert("app-db@1.0.0".into(), consumer);
-        graph
-            .packages
-            .insert("better-sqlite3@1.0.0".into(), locked("better-sqlite3"));
-
-        let policy = aube_scripts::BuildPolicy::from_config(&BTreeMap::new(), &[], &[], false).0;
-        let engine = aube_lockfile::graph_hash::engine_name_default("22.15.0");
-        let no_patch = |_: &str, _: &str| -> Option<String> { None };
-        // Link only reuses the prewarm's hashes when it has no content
-        // fingerprints of its own, so this is the shape that matters.
-        let no_content = |_: &str| -> Option<String> { None };
-
-        let allow = |pkg: &aube_lockfile::LockedPackage| build_may_key_engine(&policy, pkg, true);
-        let prewarm = aube_lockfile::graph_hash::compute_graph_hashes_with_patches(
-            &graph,
-            &allow,
-            Some(&engine),
-            &no_patch,
-        );
-        let link = aube_lockfile::graph_hash::compute_graph_hashes_full(
-            &graph,
-            &allow,
-            Some(&engine),
-            &no_patch,
-            &no_content,
-        );
-        assert_eq!(
-            prewarm.node_hash, link.node_hash,
-            "the prewarm's hashes are reused verbatim by the link phase; they must \
-             be byte-identical to what link would have computed itself"
-        );
-
-        // Control: without the floor nothing in this graph may build, so the
-        // hashes stay engine-agnostic. That the two differ is what proves the
-        // assertion above compared engine-KEYED hashes rather than passing
-        // vacuously.
-        let floor_off =
-            |pkg: &aube_lockfile::LockedPackage| build_may_key_engine(&policy, pkg, false);
-        let unkeyed = aube_lockfile::graph_hash::compute_graph_hashes_with_patches(
-            &graph,
-            &floor_off,
-            Some(&engine),
-            &no_patch,
-        );
-        assert_ne!(
-            prewarm.node_hash["better-sqlite3@1.0.0"], unkeyed.node_hash["better-sqlite3@1.0.0"],
-            "a floor-built native package must not share one virtual-store path \
-             across Node majors"
-        );
-        assert_ne!(
-            prewarm.node_hash["app-db@1.0.0"], unkeyed.node_hash["app-db@1.0.0"],
-            "the engine taint must cascade to every dependent, or a consumer's \
-             path points at an ABI it did not key"
-        );
+        for pkg in [consumer, locked("better-sqlite3"), locked("left-pad")] {
+            graph.packages.insert(pkg.dep_path.clone(), pkg);
+        }
+        let build_policy = aube_scripts::BuildPolicy::default();
+        let hash = |node, default_trust_enabled| {
+            GraphHashing {
+                project_dir: std::path::Path::new("."),
+                build_policy: &build_policy,
+                default_trust_enabled,
+                node_version: Some(node),
+                patch_hashes: &BTreeMap::new(),
+            }
+            .hash(&graph, &Default::default())
+            .node_hash
+        };
+        let changed = |default_trust_enabled| {
+            let (node22, node24) = (
+                hash("22.15.0", default_trust_enabled),
+                hash("24.0.0", default_trust_enabled),
+            );
+            let packages = graph.packages.keys();
+            let changed = packages.filter(|&dep_path| node22[dep_path] != node24[dep_path]);
+            changed.map(String::as_str).collect::<Vec<_>>()
+        };
+        assert_eq!(changed(true), ["app-db@1.0.0", "better-sqlite3@1.0.0"]);
+        assert!(changed(false).is_empty(), "nothing in this graph may build");
     }
 
     #[test]
@@ -4131,7 +4314,14 @@ mod engine_fold_agreement_tests {
                 .collect();
             let policy = aube_scripts::BuildPolicy::from_config(&rules, &[], &[], false).0;
             let floor = DefaultTrustFloor::rebuilding(["a@1.0.0".to_string()].into());
-            BuildKeys::new(linked, &policy, false, &floor, Some(node), true)
+            let hashing = GraphHashing {
+                project_dir: std::path::Path::new(""),
+                build_policy: &policy,
+                default_trust_enabled: false,
+                node_version: Some(node),
+                patch_hashes: &BTreeMap::new(),
+            };
+            BuildKeys::new(linked, &hashing, &floor, true)
         };
         let (all, only_b) = (graph(&["a", "b", "c"]), graph(&["b"]));
 
@@ -4145,9 +4335,12 @@ mod engine_fold_agreement_tests {
         assert!(filtered.covers("a@1.0.0", Some("22.15.0")));
         assert!(!filtered.covers("b@1.0.0", Some("22.15.0")));
         assert!(!filtered.covers("c@1.0.0", Some("22.15.0")), "not relinked");
+        assert!(filtered.hashes.keys().eq(&filtered.packages));
         let switched = keys(&only_b, &["b"], "24.0.0").keeping(filtered, &only_b);
         assert!(!switched.covers("a@1.0.0", Some("24.0.0")));
         assert_eq!(switched.trusted, ["a@1.0.0".to_string()].into());
+        assert!(switched.hashes.keys().eq(&switched.packages));
+        assert!(switched.hashes_on(Some("22.15.0")).is_empty());
     }
 
     fn locked(name: &str) -> aube_lockfile::LockedPackage {
@@ -4170,7 +4363,7 @@ struct LinkScope<'a> {
     projects: Option<std::collections::BTreeSet<String>>,
     /// The manifest of every project, under npm's `legacy-peer-deps` in the isolated layout.
     /// Packages and projects are linked to what npm's tree has for their peers then.
-    legacy_peers: Option<&'a [(String, aube_manifest::PackageJson)]>,
+    legacy_peers: Option<Vec<(String, aube_manifest::PackageJson)>>,
     /// `None` for a layout where a package finds what its manifest doesn't name without
     /// them, as under npm.
     database_peers: Option<aube_resolver::DatabasePeers<'a>>,
@@ -4255,7 +4448,7 @@ fn filter_graph_for_install(
     // Before the projects are selected, or which of them an install names would decide what
     // a package that they share is linked to.
     let mut selected = selected;
-    if let Some(manifests) = scope.legacy_peers {
+    if let Some(manifests) = &scope.legacy_peers {
         aube_lockfile::npm::link_peers(&mut selected, |importer| {
             let project = manifests.iter().find(|(path, _)| path == importer);
             project.map(|(_, manifest)| manifest)

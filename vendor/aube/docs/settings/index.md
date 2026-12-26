@@ -52,7 +52,7 @@ aube generates this page from [`settings.toml`](https://github.com/aubepkg/aube/
 | [`blockExoticSubdeps`](#setting-blockexoticsubdeps) | `bool` | Restrict transitive dependencies to trusted sources (registries, not git/tarball URLs). |
 | [`registries`](#setting-registries) | `object` | Registry URLs, including scoped registry overrides. |
 | [`hoist`](#setting-hoist) | `bool` | Hoist all dependencies to the hidden modules directory. |
-| [`hoistWorkspacePackages`](#setting-hoistworkspacepackages) | `bool` | Symlink workspace packages into node_modules. |
+| [`hoistWorkspacePackages`](#setting-hoistworkspacepackages) | `bool` | Hoist workspace packages to the root node_modules too. |
 | [`hoistingLimits`](#setting-hoistinglimits) | `"none" \| "workspaces" \| "dependencies"` | Limit how far dependencies are hoisted in `nodeLinker=hoisted` installs. |
 | [`hoistPattern`](#setting-hoistpattern) | `list<string>` | Packages to hoist to the hidden modules directory. |
 | [`publicHoistPattern`](#setting-publichoistpattern) | `list<string>` | Packages to hoist directly to the root node_modules. |
@@ -102,8 +102,8 @@ aube generates this page from [`settings.toml`](https://github.com/aubepkg/aube/
 | [`fetchRetryFactor`](#setting-fetchretryfactor) | `int` | Exponential backoff factor for fetch retries. |
 | [`fetchRetryMintimeout`](#setting-fetchretrymintimeout) | `int` | Minimum retry timeout in milliseconds. |
 | [`fetchRetryMaxtimeout`](#setting-fetchretrymaxtimeout) | `int` | Maximum retry timeout in milliseconds. |
-| [`fetchTimeout`](#setting-fetchtimeout) | `int` | Max time (ms) to wait for an HTTP request. |
-| [`fetchStallTimeout`](#setting-fetchstalltimeout) | `int` | Fail a request that delivers no data for this long (ms). |
+| [`fetchTimeout`](#setting-fetchtimeout) | `int` | Fail a request when the registry stays silent for this long (ms). |
+| [`fetchStallTimeout`](#setting-fetchstalltimeout) | `int` | An older name for `fetchTimeout` (ms). |
 | [`fetchWarnTimeoutMs`](#setting-fetchwarntimeoutms) | `int` | Warn if a metadata request exceeds this threshold (ms). |
 | [`fetchMinSpeedKiBps`](#setting-fetchminspeedkibps) | `int` | Warn if download speed falls below this threshold (KiB/s). |
 | [`packumentMaxBytes`](#setting-packumentmaxbytes) | `int` | Hard cap on a packument response body size in bytes. |
@@ -166,7 +166,6 @@ aube generates this page from [`settings.toml`](https://github.com/aubepkg/aube/
 | [`ignoreCompatibilityDb`](#setting-ignorecompatibilitydb) | `bool` | Disable bundled package compatibility repairs. |
 | [`resolutionMode`](#setting-resolutionmode) | `"highest" \| "time-based" \| "lowest-direct"` | Dependency version resolution strategy. |
 | [`registrySupportsTimeField`](#setting-registrysupportstimefield) | `bool` | Whether the configured registry returns a `time` field in metadata. |
-| [`forceMetadataPrimer`](#setting-forcemetadataprimer) | `bool` | Force the bundled metadata primer on for custom registries. |
 | [`extendNodePath`](#setting-extendnodepath) | `bool` | Set NODE_PATH in command shims. |
 | [`deployAllFiles`](#setting-deployallfiles) | `bool` | Copy all files when deploying a workspace package. |
 | [`dedupeDirectDeps`](#setting-dedupedirectdeps) | `bool` | Skip symlinking workspace-root dependencies if identical across packages. |
@@ -898,18 +897,21 @@ When `no-downgrade` (the default), aube rejects a newly resolved version that
 carries weaker trust evidence than any earlier-published version of the same
 package. Versions already present in the active lockfile are trusted without
 re-fetching their publishing evidence.
-Recognized evidence: npm staged-publish approval metadata (`approver`)
+Recognized evidence: npm staged-publish approval metadata (`_npmUser.approver`)
 outranks structured npm trusted-publisher metadata
 (`_npmUser.trustedPublisher.id`), which outranks structured SLSA provenance
-metadata (`dist.attestations.provenance.predicateType`). Set to `off` to
+metadata (`dist.attestations.provenance.predicateType`). An approval counts for
+the version that has it: a later version needs a trusted publisher, not another
+approval. Set to `off` to
 disable, or use `trustPolicyExclude` to whitelist specific packages or
 versions. This policy validates registry metadata shape; it does not
 cryptographically verify the attached attestation bundle.
 
 A pnpm project that sets the policy itself gets the check of its own pnpm.
 pnpm 10 counts any trusted publisher and any provenance attestation. pnpm 11
-and later count a trusted publisher only with a provenance attestation, and a
-staged publish (`_npmUser.approver`) for more than both. They check the versions
+and later count a trusted publisher only with a provenance attestation, and an
+approval for more than both, so they want another one for every later version.
+They check the versions
 in the lockfile as well, unless `trustLockfile` is on.
 
 ### `trustPolicyExclude` {#setting-trustpolicyexclude}
@@ -1019,7 +1021,7 @@ Examples:
 
 ### `hoistWorkspacePackages` {#setting-hoistworkspacepackages}
 
-Symlink workspace packages into node_modules.
+Hoist workspace packages to the root node_modules too.
 
 - Type: `bool`
 - Default: `true`
@@ -1027,13 +1029,13 @@ Symlink workspace packages into node_modules.
 - .npmrc keys: `hoist-workspace-packages`, `hoistWorkspacePackages`
 - Workspace YAML keys: `hoistWorkspacePackages`
 
-Controls whether workspace packages get their own symlinks in each
-importer's `node_modules/`. When true (the default), every importer
-gets a `node_modules/<ws-pkg>` symlink to every workspace package it
-depends on, matching pnpm. When false, those symlinks are omitted —
-cross-importer `workspace:` dependencies still resolve through the
-lockfile, but a top-level `require('<ws-pkg>')` from a package that
-doesn't declare the workspace dep stops working.
+Controls whether `publicHoistPattern` and `shamefullyHoist` apply to
+workspace packages too. When true (the default), the ones they match
+get a symlink in the root's `node_modules/`, so a package can load
+them without a dependency on them. When false, they don't.
+
+An importer always gets a symlink to every workspace package it
+depends on.
 
 ### `hoistingLimits` {#setting-hoistinglimits}
 
@@ -2175,43 +2177,36 @@ Upper bound on the computed retry backoff. See `fetchRetryFactor`.
 
 ### `fetchTimeout` {#setting-fetchtimeout}
 
-Max time (ms) to wait for an HTTP request.
+Fail a request when the registry stays silent for this long (ms).
 
 - Type: `int`
-- Default: `300000`
+- Default: `60000`
 - CLI flags: `fetch-timeout`
 - Environment: `npm_config_fetch_timeout`, `pnpm_config_fetch_timeout`, `NPM_CONFIG_FETCH_TIMEOUT`, `PNPM_CONFIG_FETCH_TIMEOUT`, `AUBE_FETCH_TIMEOUT`
 - .npmrc keys: `fetch-timeout`, `fetchTimeout`
 - Workspace YAML keys: `fetchTimeout`
 
-Per-request HTTP timeout, applied via `reqwest`'s single-knob
-`.timeout()` so it covers headers + body together. A request that
-exceeds this limit fails with a transport error, which is then
-retriable (see `fetchRetries`). Default matches npm's 5 minutes.
+Counts the wait for the response headers, and starts anew with every part
+of the body that arrives, as in npm, pnpm, and Bun. A large package on a slow
+link downloads for as long as it keeps moving, and the time spent on writing
+its files doesn't count. A request that reaches the limit fails with a
+transport error, which is then retried once. Set to `0` for no limit.
 
 Examples:
 
-- `aube add lodash --fetch-timeout=60000`
+- `aube add lodash --fetch-timeout=120000`
 
 ### `fetchStallTimeout` {#setting-fetchstalltimeout}
 
-Fail a request that delivers no data for this long (ms).
+An older name for `fetchTimeout` (ms).
 
 - Type: `int`
-- Default: `60000`
+- Default: `undefined`
 - Environment: `npm_config_fetch_stall_timeout`, `pnpm_config_fetch_stall_timeout`, `NPM_CONFIG_FETCH_STALL_TIMEOUT`, `PNPM_CONFIG_FETCH_STALL_TIMEOUT`, `AUBE_FETCH_STALL_TIMEOUT`
 - .npmrc keys: `fetch-stall-timeout`, `fetchStallTimeout`
 
-Idle timeout, applied via `reqwest`'s `.read_timeout()`. The clock
-resets on every chunk the registry delivers, so a large-but-progressing
-response is never cut off; only a connection that goes *silent* trips
-it. This is the bound that matters in practice, because `fetchTimeout`
-is a whole-request budget and a stalled stream burns all 5 minutes of
-it before anything fails.
-
-Applies to the wait for response headers as well as to the body, so a
-connection that is accepted and then never answered fails here too. Set
-to `0` to disable and rely on `fetchTimeout` alone.
+Means the same as `fetchTimeout`. With both set, the shorter one counts, and
+`0` leaves it to `fetchTimeout`.
 
 ### `fetchWarnTimeoutMs` {#setting-fetchwarntimeoutms}
 
@@ -2413,7 +2408,8 @@ Fail if peer dependencies are missing or invalid.
 
 When true, any unmet peer dependency (missing, or resolved to a version
 outside the declared range) fails the install with a diagnostic
-listing every mismatch. This is also the only way aube surfaces peer
+listing every mismatch. An install that goes by the lockfile doesn't
+check. This is also the only way aube surfaces peer
 mismatches — by default aube is silent, matching bun/npm/yarn. Set
 this to `false` (the default) to disable.
 
@@ -3057,15 +3053,17 @@ Link workspace siblings to plain version ranges, and to `aube add <name>`.
 When `true` or `"deep"`, `aube add <name>` checks the workspace for
 a package whose `name` matches the spec before falling back to the registry.
 A match wires the dep up as a workspace link; the manifest specifier
-written to `package.json` is controlled by `saveWorkspaceProtocol`.
+written to `package.json` is controlled by `saveWorkspaceProtocol`. In an npm
+project it is a plain range, and in a Bun one always `workspace:*`.
 
 If the user typed an explicit range (`aube add pkg@^1.2.0`), the
 sibling's version must satisfy it — otherwise the spec falls through
 to the registry path so an incompatible local copy isn't silently
 linked.
 
-`aube add` prefers the registry's copy unless this is on. Set it in
-`pnpm-workspace.yaml` when you want every `aube add` to take the sibling.
+With `false`, `aube add` takes the registry's copy. Unset, it does so in a pnpm
+project, and every other project takes the sibling. A dist-tag
+(`aube add pkg@latest`) asks the registry there.
 
 An install links the sibling a project's plain range (`^1.2.0`) meets when
 this is on. With `false` it takes the registry's copy, so that only
@@ -3396,27 +3394,6 @@ Examples:
 
 - `echo 'registry-supports-time-field=true' >> .npmrc`
 
-### `forceMetadataPrimer` {#setting-forcemetadataprimer}
-
-Force the bundled metadata primer on for custom registries.
-
-- Type: `bool`
-- Default: `false`
-- Environment: `npm_config_force_metadata_primer`, `pnpm_config_force_metadata_primer`, `NPM_CONFIG_FORCE_METADATA_PRIMER`, `PNPM_CONFIG_FORCE_METADATA_PRIMER`, `AUBE_FORCE_METADATA_PRIMER`
-- .npmrc keys: `force-metadata-primer`, `forceMetadataPrimer`
-
-By default aube only uses its bundled npm metadata primer when the
-effective registry is npmjs.org, because the primer is generated from
-npmjs metadata. Enable this for trusted npm-compatible mirrors and
-controlled benchmarks where the mirror serves the same packages but
-uses a different registry URL. When forced, aube rewrites primer
-tarball URLs to the configured registry before seeding the cache, so
-tarball bytes still come from the mirror rather than npmjs.org.
-
-Examples:
-
-- `echo 'force-metadata-primer=true' >> .npmrc`
-
 ### `extendNodePath` {#setting-extendnodepath}
 
 Set NODE_PATH in command shims.
@@ -3654,14 +3631,12 @@ Maximum concurrent package materialization/linking tasks.
 - .npmrc keys: `link-concurrency`, `linkConcurrency`
 - Workspace YAML keys: `linkConcurrency`
 
-Caps the dedicated linker worker pool used for filesystem-heavy
-materialization: creating package directories,
-reflinking / hardlinking files, and writing dependency symlinks.
-Defaults are platform-aware because APFS reflink metadata work and
-Linux hardlink work saturate at different points (currently 4 on
-macOS, 16 elsewhere, bounded by available parallelism). Set this when
-you know your filesystem prefers a different amount of link-phase
-parallelism.
+Caps how many packages are linked at once: creating their directories,
+reflinking / hardlinking their files, and writing dependency symlinks.
+The default is 4 on Windows and 16 elsewhere, bounded by available
+parallelism. Outside Windows it only sets the start while packages are
+still being downloaded, and goes up from there. Set this when you know
+your filesystem prefers a different amount of link-phase parallelism.
 
 Examples:
 

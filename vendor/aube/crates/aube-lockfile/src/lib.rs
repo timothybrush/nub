@@ -28,16 +28,19 @@ pub use detect::{
     declared_version_for, existing_lockfiles, family as lockfile_family,
     resolve_project_lockfile_kind,
 };
-pub use drift::{DriftStatus, effective_overrides, may_admit};
+pub use drift::{
+    DriftStatus, effective_overrides, may_admit, overrides_with_catalogs, spell_out_overrides,
+};
 pub use edit::Changes;
 pub use extensions::{AppliedExtension, npm_package_extensions_hash};
 pub use io::{
     Error, LockfileKind, ParseOptions, RequiredElsewhere, as_locked, aube_lock_filename,
     build_canonical_map, detect_existing_lockfile_kind, lockfile_name, lockfile_to_read,
-    parse_for_import, parse_json, parse_lockfile, parse_lockfile_for_projects,
-    parse_lockfile_with_kind, parse_lockfile_with_kind_and_options, pnpm_lock_filename,
-    read_lockfile, records_trusted_dependencies, rewrite_lockfile_as, sync_trusted_dependencies,
-    write_lockfile, write_lockfile_as, write_lockfile_preserving_existing,
+    parse_earlier_lockfile, parse_for_import, parse_json, parse_lockfile,
+    parse_lockfile_for_projects, parse_lockfile_with_kind, parse_lockfile_with_kind_and_options,
+    pnpm_lock_filename, read_lockfile, records_trusted_dependencies, rewrite_lockfile_as,
+    sync_trusted_dependencies, write_lockfile, write_lockfile_as,
+    write_lockfile_preserving_existing,
 };
 pub(crate) use io::{atomic_write_lockfile, current_git_branch};
 pub use merge::{MergeReport, merge_branch_lockfiles, merge_conflicted_lockfile};
@@ -51,16 +54,16 @@ pub use recorded_projects::{EditedLockfile, project_label};
 pub use registries::{AskedPackage, MergedRegistries, keys_go_by_address, registry_in_key};
 pub use source::{
     GitSource, HostedGit, HostedGitHost, LocalSource, RemoteTarballSource, git_commits_match,
-    git_remote_urls, git_source_identity, git_workspace_name, names_absolute_path,
-    names_git_subpath, parse_git_spec, parse_hosted_git, parse_hosted_git_tarball,
-    registry_tarball_url_is_not_derivable, resolve_dep_edge, shared_local_dep_path,
-    with_declared_subpath,
+    git_remote_urls, git_source_identity, git_workspace_name, is_outside_npm_registry,
+    names_absolute_path, names_git_subpath, parse_git_spec, parse_hosted_git,
+    parse_hosted_git_tarball, registry_tarball_url_is_not_derivable, resolve_dep_edge,
+    shared_local_dep_path, with_declared_subpath,
 };
 
 pub(crate) const EXTRA_PRESERVE_TARBALL_URL: &str = "__aube_preserve_tarball_url";
 
 use aube_util::name_match::NamePatternSet;
-use aube_util::overrides::OverrideMap;
+use aube_util::overrides::{OverrideMap, Section};
 use aube_util::pkg::PlainRanges;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -79,6 +82,21 @@ pub type PlatformList = aube_manifest::Platform;
 pub enum NpmNode {
     Package(String),
     Link(String),
+}
+
+/// A dependency that a `yarn.lock` has otherwise than the project's `resolutions` say.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnlockedResolution {
+    /// The entry's key. There is none for a dependency that an entry was for, and is
+    /// locked outside its range now that the entry is gone.
+    pub entry: Option<String>,
+    pub name: String,
+    /// What to resolve the dependency from: the entry's value, or the declared range.
+    pub range: String,
+    /// The projects that have the dependency, by path.
+    pub projects: BTreeSet<String>,
+    /// The packages that have the dependency, by key.
+    pub packages: BTreeSet<String>,
 }
 
 /// Represents a resolved dependency graph from any lockfile format.
@@ -155,6 +173,9 @@ pub struct LockfileGraph {
     /// (which is *not* drift). Without it, every `--frozen-lockfile`
     /// install on a platform that skipped a fixture would hard-fail.
     pub skipped_optional_dependencies: BTreeMap<String, BTreeMap<String, String>>,
+    /// Whether this resolve went without an optional dependency that the next install adds,
+    /// because the request for it failed. No lockfile records it.
+    pub is_unfinished: bool,
     /// What npm's lockfile copies from the `package.json` of each importer, and of a
     /// member it lists without a link to it, by the project's path: its name, version,
     /// license, commands, and every declaration it makes. `importers` keeps one row per
@@ -222,6 +243,9 @@ pub struct LockfileGraph {
     /// The files that Yarn 2+ applies on top of the one in [`Self::patched_dependencies`],
     /// in this order. Only a `yarn.lock` has them.
     pub stacked_patches: BTreeMap<String, Vec<String>>,
+    /// What the project's `resolutions` ask for and the `yarn.lock` that this was read
+    /// from doesn't have. Such an entry was added or changed since Yarn wrote the file.
+    pub unlocked_resolutions: Vec<UnlockedResolution>,
     /// Top-level `trustedDependencies:` block (bun) — a package-name
     /// allowlist for lifecycle script execution. A record of what the
     /// projects' `package.json` say, which is where Bun looks when it
@@ -459,6 +483,16 @@ pub enum DepType {
     Production,
     Dev,
     Optional,
+}
+
+impl From<DepType> for Section {
+    fn from(section: DepType) -> Self {
+        match section {
+            DepType::Production => Self::Prod,
+            DepType::Dev => Self::Dev,
+            DepType::Optional => Self::Optional,
+        }
+    }
 }
 
 /// Which section a name declared in several of a project's dependency
@@ -1065,6 +1099,9 @@ pub struct LockedPackage {
     /// dependency came from; npm needs it too for one no edge reaches, a
     /// bundled one.
     pub declared_optional: BTreeSet<String>,
+    /// The names in [`Self::declared_optional`] that this resolve went without because their
+    /// request failed. npm lists them, so that a later install sees what is missing.
+    pub unfetched_optional: BTreeSet<String>,
     /// Package's `license` as npm's lockfile records it (an old
     /// `{type, url}` object becomes its `type`; a list of licenses is kept
     /// whole), with [`aube_manifest::License::summary`] for reports. pnpm /
@@ -1232,6 +1269,17 @@ impl LockedPackage {
         self.declared_dependencies_known
             && self.peer_dependencies.contains_key(name)
             && !self.declared_dependencies.contains_key(name)
+    }
+
+    /// The section of the package's manifest that has its edge to `name`.
+    pub fn section_of(&self, name: &str) -> Section {
+        if self.peer_dependencies.contains_key(name) && !self.is_own_dependency(name) {
+            Section::Peer
+        } else if self.optional_dependencies.contains_key(name) {
+            Section::Optional
+        } else {
+            Section::Prod
+        }
     }
 
     /// Whether the package itself depends on `name`, for an edge that may be there for
@@ -1416,6 +1464,14 @@ impl LockedPackage {
         peers
     }
 
+    /// Why the package is deprecated. pnpm's lockfile and npm's have it in different fields
+    /// here, and a resolve fills both.
+    pub fn deprecation(&self) -> Option<&str> {
+        let recorded = self.extra_meta.get("deprecated");
+        let recorded = recorded.and_then(|reason| reason.as_str());
+        recorded.or(self.deprecated.as_deref())
+    }
+
     /// Whether the package's manifest declares `name` a dependency, of any
     /// kind but peer. Without declared ranges (a pnpm lockfile records pins)
     /// every edge counts.
@@ -1575,6 +1631,7 @@ mod locked_package_tests {
             declared_dependencies: BTreeMap::new(),
             declared_dependencies_known: false,
             declared_optional: BTreeSet::new(),
+            unfetched_optional: BTreeSet::new(),
             license: Default::default(),
             npm_only: Default::default(),
             funding: Default::default(),
@@ -1590,6 +1647,36 @@ mod locked_package_tests {
             applied_extension: None,
             npm_patch: None,
         }
+    }
+
+    #[test]
+    fn a_dependency_has_the_section_that_its_package_has_it_in() {
+        let names = |names: &[&str]| -> BTreeMap<String, String> {
+            let names = names.iter().map(|name| (name.to_string(), "1.0.0".into()));
+            names.collect()
+        };
+        let optional = PeerDepMeta { optional: true };
+        let mut package = LockedPackage {
+            dependencies: names(&["plain", "maybe", "peer", "either"]),
+            optional_dependencies: names(&["maybe"]),
+            peer_dependencies: names(&["peer", "either"]),
+            peer_dependencies_meta: BTreeMap::from([("either".to_string(), optional)]),
+            ..Default::default()
+        };
+        // An optional peer that the package has among its dependencies is one of them.
+        let expected = [
+            ("plain", Section::Prod),
+            ("maybe", Section::Optional),
+            ("peer", Section::Peer),
+            ("either", Section::Prod),
+        ];
+        for (name, section) in expected {
+            assert_eq!(package.section_of(name), section, "{name}");
+        }
+        package.declared_dependencies_known = true;
+        assert_eq!(package.section_of("either"), Section::Peer);
+        package.declared_dependencies = names(&["either"]);
+        assert_eq!(package.section_of("either"), Section::Prod);
     }
 
     #[test]
@@ -2484,6 +2571,38 @@ impl LockfileGraph {
         self.filter_deps(|_| true)
     }
 
+    /// Whether the lockfile of `kind` that the graph was read from records each package's own
+    /// manifest fields: its `peerDependencies`, its `os`/`cpu`, and its `engines`. Without
+    /// them they have to come from the packages themselves. Exhaustive, so a new kind has to
+    /// answer.
+    pub fn records_package_metadata(&self, kind: LockfileKind) -> bool {
+        match kind {
+            LockfileKind::Yarn => false,
+            // Version 1 is from npm 5 and 6.
+            LockfileKind::Npm | LockfileKind::NpmShrinkwrap => {
+                self.npm_header.lockfile_version != Some(1)
+            }
+            LockfileKind::Aube
+            | LockfileKind::Pnpm
+            | LockfileKind::YarnBerry
+            | LockfileKind::Bun => true,
+        }
+    }
+
+    /// Whether the lockfile of `kind` that the graph was read from says as much of a package's
+    /// manifest as a `target` one does. A package manager goes by its own lockfile: npm and
+    /// Bun link no command and run no install script that theirs doesn't have, and pnpm links
+    /// no command. pnpm's own only says that there are some, Yarn 2 and later have no install
+    /// scripts, and Bun has no `engines`.
+    pub fn records_manifests_for(&self, kind: LockfileKind, target: LockfileKind) -> bool {
+        match target {
+            // Reads the manifest of each package that it has fetched.
+            LockfileKind::Yarn => true,
+            LockfileKind::Aube | LockfileKind::Pnpm if kind.records_peer_contexts() => true,
+            _ => kind.is_npm() && self.records_package_metadata(kind),
+        }
+    }
+
     /// The keys of the packages in [`Self::reached`].
     pub fn reached_keys(&self) -> std::collections::HashSet<String> {
         self.reached_by_rows(&self.importers)
@@ -2494,6 +2613,27 @@ impl LockfileGraph {
         let reached = self.reached_keys();
         self.packages
             .retain(|dep_path, _| reached.contains(dep_path));
+    }
+
+    /// Drop the edges to what a package has in its own tarball, and what only they reach. A
+    /// resolve makes none. npm's lockfile lists those copies without a hash, and in pnpm's
+    /// each package needs one.
+    pub fn unlink_shipped(&mut self) {
+        let mut is_changed = false;
+        for pkg in self.packages.values_mut() {
+            let edges = pkg
+                .dependencies
+                .keys()
+                .chain(pkg.optional_dependencies.keys());
+            let shipped: BTreeSet<String> = edges.filter(|it| pkg.ships(it)).cloned().collect();
+            pkg.dependencies.retain(|name, _| !shipped.contains(name));
+            pkg.optional_dependencies
+                .retain(|name, _| !shipped.contains(name));
+            is_changed |= !shipped.is_empty();
+        }
+        if is_changed {
+            self.retain_reached();
+        }
     }
 
     /// Every package the `importers` rows reach: by the graph's edges, and
@@ -2603,10 +2743,12 @@ impl LockfileGraph {
             // per-package publish timestamps carry through unchanged.
             times: self.times.clone(),
             skipped_optional_dependencies: self.skipped_optional_dependencies.clone(),
+            is_unfinished: self.is_unfinished,
             recorded_projects: self.recorded_projects.clone(),
             npm_tree: self.npm_tree.clone(),
             npm_header: self.npm_header.clone(),
             kept_npm_copies: self.kept_npm_copies.clone(),
+            unlocked_resolutions: self.unlocked_resolutions.clone(),
             bun_file: self.bun_file.clone(),
             catalogs: self.catalogs.clone(),
             bun_config_version: self.bun_config_version,
@@ -2705,6 +2847,7 @@ impl LockfileGraph {
             ignored_optional_dependencies: self.ignored_optional_dependencies.clone(),
             times: self.times.clone(),
             skipped_optional_dependencies,
+            is_unfinished: self.is_unfinished,
             // The deployed project's manifest is rewritten, and its rows are
             // filtered, so what is recorded of the source importer describes neither.
             recorded_projects: BTreeMap::new(),
@@ -2713,6 +2856,8 @@ impl LockfileGraph {
             npm_tree: BTreeMap::new(),
             npm_header: self.npm_header.clone(),
             kept_npm_copies: BTreeMap::new(),
+            // Its projects and packages go by the workspace's paths and keys.
+            unlocked_resolutions: Vec::new(),
             bun_file: Default::default(),
             catalogs: self.catalogs.clone(),
             bun_config_version: self.bun_config_version,

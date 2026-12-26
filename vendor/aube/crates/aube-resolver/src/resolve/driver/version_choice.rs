@@ -5,7 +5,7 @@
 //! which the driver does by itself.
 
 use super::locked_places::LockedPlaces;
-use super::{FetchKey, OwnDependency, ResolveDriver, peer_is_optional};
+use super::{OwnDependency, ResolveDriver, peer_is_optional};
 use crate::local_source::dep_path_for;
 use crate::locked_index::{is_same_package, kept_dependency};
 use crate::named_registry::is_from;
@@ -15,16 +15,16 @@ use crate::semver_util::{
     PublishTimes, is_newer, is_semver_range, peer_version_range, ranges_intersect,
     version_satisfies,
 };
-use crate::{Error, FxHashMap, FxHashSet, PeerHoisting, ResolveTask, Resolver};
+use crate::{Error, FxHashMap, PeerHoisting, ResolveTask, Resolver};
 use aube_lockfile::{LockedPackage, declared_dependencies};
 use aube_manifest::PackageJson;
 use aube_registry::{Packument, RegistryPackage};
 use aube_util::named_registry::plain_version;
-use aube_util::overrides::{Above, Blocks, ancestor_frames};
+use aube_util::overrides::{Above, Blocks, Declared, ancestor_frames};
 use aube_util::pkg::{NpmSpec, parse_npm_spec};
 use aube_util::{
-    ChosenVersions, KeepsPeers, LockedPeers, LockedProviders, RaisesLocked, VersionWeights,
-    WholeSubtrees,
+    ChosenVersions, KeepsPeers, LockedPeers, LockedProviders, PeersWithoutInstall, RaisesLocked,
+    RecordedCatalogs, VersionWeights, WholeSubtrees,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -47,10 +47,6 @@ pub(super) struct VersionChoice<'a> {
     unweighed: FxHashMap<(RegistryPackage, String), String>,
     /// See [`ResolveDriver::moved_dependencies`].
     pub(super) moved: Option<FxHashMap<String, Vec<(String, String)>>>,
-    /// The packages that a dependency asked for where the lockfile has no answer, before
-    /// the first peer was settled.
-    asked: FxHashSet<String>,
-    pub(super) settles_peers: bool,
     /// See [`reads_every_dependency`].
     reads_all: bool,
 }
@@ -118,8 +114,6 @@ impl VersionChoice<'_> {
             aliases: FxHashMap::default(),
             unweighed: FxHashMap::default(),
             moved: None,
-            asked: FxHashSet::default(),
-            settles_peers: false,
             reads_all,
         }
     }
@@ -189,6 +183,12 @@ impl Reasons {
             Kind::Tag => tagged(&it.selector),
         });
         admitting.map(|it| it.weight).sum()
+    }
+
+    /// Whether another version at hand weighs as much as `best`.
+    fn ties(&self, best: &(String, u64)) -> bool {
+        let mut others = self.at_hand.iter().filter(|version| **version != best.0);
+        others.any(|version| self.weight(version, |_| false) == best.1)
     }
 
     /// The most that a version could weigh that isn't at hand.
@@ -272,10 +272,19 @@ impl<'a> ResolveDriver<'a> {
         let elsewhere = reasons.weight_elsewhere();
         let lowest = self.picks_lowest(task);
         let at_hand = reasons.at_hand.iter().map(String::as_str);
-        let best = heaviest(&reasons, at_hand, None, lowest);
+        let passes_deprecated =
+            (self.choice.as_ref()).is_some_and(|it| it.weights.passes_deprecated);
+        let order = Order {
+            lowest,
+            passes_deprecated,
+        };
+        let best = heaviest(&reasons, at_hand, None, order);
+        // Which one comes first among equals is up to their metadata.
+        let has_equal = best.as_ref().is_some_and(|best| reasons.ties(best));
         let is_settled = best
             .as_ref()
-            .map_or(elsewhere == 0, |(_, weight)| *weight > elsewhere);
+            .map_or(elsewhere == 0, |(_, weight)| *weight > elsewhere)
+            && !has_equal;
         let is_checked = |(version, _): &(String, u64)| {
             !reasons.unchecked.contains(version) || self.cutoff_of(task, version).is_none()
         };
@@ -283,33 +292,19 @@ impl<'a> ResolveDriver<'a> {
             return Ok(best.map(|(version, _)| version));
         }
         let package = task.package();
-        let fetch = FetchKey::Full(package.clone());
-        while !self.cache_satisfies(&package, None) && !self.failed_fetches.contains_key(&fetch) {
-            self.ensure_fetch(&package, &task.range);
-            self.record_next_fetch(&package).await?;
-        }
-        // The primer and a cached copy can lack a version, so that both only confirm the one
-        // that is ahead.
-        let (packument, times) = loop {
-            let Some(packument) = self.resolver.cache.get(&package) else {
-                return Ok(best.map(|(version, _)| version));
-            };
-            let times = PublishTimes::read(packument, self.undated_versions(&package));
-            let is_ahead = |(version, _): &(String, u64)| {
-                times.clear(version, self.cutoff_of(task, version))
-                    || !packument.versions.contains_key(version)
-                        && !self.fetcher.is_primer_seeded(&package)
-            };
-            if is_settled && best.as_ref().is_some_and(is_ahead) {
-                return Ok(best.map(|(version, _)| version));
-            }
-            if !self.fetcher.is_primer_seeded(&package) {
-                break (packument, times);
-            }
-            self.fetcher
-                .replace_primer(&package, &mut self.resolver.cache)
-                .await?;
+        self.await_packument(&package).await?;
+        let Some(packument) = self.resolver.cache.get(&package) else {
+            return Ok(best.map(|(version, _)| version));
         };
+        let times = PublishTimes::read(packument, self.undated_versions());
+        // A cached copy can lack a version, so that it only confirms the one that is ahead.
+        let is_ahead = |(version, _): &(String, u64)| {
+            times.clear(version, self.cutoff_of(task, version))
+                || !packument.versions.contains_key(version)
+        };
+        if is_settled && best.as_ref().is_some_and(is_ahead) {
+            return Ok(best.map(|(version, _)| version));
+        }
         let clears = |version: &str| times.clear(version, self.cutoff_of(task, version));
         let published = packument.versions.keys().map(String::as_str);
         let published = published.filter(|version| {
@@ -323,7 +318,7 @@ impl<'a> ResolveDriver<'a> {
         });
         let at_hand = reasons.at_hand.difference(&reasons.unchecked);
         let versions = published.chain(at_hand.map(String::as_str));
-        let best = heaviest(&reasons, versions, Some(packument), lowest);
+        let best = heaviest(&reasons, versions, Some(packument), order);
         Ok(best.map(|(version, _)| version))
     }
 
@@ -404,12 +399,6 @@ impl<'a> ResolveDriver<'a> {
         };
         if task.parent.is_some() {
             self.hold_or_release(task, held, is_locked, stays).await?;
-        }
-        let is_pinned = is_locked && kind_of(plain_version(&task.range)) == Some(Kind::Version);
-        if !(is_pinned || stays && held.is_some())
-            && let Some(choice) = self.choice.as_mut().filter(|it| !it.settles_peers)
-        {
-            choice.asked.insert(task.registry_name().to_string());
         }
         if let Some(held) = held
             .filter(|held| stays && (task.is_root || plain_version(&task.range) == held.version))
@@ -510,9 +499,15 @@ impl<'a> ResolveDriver<'a> {
     /// does before it resolves: the highest version there that the override admits.
     pub(super) fn moved_by_override(&self, task: &ResolveTask) -> Option<&'a LockedPackage> {
         let mut rules = self.overrides_in_lockfile.iter();
-        let rule = rules.find(|rule| rule.target.name == task.name)?;
+        let section = Some(task.section());
+        let rule = rules.find(|rule| rule.names(&task.name, section))?;
         let parents = self.parents_in_selectors(task);
-        if !rule.claims(&task.name, &ancestor_frames(&parents), &task.blocks) {
+        if !rule.claims(
+            &task.name,
+            section,
+            &ancestor_frames(&parents),
+            &task.blocks,
+        ) {
             return None;
         }
         self.locked_index.find_highest_satisfying(
@@ -554,7 +549,10 @@ impl<'a> ResolveDriver<'a> {
             parents: &self.parents_in_selectors(task),
             blocks: &task.blocks,
         };
-        let (given, _) = self.enter_override(&task.name, &declared, above);
+        let (given, _) = self.enter_override(
+            Declared::new(&task.name, &declared, Some(task.section())),
+            above,
+        );
         let declared = given.map_or(declared, str::to_string);
         let declared = match parse_npm_spec(&declared) {
             Some(NpmSpec::Alias { range, .. }) => range.unwrap_or_default(),
@@ -737,17 +735,60 @@ impl<'a> ResolveDriver<'a> {
         })
     }
 
-    /// The versions that only the lockfile still has and that pnpm might give an optional
-    /// peer, by name. What the peer pass then hoists nowhere goes with it.
+    /// The versions of the registry's `package` that the tree has under other names. pnpm
+    /// counts them where it looks for one to give a missing peer.
+    pub(super) fn aliased_versions<'s>(
+        &'s self,
+        package: &'s str,
+    ) -> impl Iterator<Item = &'s str> {
+        let choice = self.choice.as_ref();
+        let aliases = choice.and_then(|choice| choice.aliases.get(package));
+        let held = aliases.into_iter().flatten().flat_map(|alias| {
+            let versions = self.resolved_versions.get(alias).into_iter().flatten();
+            versions.map(move |version| (alias, version))
+        });
+        let held = held.filter(move |(alias, version)| {
+            let entry = self.resolved.get(&dep_path_for(alias, version));
+            entry.is_some_and(|entry| is_version_of(entry, package))
+        });
+        held.map(|(_, version)| version.as_str())
+    }
+
+    /// The highest version of `package` in `range` that the tree has, if it is there only under
+    /// another name.
+    pub(super) fn highest_aliased(&self, package: &str, range: &str) -> Option<String> {
+        let in_range = |keyed: &&str| {
+            let version = plain_version(keyed);
+            version_satisfies(version, range)
+                && !is_vulnerable(package, version, &self.resolver.vulnerable_ranges)
+        };
+        let own = self.resolved_versions.get(package).into_iter().flatten();
+        let versions = own
+            .map(String::as_str)
+            .chain(self.aliased_versions(package));
+        let highest = versions
+            .filter(in_range)
+            .map(str::to_string)
+            .reduce(higher)?;
+        (!self.is_installed(package, &highest)).then_some(highest)
+    }
+
+    /// The versions that the tree has under another name only, or that only the lockfile still
+    /// has, and that pnpm might give a peer that it doesn't install, by name. What the peer pass
+    /// then hoists nowhere goes with it.
     pub(super) fn locked_peers(&self) -> BTreeSet<(String, String)> {
         let mut found = BTreeSet::new();
         let Some(weights) = self.choice.as_ref().map(|choice| choice.weights) else {
             return found;
         };
-        let is_last = weights.locked_peers == LockedPeers::Last;
-        if !self.resolver.auto_install_peers || weights.locked_peers == LockedPeers::Dropped {
+        let missed = match self.resolver.auto_install_peers {
+            true => PeersWithoutInstall::Optional,
+            false => weights.peers_without_install,
+        };
+        if missed == PeersWithoutInstall::None {
             return found;
         }
+        let is_last = weights.locked_peers == LockedPeers::Last;
         let recorded = match is_last || weights.keeps_peers == KeepsPeers::Always {
             true => self.recorded_versions(),
             false => BTreeMap::new(),
@@ -756,7 +797,8 @@ impl<'a> ResolveDriver<'a> {
         let skips_meta_only = self.resolver.peer_hoisting == PeerHoisting::Pnpm10;
         for pkg in self.resolved.values() {
             for (peer, range) in &pkg.peer_dependencies {
-                let is_missing = peer_is_optional(pkg, peer)
+                let is_missing = (missed == PeersWithoutInstall::All
+                    || peer_is_optional(pkg, peer))
                     && !pkg.dependencies.contains_key(peer)
                     && !(skips_meta_only && pkg.meta_only_peers.contains(peer));
                 if is_missing {
@@ -771,10 +813,12 @@ impl<'a> ResolveDriver<'a> {
                 version_satisfies(version, &range)
                     && !is_vulnerable(peer, version, &self.resolver.vulnerable_ranges)
             };
+            let aliased = self.highest_aliased(peer, &range);
+            found.extend(aliased.clone().map(|version| (peer.to_string(), version)));
             let all = self.resolved_versions.get(peer).into_iter().flatten();
             let resolved = all.clone().filter(|keyed| in_range(keyed)).cloned();
-            let resolved = resolved.reduce(higher);
-            if resolved.is_some() && is_last {
+            let resolved = resolved.chain(aliased).reduce(higher);
+            if resolved.is_some() && is_last || weights.locked_peers == LockedPeers::Dropped {
                 continue;
             }
             // Each project takes its own of these.
@@ -806,6 +850,7 @@ impl<'a> ResolveDriver<'a> {
         let preferred = preferred.into_iter().flatten().filter(|keyed| {
             let version = plain_version(keyed);
             version_satisfies(version, range)
+                && !self.project_peers.refuses(peer, keyed)
                 && !is_vulnerable(peer, version, &self.resolver.vulnerable_ranges)
         });
         preferred.cloned().chain(locked).reduce(higher)
@@ -820,20 +865,11 @@ impl<'a> ResolveDriver<'a> {
         }
     }
 
-    /// Whether `version`, which the tree has, provides the peer of `edge` before `locked`,
-    /// the highest one that the lockfile has for it.
-    pub(super) fn provides_before(&self, edge: &ResolveTask, version: &str, locked: &str) -> bool {
-        let version = plain_version(version);
-        match self.locked_providers() {
-            LockedProviders::Last => true,
-            LockedProviders::UntilAsked if self.is_asked_for(edge.registry_name()) => true,
-            _ => !is_newer(plain_version(locked), version),
-        }
-    }
-
-    fn is_asked_for(&self, package: &str) -> bool {
-        let choice = self.choice.as_ref();
-        choice.is_some_and(|choice| choice.asked.contains(package))
+    /// Whether `version`, which the tree has, provides a peer before `locked`, the highest one
+    /// that the lockfile has for it.
+    pub(super) fn provides_before(&self, version: &str, locked: &str) -> bool {
+        self.locked_providers() == LockedProviders::Last
+            || !is_newer(plain_version(locked), plain_version(version))
     }
 
     /// Peer → the versions that the lockfile has for it in the projects as they are now.
@@ -964,6 +1000,14 @@ impl<'a> ResolveDriver<'a> {
                 locked.insert((version, task.version_of(keyed).is_some()));
             }
         }
+        if let Some(recorded) = self.recorded_in_catalog(task)
+            && locked.contains(&(recorded, true))
+        {
+            reasons.all.clear();
+            reasons.add(recorded, Kind::Version, weights.locked, false);
+            reasons.at_hand.insert(recorded.to_string());
+            return reasons;
+        }
         let mut last = None;
         for (version, from) in locked {
             if last.replace(version) != Some(version) {
@@ -995,6 +1039,45 @@ impl<'a> ResolveDriver<'a> {
             reasons.add(version, Kind::Version, weight, adds);
         }
         reasons
+    }
+
+    /// The version that the lockfile records for the entry of a catalog that `task` goes by, if
+    /// the project's pnpm looks at it.
+    pub(super) fn recorded_in_catalog(&self, task: &ResolveTask) -> Option<&str> {
+        let users = match &self.choice {
+            Some(choice) => choice.weights.recorded_catalogs,
+            // Nub's own projects.
+            None if self.resolver.peer_hoisting.is_pnpm() => RecordedCatalogs::NewUsers,
+            None => RecordedCatalogs::NoUser,
+        };
+        if users == RecordedCatalogs::NoUser || task.lockfile_override_specifier.is_some() {
+            return None;
+        }
+        let declared = task.original_specifier.as_deref()?;
+        let entry = self.resolver.resolve_catalog_spec(&task.name, declared);
+        let (catalog, range) = entry.ok()??;
+        let locked = self
+            .existing
+            .or(self.resolver.recorded_lockfile.as_deref())?;
+        let recorded = locked.catalogs.get(&catalog)?.get(&task.name)?;
+        let counts = match users {
+            RecordedCatalogs::EveryUserInRange => task.real_name.is_none(),
+            _ => recorded.specifier == range,
+        };
+        (counts && version_satisfies(&recorded.version, &task.range)).then_some(&recorded.version)
+    }
+
+    /// Whether `task` leaves `locked`, which its project has for it in the lockfile, for the
+    /// version that is recorded for the entry of the catalog.
+    pub(super) fn follows_catalog(&self, task: &ResolveTask, locked: &LockedPackage) -> bool {
+        let choice = self.choice.as_ref();
+        let users = choice.map(|it| it.weights.recorded_catalogs);
+        let moves = matches!(
+            users,
+            Some(RecordedCatalogs::EveryUser | RecordedCatalogs::EveryUserInRange)
+        );
+        let recorded = self.recorded_in_catalog(task);
+        moves && task.real_name.is_none() && recorded.is_some_and(|it| *it != locked.version)
     }
 
     /// Whether `task`'s range has been settled before, and on the only version of the tree
@@ -1057,7 +1140,7 @@ impl<'a> ResolveDriver<'a> {
     }
 
     /// Before when `version` has to be published for the pick that follows to take it.
-    fn cutoff_of(&self, task: &ResolveTask, version: &str) -> Option<&str> {
+    pub(super) fn cutoff_of(&self, task: &ResolveTask, version: &str) -> Option<&str> {
         let name = task.registry_name();
         let age = self.resolver.minimum_release_age.as_ref();
         let kept = self.resolver.kept_versions.get(name);
@@ -1077,19 +1160,27 @@ fn is_version_of(pkg: &LockedPackage, package: &str) -> bool {
     pkg.registry_name() == package && pkg.local_source.is_none()
 }
 
-fn higher(a: String, b: String) -> String {
+pub(super) fn higher(a: String, b: String) -> String {
     let is_higher = is_newer(plain_version(&b), plain_version(&a));
     if is_higher { b } else { a }
 }
 
+/// Which version comes first among those of the same weight.
+#[derive(Clone, Copy)]
+struct Order {
+    /// Just the lowest, for some resolution modes.
+    lowest: bool,
+    /// See [`VersionWeights::passes_deprecated`].
+    passes_deprecated: bool,
+}
+
 /// The heaviest of `versions` with its weight. Among equals pnpm takes the one tagged
-/// `latest`, one that isn't deprecated, and the highest, or just the lowest where that is
-/// what the resolution mode wants.
+/// `latest`, one that isn't deprecated, and the highest.
 fn heaviest<'v>(
     reasons: &Reasons,
     versions: impl Iterator<Item = &'v str>,
     packument: Option<&Packument>,
-    lowest: bool,
+    order: Order,
 ) -> Option<(String, u64)> {
     let tagged = |tag: &str, version: &str| {
         let named = packument.and_then(|packument| packument.dist_tags.get(tag));
@@ -1097,7 +1188,8 @@ fn heaviest<'v>(
     };
     let rank = |version: &str| {
         let meta = packument.and_then(|packument| packument.versions.get(version));
-        let live = meta.is_none_or(|meta| meta.deprecated.is_none());
+        let is_live = meta.is_none_or(|meta| meta.deprecated.is_none());
+        let live = is_live || !order.passes_deprecated;
         let parsed = node_semver::Version::parse(version).ok();
         (live && tagged("latest", version), live, parsed)
     };
@@ -1108,7 +1200,7 @@ fn heaviest<'v>(
     weighed
         .filter(|(_, weight)| *weight > 0)
         .max_by(|(a, weight_a), (b, weight_b)| {
-            weight_a.cmp(weight_b).then_with(|| match lowest {
+            weight_a.cmp(weight_b).then_with(|| match order.lowest {
                 true => rank(b).2.cmp(&rank(a).2),
                 false => rank(a).cmp(&rank(b)),
             })

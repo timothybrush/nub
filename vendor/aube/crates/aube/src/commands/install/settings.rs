@@ -1,4 +1,4 @@
-use super::version_from_dep_path;
+use super::{PeerCheck, version_from_dep_path};
 use aube_lockfile::LockfileKind;
 use aube_resolver::ExtensionReach;
 use aube_util::overrides::OverrideMap;
@@ -302,11 +302,12 @@ pub(crate) fn maybe_cleanup_unused_catalogs(
     let Some(ws_path) = aube_manifest::workspace::workspace_yaml_existing(cwd) else {
         return Ok(());
     };
-    let overrides = manifests
-        .iter()
-        .find(|(importer, _)| importer == ".")
-        .map(|(_, root)| aube_util::overrides::compile(&declared_overrides(ctx, root)))
-        .unwrap_or_default();
+    let root = manifests.iter().find(|(importer, _)| importer == ".");
+    let overrides = root.map(|(_, root)| {
+        let overrides = declared_overrides(ctx, root);
+        aube_util::overrides::compile(&aube_lockfile::spell_out_overrides(overrides, declared))
+    });
+    let overrides = overrides.unwrap_or_default();
     let referenced: BTreeSet<(&str, &str)> = manifests
         .iter()
         .flat_map(|(_, manifest)| {
@@ -485,7 +486,7 @@ pub(crate) fn resolve_side_effects_cache_readonly(ctx: &aube_settings::ResolveCt
 /// When true, any peer the resolver couldn't satisfy (missing or
 /// out-of-range) fails the install instead of only printing a warning.
 /// Under npm's `legacy-peer-deps` there is none to satisfy.
-pub(super) fn resolve_strict_peer_dependencies(ctx: &aube_settings::ResolveCtx<'_>) -> bool {
+fn resolve_strict_peer_dependencies(ctx: &aube_settings::ResolveCtx<'_>) -> bool {
     !aube_util::engine_context().legacy_peer_deps
         && aube_settings::resolved::strict_peer_dependencies(ctx)
 }
@@ -586,10 +587,6 @@ fn resolve_registry_supports_time_field(ctx: &aube_settings::ResolveCtx<'_>) -> 
     aube_settings::resolved::registry_supports_time_field(ctx)
 }
 
-pub(crate) fn resolve_force_metadata_primer(ctx: &aube_settings::ResolveCtx<'_>) -> bool {
-    aube_settings::resolved::force_metadata_primer(ctx)
-}
-
 /// The `packageExtensions` an install applies, in precedence order: the
 /// project's and the compatibility databases, unless `ignoreCompatibilityDb`.
 pub(crate) fn resolve_package_extensions(
@@ -643,18 +640,22 @@ pub(crate) fn resolve_package_extensions(
     Ok(extensions)
 }
 
+/// The `packageExtensions` that the project's lockfile records package by package.
+pub(super) fn recorded_extensions() -> miette::Result<Option<aube_resolver::RecordedExtensions>> {
+    let context = aube_util::engine_context();
+    let rules = context.manifest_extensions.as_ref();
+    Ok(rules
+        .map(aube_resolver::RecordedExtensions::parse)
+        .transpose()?)
+}
+
 pub(crate) fn resolve_dependency_policy(
     manifest: &aube_manifest::PackageJson,
     ctx: &aube_settings::ResolveCtx<'_>,
 ) -> miette::Result<aube_resolver::DependencyPolicy> {
-    let recorded_extensions = aube_util::engine_context()
-        .manifest_extensions
-        .as_ref()
-        .map(aube_resolver::RecordedExtensions::parse)
-        .transpose()?;
     let mut policy = aube_resolver::DependencyPolicy {
         package_extensions: resolve_package_extensions(manifest, ctx)?,
-        recorded_extensions,
+        recorded_extensions: recorded_extensions()?,
         add_missing_peer_types: resolve_add_missing_peer_types(ctx),
         ..Default::default()
     };
@@ -927,23 +928,24 @@ pub(crate) async fn stamp_pnpm_config_checksums(
     manifest: &aube_manifest::PackageJson,
     ctx: &aube_settings::ResolveCtx<'_>,
     pnpmfiles: &crate::pnpmfile::Pnpmfiles,
-) {
+) -> miette::Result<()> {
     let is_pnpm = matches!(write_kind, aube_lockfile::LockfileKind::Pnpm);
     let stamp_package_extensions = is_pnpm
         || (matches!(write_kind, aube_lockfile::LockfileKind::Aube)
             && aube_util::engine_context().enforce_package_extensions_checksum);
     if !stamp_package_extensions {
-        return;
+        return Ok(());
     }
     let package_extensions = effective_package_extensions(manifest, ctx);
+    let written = |hash: aube_lockfile::pnpm::RecordedHash| hash.written().to_string();
     graph.package_extensions_checksum =
-        aube_lockfile::pnpm::package_extensions_checksum(&package_extensions);
+        aube_lockfile::pnpm::package_extensions_checksum(&package_extensions).map(written);
     if !is_pnpm {
-        return;
+        return Ok(());
     }
 
-    // Always reflect the *current* pnpmfile state: a missing, hook-less,
-    // or unreadable pnpmfile must clear any checksum the graph carried
+    // Always reflect the *current* pnpmfile state: a missing or hook-less
+    // pnpmfile must clear any checksum the graph carried
     // over (e.g. from a parsed lockfile), otherwise the written lockfile
     // keeps a stale `pnpmfileChecksum` that pnpm treats as config drift.
     //
@@ -955,7 +957,8 @@ pub(crate) async fn stamp_pnpm_config_checksums(
     // aborts pnpm's frozen install with ERR_PNPM_LOCKFILE_CONFIG_MISMATCH.
     // So gate on the export, not on file existence. The reuse gates compare
     // against the same function's answer.
-    graph.pnpmfile_checksum = pnpmfiles.checksum().await;
+    graph.pnpmfile_checksum = pnpmfiles.checksum().await?.map(written);
+    Ok(())
 }
 
 /// Finalize a freshly resolved graph for the lockfile write paths that
@@ -997,7 +1000,7 @@ pub(crate) async fn finalize_lockfile_graph(
     let ctx = files.ctx(&raw_workspace, env, &[]);
     let write_kind = crate::commands::lockfile_kind_for_write_with_ctx(cwd, &ctx);
     let pnpmfiles = pnpmfile_flags.resolve(cwd, &[])?;
-    stamp_pnpm_config_checksums(graph, write_kind, manifest, &ctx, &pnpmfiles).await;
+    stamp_pnpm_config_checksums(graph, write_kind, manifest, &ctx, &pnpmfiles).await?;
     crate::commands::prepare_resolved_graph_for_lockfile_write(graph);
     Ok(())
 }
@@ -1473,7 +1476,6 @@ pub(crate) fn configure_resolver(
     let dedupe_peers = resolve_dedupe_peers(settings_ctx);
     let resolve_peers_from_workspace_root_opt = resolve_peers_from_workspace_root(settings_ctx);
     let registry_supports_time_field = resolve_registry_supports_time_field(settings_ctx);
-    let force_metadata_primer = resolve_force_metadata_primer(settings_ctx);
     // The full funnel, not the manifest-only reader: this is a filter input
     // like every other site, so an `.npmrc`-sourced object and a `--os`/`--cpu`
     // /`--libc` flag have to reach it too. Only the non-portable-lockfile arm
@@ -1538,6 +1540,15 @@ pub(crate) fn configure_resolver(
              dropping the override"
         );
     }
+    let effective_overrides =
+        aube_lockfile::spell_out_overrides(effective_overrides, workspace_catalogs);
+    let resolved = aube_lockfile::overrides_with_catalogs(&effective_overrides, workspace_catalogs);
+    if let Some(misuse) = aube_util::overrides::misused_empty_range(&resolved) {
+        return Err(miette::miette!(
+            code = aube_codes::errors::ERR_AUBE_INVALID_OVERRIDE,
+            "{misuse}"
+        ));
+    }
     if !effective_overrides.is_empty() {
         tracing::debug!("applying {} overrides", effective_overrides.len());
     }
@@ -1589,7 +1600,7 @@ pub(crate) fn configure_resolver(
                 .is_some_and(aube_lockfile::LockfileKind::records_optional_importer_peers),
         )
         .with_peers_suffix_max_length(peers_suffix_max_length)
-        .with_patch_hashes(patch_hashes)
+        .with_patch_hashes(crate::patches::written_patch_hashes(patch_hashes))
         .with_exclude_links_from_lockfile(exclude_links_from_lockfile)
         .with_dedupe_peer_dependents(dedupe_peer_dependents)
         .with_dedupe_peers(dedupe_peers)
@@ -1598,7 +1609,6 @@ pub(crate) fn configure_resolver(
         .with_resolve_peers_from_workspace_root(resolve_peers_from_workspace_root_opt)
         .with_lockfile_per_project(resolve_lockfile_per_project(settings_ctx))
         .with_registry_supports_time_field(registry_supports_time_field)
-        .with_force_metadata_primer(force_metadata_primer)
         .with_supported_architectures(supported_architectures)
         .with_overrides(effective_overrides)
         .with_override_selection(aube_util::engine_context().override_selections[0])
@@ -1618,6 +1628,9 @@ pub(crate) fn configure_resolver(
         .with_npm_links(links_file_directories(target_lockfile_kind))
         .with_linked_paths(links_bare_directories(target_lockfile_kind))
         .with_full_metadata(target_lockfile_kind.is_some_and(LockfileKind::is_npm))
+        .with_unfetched_optionals(aube_resolver::UnfetchedOptionals::Reported(
+            target_lockfile_kind,
+        ))
         .with_highest_locked_version(
             target_lockfile_kind
                 .is_some_and(aube_lockfile::LockfileKind::reuses_highest_locked_version),
@@ -1645,19 +1658,45 @@ pub(crate) fn configure_resolver(
     Ok(resolver)
 }
 
+/// Check the peers of what a command resolved, under `strict-peer-dependencies`. pnpm never asks
+/// about a lockfile that it only reads, so an issue in there fails no later install.
+///
+/// The inner result is for after the lockfile is written: up to 12.27, pnpm keeps it even so.
+pub(crate) fn check_resolved_peers(
+    ctx: &aube_settings::ResolveCtx<'_>,
+    manifest: &aube_manifest::PackageJson,
+    graph: &aube_lockfile::LockfileGraph,
+    check: PeerCheck,
+) -> miette::Result<miette::Result<()>> {
+    let engine = aube_util::engine_context();
+    let asks = match check {
+        PeerCheck::Every => true,
+        PeerCheck::Since12 => engine.pnpm_reaches((12, 0, 0)),
+        PeerCheck::None => false,
+    };
+    if !asks || !resolve_strict_peer_dependencies(ctx) {
+        return Ok(Ok(()));
+    }
+    let checked = check_unmet_peers(graph, &PeerDependencyRules::resolve(manifest, ctx));
+    match engine.pnpm_reaches((12, 28, 0)) {
+        true => checked.map(Ok),
+        false => Ok(checked),
+    }
+}
+
 /// Check the resolved graph for declared required peer deps whose
 /// version doesn't satisfy the declared range, or that aren't in the
 /// tree at all. Prints the list of unmet peers and returns an `Err`
 /// so the install fails.
 ///
-/// Only called under `strict-peer-dependencies=true`. The default
-/// install path skips this entirely — aube is silent about peer
+/// Only called under `strict-peer-dependencies=true`, for a graph that was
+/// just resolved ([`check_resolved_peers`]). By default, aube is silent about peer
 /// mismatches by default, matching bun/npm/yarn. Peers that match one
 /// of the `PeerDependencyRules` escape hatches (`ignoreMissing`,
 /// `allowAny`, `allowedVersions`) are filtered out before the check,
 /// same as pnpm. So is a git or tarball package whose version the lockfile
 /// lacks, as one from an older Nub does.
-pub(super) fn check_unmet_peers(
+fn check_unmet_peers(
     graph: &aube_lockfile::LockfileGraph,
     rules: &PeerDependencyRules,
 ) -> miette::Result<()> {

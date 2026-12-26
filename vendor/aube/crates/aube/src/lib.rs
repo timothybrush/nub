@@ -28,6 +28,7 @@ mod dirs;
 pub mod embed;
 mod engines;
 pub mod package_manager_pin;
+mod patch_package;
 mod patches;
 mod pnpmfile;
 mod process_guard;
@@ -815,7 +816,7 @@ fn inner_main() -> miette::Result<i32> {
     // a clean argv, and the parsed pairs feed every `ResolveCtx::cli`
     // through the process-global slot in `aube_settings`.
     let config_overrides = extract_config_overrides(&mut argv);
-    aube_settings::set_global_cli_overrides(config_overrides);
+    aube_settings::add_global_cli_overrides(config_overrides);
     // Shell activation prepends aube's shim dir so `node` / `pnpm` /
     // `yarn` resolve to this binary. Once aube is running, scrub that
     // directory before any runtime probe or child spawn can recursively
@@ -1199,7 +1200,7 @@ async fn async_main(cli: Cli, invoked_as_aubr: bool) -> miette::Result<Option<i3
         Some(Commands::Owner(args)) => {
             return Ok(Some(commands::npm_fallback::run("owner", &args)?));
         }
-        Some(Commands::Pack(args)) => commands::pack::run(args).await?,
+        Some(Commands::Pack(args)) => commands::pack::run(args, effective_filter.clone()).await?,
         Some(Commands::Patch(args)) => commands::patch::run(args).await?,
         Some(Commands::PatchCommit(args)) => commands::patch_commit::run(args).await?,
         Some(Commands::PatchRemove(args)) => commands::patch_remove::run(args).await?,

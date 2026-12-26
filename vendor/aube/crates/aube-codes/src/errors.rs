@@ -24,7 +24,6 @@ pub const ERR_AUBE_LOCKFILE_CONFIG_MISMATCH: &str = "ERR_AUBE_LOCKFILE_CONFIG_MI
 pub const ERR_AUBE_MISSING_NAMED_REGISTRY: &str = "ERR_AUBE_MISSING_NAMED_REGISTRY";
 #[rustfmt::skip] pub const ERR_AUBE_LOCKFILE_MISSING_DEPENDENCY: &str = "ERR_AUBE_LOCKFILE_MISSING_DEPENDENCY";
 pub const ERR_AUBE_LOCKFILE_DEPENDENCY_CYCLE: &str = "ERR_AUBE_LOCKFILE_DEPENDENCY_CYCLE";
-#[rustfmt::skip] pub const ERR_AUBE_UNSUPPORTED_PNPM_LOCKFILE_VERSION: &str = "ERR_AUBE_UNSUPPORTED_PNPM_LOCKFILE_VERSION";
 
 // ── resolver ─────────────────────────────────────────────────────────
 pub const ERR_AUBE_NO_MATCHING_VERSION: &str = "ERR_AUBE_NO_MATCHING_VERSION";
@@ -56,6 +55,7 @@ pub const ERR_AUBE_FORBIDDEN: &str = "ERR_AUBE_FORBIDDEN";
 pub const ERR_AUBE_METADATA_DECODE: &str = "ERR_AUBE_METADATA_DECODE";
 pub const ERR_AUBE_OFFLINE: &str = "ERR_AUBE_OFFLINE";
 pub const ERR_AUBE_INVALID_PACKAGE_NAME: &str = "ERR_AUBE_INVALID_PACKAGE_NAME";
+pub const ERR_AUBE_INVALID_AUTH_SETTING: &str = "ERR_AUBE_INVALID_AUTH_SETTING";
 pub const ERR_AUBE_REGISTRY_WRITE_REJECTED: &str = "ERR_AUBE_REGISTRY_WRITE_REJECTED";
 pub const ERR_AUBE_MALICIOUS_PACKAGE: &str = "ERR_AUBE_MALICIOUS_PACKAGE";
 pub const ERR_AUBE_SIMILAR_PACKAGE_NAME: &str = "ERR_AUBE_SIMILAR_PACKAGE_NAME";
@@ -113,7 +113,9 @@ pub const ERR_AUBE_FILTER_GIT_FAILED: &str = "ERR_AUBE_FILTER_GIT_FAILED";
 pub const ERR_AUBE_MANIFEST_PARSE: &str = "ERR_AUBE_MANIFEST_PARSE";
 pub const ERR_AUBE_MANIFEST_YAML_PARSE: &str = "ERR_AUBE_MANIFEST_YAML_PARSE";
 pub const ERR_AUBE_INVALID_PACKAGE_EXTENSION: &str = "ERR_AUBE_INVALID_PACKAGE_EXTENSION";
+pub const ERR_AUBE_INVALID_OVERRIDE: &str = "ERR_AUBE_INVALID_OVERRIDE";
 pub const ERR_AUBE_PNPMFILE_NOT_FOUND: &str = "ERR_AUBE_PNPMFILE_NOT_FOUND";
+pub const ERR_AUBE_PNPMFILE_FAIL: &str = "ERR_AUBE_PNPMFILE_FAIL";
 
 // ── engine / cli ────────────────────────────────────────────────────
 pub const ERR_AUBE_UNSUPPORTED_ENGINE: &str = "ERR_AUBE_UNSUPPORTED_ENGINE";
@@ -197,7 +199,7 @@ pub const ALL: &[CodeMeta] = &[
     CodeMeta {
         name: ERR_AUBE_LOCKFILE_UNSUPPORTED_FORMAT,
         category: category::LOCKFILE,
-        description: "Lockfile filename was recognized but its format isn't supported on this aube version.",
+        description: "A pnpm lockfile that aube can't read: a `lockfileVersion` other than 9 (pnpm 8.x and earlier, or pnpm 12's v13 format), a malformed version, or a v9 header over a pre-v9 body.",
         exit_code: Some(12),
     },
     CodeMeta {
@@ -256,12 +258,6 @@ pub const ALL: &[CodeMeta] = &[
         category: category::LOCKFILE,
         description: "A bun.lock was not written: packages in it each need a nested copy of the next, without an end.",
         exit_code: Some(95),
-    },
-    CodeMeta {
-        name: ERR_AUBE_UNSUPPORTED_PNPM_LOCKFILE_VERSION,
-        category: category::LOCKFILE,
-        description: "A pnpm lockfile aube cannot read: a `lockfileVersion` older than 9 (the pnpm 8.x and earlier formats), a malformed version, or a v9 header over a pre-v9 body.",
-        exit_code: Some(93),
     },
     // Resolver
     CodeMeta {
@@ -481,6 +477,12 @@ pub const ALL: &[CodeMeta] = &[
         exit_code: Some(44),
     },
     CodeMeta {
+        name: ERR_AUBE_INVALID_AUTH_SETTING,
+        category: category::REGISTRY_NETWORK,
+        description: "A login in pnpm's `_auth` doesn't have the form that pnpm reads.",
+        exit_code: None,
+    },
+    CodeMeta {
         name: ERR_AUBE_REGISTRY_WRITE_REJECTED,
         category: category::REGISTRY_NETWORK,
         description: "Registry rejected a publish/deprecate/owner write with a non-2xx response.",
@@ -654,7 +656,7 @@ pub const ALL: &[CodeMeta] = &[
     CodeMeta {
         name: ERR_AUBE_WORKSPACE_PKG_NOT_FOUND,
         category: category::MANIFEST_WORKSPACE,
-        description: "A `workspace:` dependency named a package that is not a member of this workspace.",
+        description: "A `workspace:` dependency, or a name that a command got with `--workspace`, named a package that is not a member of this workspace.",
         exit_code: None,
     },
     CodeMeta {
@@ -670,9 +672,21 @@ pub const ALL: &[CodeMeta] = &[
         exit_code: None,
     },
     CodeMeta {
+        name: ERR_AUBE_INVALID_OVERRIDE,
+        category: category::MANIFEST_WORKSPACE,
+        description: "An override for `pkg@` named more than one package, or its value was no exact version.",
+        exit_code: None,
+    },
+    CodeMeta {
         name: ERR_AUBE_PNPMFILE_NOT_FOUND,
         category: category::MANIFEST_WORKSPACE,
         description: "A pnpmfile named by `--pnpmfile`, `--global-pnpmfile` or the `pnpmfile` / `globalPnpmfile` settings does not exist.",
+        exit_code: None,
+    },
+    CodeMeta {
+        name: ERR_AUBE_PNPMFILE_FAIL,
+        category: category::MANIFEST_WORKSPACE,
+        description: "A pnpmfile couldn't be loaded, or one of its hooks failed.",
         exit_code: None,
     },
     CodeMeta {

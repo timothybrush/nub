@@ -395,8 +395,6 @@ struct TolerantPublishTimes(#[serde(deserialize_with = "publish_times")] BTreeMa
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VersionTrustMetadata {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub approver: Option<serde_json::Value>,
     #[serde(
         default,
         rename = "_npmUser",
@@ -508,14 +506,9 @@ pub struct VersionMetadata {
     /// Deprecation message from the registry, if this version is deprecated.
     #[serde(default, deserialize_with = "non_empty_string")]
     pub deprecated: Option<String>,
-    /// npm staged-publish approval metadata. When present, the
-    /// resolver treats it as the strongest trust evidence because the
-    /// publish went through a registry-side approval flow.
-    #[serde(default)]
-    pub approver: Option<serde_json::Value>,
     /// `_npmUser` block from the packument, when present. The
-    /// trust-policy check reads `_npmUser.trustedPublisher` as the
-    /// strongest trust-evidence signal (npm's "trusted publishers"
+    /// trust-policy check reads who approved a staged publish there, and
+    /// `_npmUser.trustedPublisher` (npm's "trusted publishers"
     /// feature, OIDC-backed). Some old packuments emit `_npmUser` as
     /// a `"name <email>"` string rather than an object — that shape
     /// degrades to `None` instead of failing the whole packument.
@@ -604,8 +597,6 @@ struct VersionMetadataRaw {
     declares_install_script: bool,
     #[serde(default, deserialize_with = "non_empty_string")]
     deprecated: Option<String>,
-    #[serde(default)]
-    approver: Option<serde_json::Value>,
     #[serde(default, rename = "_npmUser", deserialize_with = "npm_user_tolerant")]
     npm_user: Option<NpmUser>,
 }
@@ -657,13 +648,20 @@ impl From<VersionMetadataRaw> for VersionMetadata {
             has_prepare_script: false,
             version_missing: false,
             deprecated: raw.deprecated,
-            approver: raw.approver,
             npm_user: raw.npm_user,
         }
     }
 }
 
 impl VersionMetadata {
+    /// Take what a lockfile records and npm's abbreviated packument leaves out from `own`,
+    /// the document that the registry has of this version alone.
+    pub(crate) fn complete(&mut self, own: Self) {
+        self.libc = own.libc;
+        self.license = own.license;
+        self.npm_only = own.npm_only;
+    }
+
     /// The `bundledDependencies` names, in the order the manifest declares
     /// them, which npm's and pnpm's lockfiles copy.
     pub fn bundled_names(&self) -> Vec<String> {
@@ -760,7 +758,6 @@ impl VersionMetadata {
             engines: manifest.engines,
             // What only a registry serves.
             dist: None,
-            approver: None,
             npm_user: None,
         }
     }
@@ -1249,6 +1246,11 @@ pub enum Error {
     #[error("offline: {0} is not available in the local cache")]
     #[diagnostic(code(ERR_AUBE_OFFLINE))]
     Offline(String),
+    /// Not asked for, since the registry kept asking for fewer requests. See
+    /// [`RegistryClient::fetch_single_version_metadata`].
+    #[error("the registry asks for fewer requests, so {0} was not asked for")]
+    #[diagnostic(code(ERR_AUBE_REGISTRY_ERROR))]
+    Busy(String),
     /// The caller passed a package name that does not match the npm
     /// name grammar. Returned eagerly (before any I/O) so a hostile
     /// packument or manifest cannot use the cache-path builder as an
@@ -1256,6 +1258,17 @@ pub enum Error {
     #[error("invalid package name: {0:?}")]
     #[diagnostic(code(ERR_AUBE_INVALID_PACKAGE_NAME))]
     InvalidName(String),
+}
+
+impl Error {
+    /// Whether the registry works and only lacks this package, or refuses it.
+    pub fn is_about_one_package(&self) -> bool {
+        match self {
+            Self::NotFound(_) | Self::Forbidden { .. } => true,
+            Self::Http(error) => error.status() == Some(reqwest::StatusCode::FORBIDDEN),
+            _ => false,
+        }
+    }
 }
 
 /// Render a [`reqwest::Error`] for display with any embedded registry
@@ -1278,6 +1291,11 @@ fn render_locator(locator: &str) -> String {
     } else {
         format!(" — {locator}")
     }
+}
+
+/// Whether a registry that answers so has too much to do right now.
+fn is_backpressure(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 429 | 502 | 503 | 504)
 }
 
 fn redact_http_error(e: &reqwest::Error) -> String {
@@ -1336,6 +1354,25 @@ impl Error {
         }
     }
 
+    /// True when the registry answered that it doesn't have what it was asked for.
+    pub fn is_not_found(&self) -> bool {
+        match self {
+            Error::NotFound(_) | Error::VersionNotFound(..) => true,
+            Error::Http(e) => e.status().is_some_and(|status| status == 404),
+            _ => false,
+        }
+    }
+
+    /// True when a registry that was asked for the document of one version may have none, so
+    /// that its packument, which can be thousands of times larger, is worth asking for.
+    /// Registries say so in many ways, a 400, a 404 and a 405 among them. One that didn't
+    /// answer, or that has too much to do, didn't say so.
+    pub fn may_lack_version_documents(&self) -> bool {
+        !matches!(self, Error::Offline(_) | Error::Busy(_))
+            && !self.is_unreachable()
+            && !self.is_throttle()
+    }
+
     /// True when the error represents an upstream backpressure
     /// signal worth feeding into [`aube_util::adaptive::AdaptiveLimit::record_throttle`].
     /// HTTP 429 / 502 / 503 / 504 and request timeouts qualify.
@@ -1349,10 +1386,7 @@ impl Error {
                 if e.is_timeout() {
                     return true;
                 }
-                matches!(
-                    e.status().map(|s| s.as_u16()),
-                    Some(429) | Some(502) | Some(503) | Some(504)
-                )
+                e.status().is_some_and(is_backpressure)
             }
             Error::RegistryWrite { status, .. } => matches!(*status, 429 | 502 | 503 | 504),
             _ => false,
@@ -1453,7 +1487,7 @@ mod tests {
                     "name":"platform-package",
                     "version":"1.0.0",
                     "dependencies":{"discarded":"1"},
-                    "approver":{"name":"release-manager"}
+                    "_npmUser":{"approver":{"name":"release-manager"}}
                 },
                 "2.0.0":{
                     "name":"platform-package",
@@ -1587,12 +1621,13 @@ mod tests {
             r#"{
                 "name":"x",
                 "version":"1.0.0",
-                "approver":{"name":"release-manager"}
+                "_npmUser":{"name":"ci","approver":{"name":"release-manager"}}
             }"#,
         );
         assert_eq!(
-            v.approver
+            v.npm_user
                 .as_ref()
+                .and_then(|user| user.approver.as_ref())
                 .and_then(|a| a.get("name"))
                 .and_then(serde_json::Value::as_str),
             Some("release-manager")
@@ -1656,7 +1691,6 @@ mod tests {
             has_prepare_script: false,
             version_missing: false,
             deprecated: None,
-            approver: None,
             npm_user: None,
         };
         let json = serde_json::to_string(&v).unwrap();

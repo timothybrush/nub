@@ -52,8 +52,8 @@ pub use identity::{
 pub use engine_context::{
     AddConvention, Allow, AllowedSources, BundledPackageExtensions, CandidatePeers,
     CheckoutSettings, CliSupportedArchitectures, EngineContext, ExtensionDialect, LockfilePlace,
-    ManifestExtensions, NamelessMembers, OverridesHome, PNPM_MANIFEST_SETTINGS, PeerHoisting,
-    PendingNode, PnpmRelease, PnpmYamlWriter, RootPathPeers, ScriptShell, TagStandIn,
+    ManifestExtensions, NamelessMembers, OverridesHome, PNPM_MANIFEST_SETTINGS, PackJson,
+    PeerHoisting, PendingNode, PnpmRelease, PnpmYamlWriter, RootPathPeers, ScriptShell, TagStandIn,
     WorkspaceMembership, WorkspaceNpmrc, engine_context, pnpm_yaml_since, set_engine_context,
     update_engine_context,
 };
@@ -68,13 +68,15 @@ pub mod pkg;
 pub mod snapshot;
 pub mod terminal;
 pub mod tree_lock;
+pub mod uptime;
 pub mod url;
 mod version_weights;
 
 pub use network::NetworkMode;
 pub use version_weights::{
     ChosenVersions, FreesOverridden, KeepsPeers, KeptProviders, LockedPeers, LockedProviders,
-    LockfileEdits, PeersFrom, RaisesLocked, VersionWeights, WholeSubtrees,
+    LockfileEdits, NarrowsPeers, PeersFrom, PeersWithoutInstall, RaisesLocked, RecordedCatalogs,
+    VersionWeights, WholeSubtrees,
 };
 
 use serde::{Deserialize, Deserializer};

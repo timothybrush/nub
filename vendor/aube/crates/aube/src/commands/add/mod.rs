@@ -3,11 +3,11 @@ mod filtered;
 mod global;
 mod manifest;
 mod request;
-mod rollback;
+mod settled;
 mod spec;
 mod supply_chain;
 
-use super::install;
+use super::{install, rollback};
 use crate::diagnostic::IntoDiagnostic;
 use build_flags::{
     apply_allow_build_flags, apply_deny_build_flags, parse_allow_build_value,
@@ -15,6 +15,7 @@ use build_flags::{
 };
 use manifest::{AddManifestOptions, ProjectPicks, flag_pair, update_manifest_for_add};
 use miette::{Context, miette};
+pub(crate) use settled::save_settled_ranges;
 
 /// Options for embedders that need npm-style `install(dir, { add })`
 /// semantics without routing through clap or process-global cwd state.
@@ -190,6 +191,7 @@ pub(crate) async fn add_to_project_with_overrides(
                     },
                     save_catalog: None,
                     workspace_protocol_override: None,
+                    from_workspace: false,
                     setting_overrides: setting_overrides.clone(),
                     convention: aube_util::engine_context().add_convention,
                 };
@@ -223,6 +225,7 @@ pub(crate) async fn add_to_project_with_overrides(
             install_options.set_ignore_scripts(options.ignore_scripts.then_some(true));
             install_options.run_dev_preinstall = true;
             install_options.script_command = "add";
+            install_options.peer_check = install::PeerCheck::Since12;
             install_options.force = options.force;
             install_options.dep_selection = options.dep_selection;
             install_options.osv_transitive_check = options.osv_transitive_check && !options.offline;
@@ -480,6 +483,13 @@ pub struct AddArgs {
     /// Same as `--save-prefix=~`.
     #[usage(long, overrides = "--save-prefix")]
     pub tilde: bool,
+    /// Add only packages of the workspace.
+    ///
+    /// Each one is linked and saved as `workspace:*`, or with the operator
+    /// of the range given for it. A name that no project of the workspace
+    /// has is an error.
+    #[usage(long, conflicts = "--global")]
+    pub workspace: bool,
     /// Add to the workspace root package.
     ///
     /// Applies regardless of the current working directory: walks up
@@ -487,7 +497,7 @@ pub struct AddArgs {
     /// or a `package.json` with a `workspaces` field and runs the add
     /// against that directory.
     #[usage(short = 'w', long, conflicts = "--global")]
-    pub workspace: bool,
+    pub workspace_root: bool,
     /// Allow adding dependencies directly to the workspace root.
     ///
     /// By default aube refuses to add dependencies to the root
@@ -524,7 +534,7 @@ pub async fn run(
     args.network.install_overrides();
     args.lockfile.install_overrides();
     args.virtual_store.install_overrides();
-    if !filter.is_empty() && !args.global && !args.workspace {
+    if !filter.is_empty() && !args.global && !args.workspace_root {
         return filtered::run(args, &filter).await;
     }
 
@@ -545,6 +555,7 @@ pub async fn run(
         save_workspace_protocol,
         no_save_workspace_protocol,
         workspace,
+        workspace_root,
         global_pnpmfile,
         ignore_pnpmfile,
         pnpmfile,
@@ -639,15 +650,15 @@ pub async fn run(
         .await;
     }
 
-    // `--workspace` / `-w`: redirect the add at the workspace root
+    // `--workspace-root` / `-w`: redirect the add at the workspace root
     // (directory containing `aube-workspace.yaml` / `pnpm-workspace.yaml`)
     // before anything reads `dirs::cwd()`. We chdir into it so the
     // downstream install pipeline treats the root as the project.
-    if workspace {
+    if workspace_root {
         let start = std::env::current_dir()
             .into_diagnostic()
             .wrap_err("failed to read current dir")?;
-        let root = super::find_workspace_root(&start).wrap_err("--workspace")?;
+        let root = super::find_workspace_root(&start).wrap_err("--workspace-root")?;
         if root != start {
             std::env::set_current_dir(&root)
                 .into_diagnostic()
@@ -661,7 +672,7 @@ pub async fn run(
     // can bootstrap a project with a single command. Match that: if no
     // ancestor has a package.json (within the home boundary), write a
     // minimal `{}` in cwd before resolving the project root. The
-    // `--global`/`-g` path returned earlier; `--workspace` already
+    // `--global`/`-g` path returned earlier; `--workspace-root` already
     // redirected to a known root above.
     let initial_cwd = crate::dirs::cwd()?;
     if crate::dirs::find_project_root(&initial_cwd).is_none() {
@@ -675,11 +686,11 @@ pub async fn run(
     // Matches pnpm: deps added here are shared by every workspace
     // package and usually reflect a mistake. `-W` /
     // `--ignore-workspace-root-check` bypasses the check, and `-w` /
-    // `--workspace` implies the bypass since the user explicitly
+    // `--workspace-root` implies the bypass since the user explicitly
     // targeted the root. pnpm goes by how many patterns the workspace
     // declares, whatever they match: with a single one, `.` or
     // `packages/*`, it adds.
-    if !ignore_workspace_root_check && !workspace {
+    if !ignore_workspace_root_check && !workspace_root {
         // `WorkspaceConfig::load` already returns an empty `packages`
         // list when no yaml exists, so propagating errors here only
         // surfaces genuine yaml problems (permission denied, malformed
@@ -749,6 +760,7 @@ pub async fn run(
                 save_workspace_protocol,
                 no_save_workspace_protocol,
             ),
+            from_workspace: workspace,
             setting_overrides: Vec::new(),
             convention: aube_util::engine_context().add_convention,
         };
@@ -791,6 +803,7 @@ pub async fn run(
         install_opts.set_ignore_scripts(ignore_scripts);
         install_opts.run_dev_preinstall = true;
         install_opts.script_command = "add";
+        install_opts.peer_check = install::PeerCheck::Since12;
         apply_add_lifecycle(&mut install_opts, std::slice::from_ref(&cwd))?;
         install_opts.osv_transitive_check = true;
         // `--lockfile-only`: the resolver still runs and the lockfile +
@@ -815,20 +828,15 @@ pub async fn run(
     // fallout. With no pipeline error, surface the first restore
     // failure (subsequent ones are usually variants of the same
     // filesystem problem).
-    if no_save || pipeline_result.is_err() {
-        let restored = snapshot.restore();
-        if pipeline_result.is_err() {
-            rollback::warn_restore_failures(&restored.errors);
-            if restored.changed && restored.errors.is_empty() {
-                eprintln!("Install failed; restored package.json and lockfile");
-            }
-        } else if restored.errors.is_empty() {
-            eprintln!("Restored package.json and lockfile (--no-save)");
-        }
+    if pipeline_result.is_err() {
+        snapshot.restore_after_failure();
         pipeline_result?;
+    } else if no_save {
+        let restored = snapshot.restore();
         if let Some(first) = restored.errors.into_iter().next() {
             return Err(first);
         }
+        eprintln!("Restored package.json and lockfile (--no-save)");
     }
     ignored_builds.map_or(Ok(()), Err)
 }

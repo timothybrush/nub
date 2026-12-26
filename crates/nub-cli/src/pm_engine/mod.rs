@@ -51,6 +51,7 @@
 //! branding in the document body — info_family module doc) — which error
 //! with honest per-verb messages in their family dispatchers.
 
+pub(crate) mod builds_move;
 mod bun_config;
 mod compat_db;
 pub mod config_scope;
@@ -96,7 +97,7 @@ use aube_util::overrides::OverrideSelection;
 use aube_util::pkg::{MemberPick, PlainRanges};
 use aube_util::{
     AddConvention, Allow, AllowedSources, CheckoutSettings, LockfilePlace, NamelessMembers,
-    PeerHoisting, TagStandIn, WorkspaceMembership,
+    PackJson, PeerHoisting, TagStandIn, WorkspaceMembership,
 };
 
 /// Serializes tests that touch the process-global engine state — the
@@ -613,14 +614,17 @@ pub(crate) fn run_node_gyp_bootstrap(args: &[String]) -> Result<i32> {
     // `cache_namespace`) rather than aube's. This re-entry runs as a fresh
     // child process spawned by the engine's lazy shim (`AUBE_NODE_GYP_EXE
     // __node-gyp-bootstrap <dir>`, where `current_exe()` is nub) before any other
-    // preflight, so the namespace registration has to happen here.
+    // preflight, so the namespace registration has to happen here. Whose rules hold goes by
+    // the working directory, which is the built package's folder or wherever a script went.
+    let project = std::path::Path::new(project_dir);
+    std::env::set_current_dir(project)
+        .with_context(|| format!("could not enter {}", project.display()))?;
     engine_brand_preflight();
     // The embed facade's bootstrap entry resolves/bootstraps the cached
     // node-gyp and returns its executable, which is printed on stdout for the
     // shim to exec. Drive it on a fresh runtime; route any failure through the
     // brand rewrite like every other engine report.
     let rt = build_runtime()?;
-    let project = std::path::Path::new(project_dir);
     match rt.block_on(aube::embed::bootstrap_node_gyp(project)) {
         Ok(binary) => {
             // node-gyp runs next, under the project's Node, so put that Node's
@@ -1045,6 +1049,12 @@ fn engine_session_inner(
     } else {
         engine_brand_preflight();
     }
+    aube_registry::config::check_saved_logins().map_err(|why| {
+        present::carry(miette::miette!(
+            code = aube_codes::errors::ERR_AUBE_INVALID_AUTH_SETTING,
+            "{why}"
+        ))
+    })?;
     let cwd = std::env::current_dir()?;
     let root = install_root(&cwd).unwrap_or_else(|| cwd.clone());
     let detached = matches!(target, SessionTarget::Global | SessionTarget::Scratch);
@@ -1738,6 +1748,13 @@ fn apply_config_scope_as(
         c.overrides_home = overrides_home;
         c.database_extends_first = matches!(role, Role::Pnpm | Role::Yarn);
         c.manifest_extensions = extensions;
+        c.npm_ci_adds_optionals = role == Role::Npm && pins_npm_since(root, NPM_11_6_2);
+        c.pack_json = match role {
+            Role::Pnpm | Role::Nub => PackJson::OneOrList,
+            Role::Npm if pins_npm_since(root, NPM_12) => PackJson::ByName,
+            // Yarn prints events and Bun has no `--json`, so a script there expects npm's.
+            Role::Npm | Role::Yarn | Role::Bun => PackJson::List,
+        };
         c.root_path_peers = match role {
             Role::Pnpm => c.pnpm_root_path_peers(),
             _ => Default::default(),
@@ -1757,8 +1774,15 @@ fn apply_config_scope_as(
     let (effective, ignored) = if role == Role::Bun {
         config_scope::scope_bun_overrides(&manifest, bun_scopes_overrides(root))
     } else {
-        let tagged = config_scope::gather_tagged_overrides(&manifest);
-        config_scope::scope_overrides(role, major, minor, &tagged)
+        let mut tagged = config_scope::gather_tagged_overrides(&manifest);
+        let mut entries = Vec::new();
+        if role == Role::Yarn {
+            let is_berry = aube_lockfile::yarn::is_berry_path(&root.join("yarn.lock"));
+            entries = config_scope::drop_what_yarn_ignores(&mut tagged, is_berry);
+        }
+        let (effective, fields) = config_scope::scope_overrides(role, major, minor, &tagged);
+        entries.extend(fields);
+        (effective, entries)
     };
     // Scope packageExtensions the same way: the top-level home is nub's neutral
     // surface, honored only under nub identity and dropped under a compat role
@@ -2097,6 +2121,20 @@ fn pnpm_yaml_writer(major: Option<u64>, version: Option<&str>) -> aube_util::Pnp
     }
 }
 
+/// Whether the pnpm of the project at `root` makes the checksums in its lockfile as
+/// pnpm 9 and older do. A pin that admits those and a later one, or no pin, leaves it to
+/// the lockfile.
+fn has_pnpm_9_checksums(declared: Option<&aube_semver::Range>, root: &Path) -> bool {
+    let admits = |range| {
+        let range = aube_semver::Range::parse(range).expect("a valid range");
+        declared.is_none_or(|declared| declared.intersects(&range))
+    };
+    match (admits("<10.0.0-0"), admits(">=10.0.0-0")) {
+        (older, later) if older != later => older,
+        _ => aube_lockfile::pnpm::has_pnpm_9_checksums(&root.join("pnpm-lock.yaml")),
+    }
+}
+
 /// How the exact pnpm pin `version` selects among overlapping overrides, or
 /// `None` for a range, which pins no one release.
 fn override_selections_of(version: &str) -> Option<&'static [OverrideSelection]> {
@@ -2118,6 +2156,18 @@ fn bun_scopes_overrides(dir: &Path) -> bool {
 /// npm 12 and later, which patch packages and read `packageExtensions`.
 const NPM_12: &str = ">=12.0.0-0";
 
+/// npm 11.6.2 and later, which look for optional packages that the lockfile lacks.
+const NPM_11_6_2: &str = ">=11.6.2-0";
+
+/// Whether the project at `dir` declares an npm of the range `since`, whichever release of
+/// that it is. An older one can be in use where it declares none.
+fn pins_npm_since(dir: &Path, since: &str) -> bool {
+    let since = aube_semver::Range::parse(since).expect("a valid range");
+    nub_core::pm::resolve::declared_pm_version(dir, "npm")
+        .and_then(|version| aube_semver::Range::parse(&version))
+        .is_some_and(|declared| since.covers(&declared))
+}
+
 fn is_npm_12(version: &str) -> bool {
     aube_semver::satisfies(version, NPM_12)
 }
@@ -2126,11 +2176,7 @@ fn is_npm_12(version: &str) -> bool {
 /// them. npm 12 stopped taking anything from git or a URL. A range that an older npm is
 /// in keeps the older rule.
 fn npm_source_defaults(dir: &Path) -> AllowedSources {
-    let from_12 = aube_semver::Range::parse(NPM_12).expect("a valid range");
-    let is_12 = nub_core::pm::resolve::declared_pm_version(dir, "npm")
-        .and_then(|version| aube_semver::Range::parse(&version))
-        .is_some_and(|declared| from_12.covers(&declared));
-    if is_12 {
+    if pins_npm_since(dir, NPM_12) {
         AllowedSources {
             git: Allow::None,
             remote: Allow::None,
@@ -2818,14 +2864,28 @@ fn npmrc_home_rule(surface: &ConfigSurface) -> NpmrcHome {
     }
 }
 
+/// Set by `--ignore-workspace`, for the whole process.
+static IGNORES_WORKSPACE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn ignore_workspace() {
+    IGNORES_WORKSPACE.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn ignores_workspace() -> bool {
+    IGNORES_WORKSPACE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Which folders below a workspace the package manager of `surface` counts as its
 /// projects. Read from single directories: [`nub_core::pm::resolve`] asks
 /// [`install_root`] where to look for a declaration.
 fn workspace_rule(surface: &ConfigSurface, cwd: &Path) -> WorkspaceRule {
-    use WorkspaceMembership::{EveryProject, ListedByAny, ListedByNearest, ListedInTurn};
+    use WorkspaceMembership::{
+        EveryProject, ListedByAny, ListedByNearest, ListedInTurn, NoProject,
+    };
     let is_yarn_1 = matches!(surface, ConfigSurface::NonPnpmCompat { role: "yarn", dir }
         if yarn_surface_is_classic(dir));
     let membership = match surface {
+        _ if ignores_workspace() => NoProject,
         ConfigSurface::NonPnpmCompat { role: "bun", .. } => ListedByNearest,
         _ if is_yarn_1 => ListedByNearest,
         ConfigSurface::NonPnpmCompat { role: "yarn", .. } => ListedInTurn,
@@ -3113,12 +3173,6 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
     // neutral npm config env (`npm_config_*`) or Nub-owned env where the
     // embedder profile defines one. This preserves the public brand boundary
     // while keeping aube's standalone surface intact.
-    //
-    // Resolver primer cache (RESOLVED by the brand-boundary-env migration): the
-    // primer now derives its cache dir from the embedder's `cache_namespace`, so
-    // under nub it lands at `…/nub/pm/primer` (not aube's name), and its env
-    // override is read via `config_env("CACHE_DIR")` → `NUB_CACHE_DIR` under nub
-    // (the branded `AUBE_CACHE_DIR` is never read under nub).
     identity::register();
     // Config surface follows role (two-mode model, the maintainer 2026-06-10): under
     // NUB identity the pnpm surface is OFF — `pnpm-workspace.yaml` unread and
@@ -3234,8 +3288,6 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         }
         _ => false,
     };
-    let takes_deprecated_latest =
-        bun_predates_1_4_4 || pnpm_10_or_older || pnpm_predates((11, 28, 0));
     // Nub limits the age by default, so by pnpm's rule a project that set nothing
     // would get a prerelease of a major that came out today.
     let tag_stand_in = match &surface {
@@ -3248,6 +3300,9 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         ConfigSurface::PnpmOrFresh => TagStandIn::Pnpm,
     };
     let declared_pnpm = pnpm_version.as_deref().and_then(aube_semver::Range::parse);
+    let pnpm_9_checksums = read_branded_pnpm_config
+        && (root.as_deref().or(cwd.as_deref()))
+            .is_some_and(|root| has_pnpm_9_checksums(declared_pnpm.as_ref(), root));
     // pnpm 9 turned `linkWorkspacePackages` off by default.
     let from_9 = aube_semver::Range::parse(">=9.0.0-0").expect("a valid range");
     let reaches_9 = (declared_pnpm.as_ref()).is_none_or(|pin| pin.intersects(&from_9));
@@ -3358,12 +3413,13 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         c.peer_hoisting = peer_hoisting;
         c.weighs_versions = matches!(&surface, ConfigSurface::PnpmOrFresh);
         c.checkout_settings = checkout_settings;
-        c.takes_deprecated_latest = takes_deprecated_latest;
         c.tag_stand_in = tag_stand_in;
         c.records_ssh_git_remote = !pnpm_12_or_newer;
         c.pins_github_tag_ids =
             matches!(&surface, ConfigSurface::NonPnpmCompat { role: "bun", .. });
         c.declared_pnpm = declared_pnpm;
+        c.takes_deprecated_latest = bun_predates_1_4_4 || !c.pnpm_passes_deprecated();
+        c.pnpm_9_checksums = pnpm_9_checksums;
         c.ignored_pnpmfile_keeps_checksum = !pnpm_10_or_older;
         c.patches_record_path = !pnpm_v11_incumbent;
         c.global_pnpmfile_duplicate_hashed = !pnpm_10_or_older;
@@ -3998,8 +4054,8 @@ fn yarnrc_node_linker(root: &Path) -> Option<String> {
 ///   `resolved_cache_dir`, embedder defaults included. (Both halves of this
 ///   bullet used to say otherwise: an `.npmrc`-only presence gate in front of
 ///   the accessor made every other source inert until it was dropped by the
-///   v1.35.0 engine sync (#621), and the host-branded `NUB_CACHE_DIR` reached
-///   only the resolver primer until #654. `nub_setting_defaults` is pinned by
+///   v1.35.0 engine sync (#621), and the host-branded `NUB_CACHE_DIR` did not
+///   reach the PM cache until #654. `nub_setting_defaults` is pinned by
 ///   `pm_env_matrix::cache_dir_env_moves_the_pm_cache`.) The handful of
 ///   non-settings consumers that deliberately stay on the platform default
 ///   regardless — the OSV advisory mirror, the bootstrapped node-gyp, git

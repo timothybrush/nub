@@ -478,7 +478,7 @@ impl Alignment {
         }
         named.extend(named_by_lockfile(root, &graph));
         if converts {
-            aube::commands::install::refuse_to_convert(root, &graph, source_kind(from))
+            aube::commands::install::prepare_to_convert(root, &mut graph, source_kind(from))
                 .map_err(carry)?;
             refuse_unconvertible(root, target, &graph)?;
             // The registries that are left are the ones of a scope, which `target` reads.
@@ -489,6 +489,11 @@ impl Alignment {
             alignment.source = Some(graph);
         }
         Ok(alignment)
+    }
+
+    /// The lockfile that gets converted, if there is one.
+    pub(crate) fn source(&self) -> Option<&LockfileGraph> {
+        self.source.as_ref()
     }
 
     /// Every package that the lockfiles have which go on as they are, if each can be read.
@@ -692,7 +697,8 @@ fn align(
 /// name it is installed under, which pnpm would look up in the registry. A project of
 /// Nub's own can't name one of the registries, so its lockfile needs the addresses.
 /// Only pnpm goes by the directory that a project is published from, and by the pnpm that
-/// its lockfile pins. And a patch that the switch leaves out can't stay in the lockfile.
+/// its lockfile pins. A patch that the switch leaves out can't stay in the lockfile. And
+/// pnpm 9 makes the checksums in another way than pnpm 10 and later, and Nub.
 fn adapt_renamed(dir: &Path, adapts: &Adapts) -> Result<Vec<&'static str>> {
     let Adapts { root, target, .. } = *adapts;
     let (path, kind) = (dir.join(lockfile_name(target)), target_kind(target));
@@ -709,6 +715,9 @@ fn adapt_renamed(dir: &Path, adapts: &Adapts) -> Result<Vec<&'static str>> {
     }
     if (adapts.patches).is_some_and(|patches| patches.leave_unused_out_of(&mut graph)) {
         changed.push("patches");
+    }
+    if aube::commands::install::adapt_checksums(&mut graph, root).map_err(carry)? {
+        changed.push("checksums");
     }
     let recorded = (graph.overrides.clone(), graph.importers.clone());
     aube::commands::install::record_overrides(&mut graph, kind, root, dir).map_err(carry)?;

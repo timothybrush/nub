@@ -51,7 +51,7 @@
 //! directory without recomputing the tree.
 
 use crate::pool::with_link_pool;
-use crate::{Error, HoistingLimits, LinkStats, Linker, apply_multi_file_patch};
+use crate::{Error, HoistingLimits, LinkStats, Linker};
 use aube_lockfile::{DirectDep, LocalSource, LockedPackage, LockfileGraph};
 use aube_store::PackageIndex;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -785,9 +785,9 @@ pub(crate) fn plan_workspace(
             };
             // A `link:` workspace sibling stays in the requiring member's
             // own `node_modules` (its target owns its deps; Node resolves
-            // through the live symlink), matching pnpm's hoistWorkspacePackages
-            // layout — do NOT hoist it to the shared root. A registry dep gets
-            // `floor = root` so it hoists workspace-wide.
+            // through the live symlink), matching pnpm's layout — do NOT hoist
+            // it to the shared root. A registry dep gets `floor = root` so it
+            // hoists workspace-wide.
             let floor =
                 if !*reachable || matches!(pkg.local_source.as_ref(), Some(LocalSource::Link(_))) {
                     *importer_idx
@@ -1102,9 +1102,10 @@ fn materialize_hoisted_node(
         // directory in one pass, then link each file.
         let mut parents: BTreeSet<PathBuf> = BTreeSet::new();
         parents.insert(pkg_dir.clone());
+        let files_dir = aube_util::path::dir_for_files(&pkg_dir, index.keys());
         for rel_path in index.keys() {
             crate::validate_index_key(rel_path)?;
-            let target = pkg_dir.join(rel_path);
+            let target = files_dir.join(rel_path);
             if let Some(parent) = target.parent() {
                 parents.insert(parent.to_path_buf());
             }
@@ -1124,7 +1125,7 @@ fn materialize_hoisted_node(
         for (rel_path, stored) in index {
             // Key already validated in the parent-collection loop above;
             // the index is immutable between the two.
-            let target = pkg_dir.join(rel_path);
+            let target = files_dir.join(rel_path);
             if let Err(e) = linker.link_file_fresh(stored, rel_path, &target, pkg_dir_fd.as_ref()) {
                 if let Error::MissingStoreFile { .. } = &e {
                     crate::invalidate_stale_index_for_package(
@@ -1144,8 +1145,9 @@ fn materialize_hoisted_node(
         }
     }
 
-    if let Some((patch_key, patch_text)) = pkg.lookup_patch(&linker.patches) {
-        apply_multi_file_patch(&pkg_dir, patch_text).map_err(|msg| Error::Patch(patch_key, msg))?;
+    if let Some((package, patch)) = pkg.lookup_patch(&linker.patches) {
+        let applied = patch.apply(&pkg_dir, &package);
+        applied.map_err(|e| Error::Patch(package, e))?;
     }
 
     // Same seam as the isolated linker: after the last step that can
@@ -1561,8 +1563,8 @@ mod tests {
     fn workspace_link_sibling_stays_member_local() {
         // A `link:` workspace sibling must NOT hoist to the shared root: it
         // is symlinked into the requiring member's own `node_modules` (its
-        // target owns its deps), matching pnpm's hoistWorkspacePackages
-        // layout. A registry dep of the same member still hoists to root.
+        // target owns its deps), matching pnpm's layout. A registry dep of
+        // the same member still hoists to root.
         // Regression guard: an earlier revision hoisted `link:` siblings to
         // the workspace root, emptying the member's `node_modules` and
         // diverging from pnpm (issue #484 super-calendar: @super-calendar/*

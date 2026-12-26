@@ -25,16 +25,18 @@ pub use aube_util::overrides as override_rule;
 mod package_ext;
 mod peer_context;
 pub mod platform;
-mod primer;
+mod popular_names;
 mod recorded_extensions;
 mod resolve;
 mod semver_util;
 mod trust;
 mod types;
+mod unfetched;
 mod workspace_spec;
 
 pub use allowed_sources::{SourceNotAllowedDetails, refuse_locked_sources, refuse_new_source};
-pub use asked::{AtNpmCi, Unasked, unasked_dependency};
+pub use asked::{AtNpmCi, MissingOptional, Unasked, missing_optionals, unasked_dependency};
+pub use conversion::read_locked_source;
 pub use direct_dep_info::{AgeGatedUpdate, DirectDepInfo};
 pub use error::{
     AgeGateDetails, CatalogDetails, Error, ExoticSubdepDetails, NoMatchDetails,
@@ -64,11 +66,9 @@ pub use peer_context::{
     remove_auto_installed_peers, repair_lockfile_peers, resolve_lockfile_peers,
 };
 pub use platform::{OptionalFilter, SupportedArchitectures, is_supported};
-pub use primer::{
-    PruneStats as PrimerPruneStats, popular_package_names, popular_package_names_are_ranked,
-    prune_cache as prune_primer_cache,
-};
+pub use popular_names::popular_package_names;
 pub use recorded_extensions::RecordedExtensions;
+pub use resolve::set_manifest_fields;
 pub use semver_util::{
     AgeGateCause, PickResult, is_newer, peer_version_range, pick_direct_version,
     pick_version_for_add,
@@ -84,6 +84,7 @@ pub use types::{
     PackageExtension, Pick, Picks, ReadPackageHook, ResolutionMode, ResolvedPackage,
     UndatedVersions,
 };
+pub use unfetched::{AddedLater, Unfetched, UnfetchedOptionals, leave_out_unfetched};
 
 pub const YARN_EXEC_WRAPPER: &str = r#"
 const env = JSON.parse(process.env.AUBE_YARN_EXEC_ENV);
@@ -125,7 +126,7 @@ use aube_lockfile::DepType;
 use aube_registry::client::RegistryClient;
 use aube_registry::{NamedRegistry, Packument, RegistryPackage};
 use aube_util::named_registry::split_registry_version;
-use aube_util::overrides::{Blocks, OverrideMap};
+use aube_util::overrides::{Blocks, OverrideMap, Section};
 use aube_util::{PeerHoisting, RootPathPeers};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -244,7 +245,7 @@ pub struct Resolver {
     preferred_versions: BTreeMap<String, Vec<String>>,
     /// Whether a lockfile that only its versions are read from has registries in its keys.
     registries_in_keys: bool,
-    /// See [`Resolver::with_recorded_peers`].
+    /// See [`Resolver::with_recorded_lockfile`].
     recorded_lockfile: Option<Arc<aube_lockfile::LockfileGraph>>,
     /// See [`Resolver::with_kept_versions`].
     kept_versions: BTreeMap<String, Vec<String>>,
@@ -340,6 +341,9 @@ pub struct Resolver {
     /// Every project has a lockfile of its own (`sharedWorkspaceLockfile: false`), so each
     /// finds its peers in that alone, and one that locked other versions keeps them.
     lockfile_per_project: bool,
+    unfetched_optionals: UnfetchedOptionals,
+    /// See [`Resolver::with_overridden_projects`].
+    overrides_projects: bool,
     /// pnpm's `registry-supports-time-field`. When true, the resolver
     /// trusts the abbreviated (corgi) packument to carry the `time:`
     /// map and keeps using the cheap `fetch_packument_cached` path
@@ -353,12 +357,6 @@ pub struct Resolver {
     registry_supports_time_field: bool,
     /// See [`Resolver::with_full_metadata`].
     full_metadata: bool,
-    /// Use the bundled metadata primer even when the configured
-    /// registry is not npmjs.org. Intended for npm-compatible mirrors
-    /// and controlled benchmarks; tarball URLs are rewritten to the
-    /// active registry before cache seeding so installs still fetch
-    /// package bytes from the configured source.
-    force_metadata_primer: bool,
     pub(crate) packument_network_concurrency: Option<usize>,
 }
 
@@ -447,6 +445,14 @@ impl ResolveTask {
     /// through this accessor so alias handling stays localized.
     fn registry_name(&self) -> &str {
         self.real_name.as_deref().unwrap_or(&self.name)
+    }
+
+    /// The section that declares it.
+    fn section(&self) -> Section {
+        match self.auto_peer {
+            true => Section::Peer,
+            false => self.dep_type.into(),
+        }
     }
 
     /// The package that a registry is asked for.
@@ -587,7 +593,13 @@ mod alias_tests;
 mod remote_tarball_tests;
 
 #[cfg(test)]
+mod npm_peer_tests;
+
+#[cfg(test)]
 mod optional_peer_tests;
+
+#[cfg(test)]
+mod project_peer_tests;
 
 #[cfg(test)]
 mod root_path_tests;

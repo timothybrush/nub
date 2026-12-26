@@ -10,8 +10,8 @@
 
 use crate::diagnostic::IntoDiagnostic;
 use aube_lockfile::patch_groups::{PatchNames, resolve_patched_by_version};
+use aube_lockfile::pnpm::RecordedHash;
 use miette::{Context, Result, miette};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -36,22 +36,17 @@ pub struct ResolvedPatch {
     pub content: String,
     /// sha512 of the file as it is, which is what npm records.
     pub integrity: String,
+    /// See [`aube_util::EngineContext::is_patch_lenient`].
+    pub is_lenient: bool,
 }
 
 impl ResolvedPatch {
-    /// sha256 hex digest of the patch content, computed exactly the way
-    /// pnpm computes the `patchedDependencies` lockfile value
-    /// (`createHexHashFromFile`): the file is decoded as UTF-8 (lossy —
-    /// done at read time) and CRLF is normalized to LF before hashing,
-    /// so a patch authored on Windows hashes the same as on POSIX.
-    /// Folded into the graph hash (so a patched node lives at a distinct
-    /// virtual-store path) and written as the lockfile patch value, so
-    /// it must agree with pnpm byte-for-byte for `--frozen-lockfile`.
-    pub fn content_hash(&self) -> String {
-        let normalized = self.content.replace("\r\n", "\n");
-        let mut h = Sha256::new();
-        h.update(normalized.as_bytes());
-        hex::encode(h.finalize())
+    pub fn to_linker(&self) -> aube_linker::Patch {
+        aube_linker::Patch {
+            text: self.content.clone(),
+            file: self.rel.clone(),
+            is_lenient: self.is_lenient,
+        }
     }
 }
 
@@ -125,7 +120,7 @@ fn validate_pnpm_patch_key(key: &str) -> Result<()> {
 /// Build the two shapes the linker + GVS-prewarm materializer want,
 /// keyed by the CONCRETE resolved `name@version` those stages apply
 /// patches by: a `(name@version, content)` content map and a
-/// `(name@version, content_hash)` fold map. The declared keys may be
+/// `(name@version, fingerprint)` fold map. The declared keys may be
 /// exact (`ms@2.1.3`), a range (`ms@>=2`), a wildcard (`ms@*`), a bare
 /// name (`ms`), or a source identity (`pkg@github:owner/repo#sha`, which
 /// matches through the exact branch because that string is what the
@@ -221,8 +216,11 @@ fn resolve_patches_against_graph(
     let mut patches = aube_linker::Patches::new();
     let mut hashes = BTreeMap::new();
     for (spec, patch) in by_version {
-        hashes.insert(spec.clone(), patch.content_hash());
-        patches.insert(spec, patch.content);
+        let patch = patch.to_linker();
+        // Folded into the graph hash, so a patched package lives at its own path in the
+        // shared store.
+        hashes.insert(spec.clone(), patch.fingerprint());
+        patches.insert(spec, patch);
     }
     Ok((patches, hashes))
 }
@@ -303,6 +301,14 @@ fn resolve_patch_entries(
     entries: BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, ResolvedPatch>> {
     let mut out = BTreeMap::new();
+    if entries.is_empty() {
+        return Ok(out);
+    }
+    let ignores_failures = patch_setting(
+        cwd,
+        |yaml| yaml.ignore_patch_failures,
+        |manifest| manifest.ignore_patch_failures(),
+    );
     for (key, rel) in entries {
         validate_patch_key(&key)?;
         // Refuse absolute paths and `..` traversal in the manifest-
@@ -329,6 +335,10 @@ fn resolve_patch_entries(
             )
         })?;
         let content = String::from_utf8_lossy(&raw).into_owned();
+        // The first character of the name can be the `@` of a scope.
+        let names_version = key.get(1..).is_some_and(|rest| rest.contains('@'));
+        let is_lenient =
+            aube_util::engine_context().is_patch_lenient(names_version, ignores_failures);
         out.insert(
             key.clone(),
             ResolvedPatch {
@@ -337,6 +347,7 @@ fn resolve_patch_entries(
                 rel,
                 content,
                 integrity: aube_store::sha512_integrity(&raw),
+                is_lenient,
             },
         );
     }
@@ -408,7 +419,7 @@ pub fn upsert_patched_dependency(cwd: &Path, key: &str, rel_patch_path: &str) ->
 }
 
 /// The manifest/workspace-declared patch config — `(selector → rel
-/// path, selector → sha256 hex of the patch file's current contents)`
+/// path, selector → hash of the patch file's current contents)`
 /// — for install's lockfile drift check
 /// ([`aube_lockfile::LockfileGraph::check_patched_dependencies_drift`]).
 /// Deliberately excludes lockfile-carried entries: drift compares the
@@ -416,19 +427,22 @@ pub fn upsert_patched_dependency(cwd: &Path, key: &str, rel_patch_path: &str) ->
 /// Errors on a declared-but-missing patch file, same as the linker.
 pub fn effective_patch_config(
     cwd: &Path,
-) -> Result<(BTreeMap<String, String>, BTreeMap<String, String>)> {
+) -> Result<(BTreeMap<String, String>, BTreeMap<String, RecordedHash>)> {
     let resolved = load_patches_with_lockfile_entries(cwd, &BTreeMap::new())?;
     Ok(paths_and_hashes(&resolved))
 }
 
 fn paths_and_hashes(
     resolved: &BTreeMap<String, ResolvedPatch>,
-) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
+) -> (BTreeMap<String, String>, BTreeMap<String, RecordedHash>) {
     let mut paths = BTreeMap::new();
     let mut hashes = BTreeMap::new();
     for patch in resolved.values() {
         paths.insert(patch.key.clone(), patch.rel.clone());
-        hashes.insert(patch.key.clone(), patch.content_hash());
+        hashes.insert(
+            patch.key.clone(),
+            aube_lockfile::pnpm::patch_hash(&patch.content),
+        );
     }
     (paths, hashes)
 }
@@ -526,6 +540,16 @@ fn npm_records_drift(
     Ok(aube_lockfile::DriftStatus::Fresh)
 }
 
+/// The hashes of [`effective_patch_config`] as the project's pnpm writes them.
+pub(crate) fn written_patch_hashes(
+    hashes: BTreeMap<String, RecordedHash>,
+) -> BTreeMap<String, String> {
+    hashes
+        .into_iter()
+        .map(|(key, hash)| (key, hash.written().to_string()))
+        .collect()
+}
+
 /// Record the project's patch configuration on a freshly resolved
 /// graph so the lockfile writers emit it the way the owning package
 /// manager does: pnpm 10's `patchedDependencies: { hash, path }` block
@@ -536,9 +560,8 @@ fn npm_records_drift(
 /// `aube.patchedDependencies`, then workspace yaml — *replaces*
 /// whatever the graph carried: it is the user's intent, and keeping
 /// stale lockfile-carried entries would resurrect patches the user
-/// just `patch-remove`d. The hash is the sha256 hex of the patch file
-/// contents — exactly what pnpm computes and verifies on a frozen
-/// install. `kind` is the format the graph is written in.
+/// just `patch-remove`d. The hash is the one the project's pnpm computes
+/// and verifies on a frozen install. `kind` is the format the graph is written in.
 pub fn record_patches_on_graph(
     cwd: &Path,
     graph: &mut aube_lockfile::LockfileGraph,
@@ -563,7 +586,7 @@ pub fn record_patches_on_graph(
         }
     }
     graph.patched_dependencies = paths;
-    graph.patched_dependency_hashes = hashes;
+    graph.patched_dependency_hashes = written_patch_hashes(hashes);
     record_npm_patches(&resolved, graph, kind)
 }
 
@@ -604,7 +627,7 @@ pub(crate) fn complete_recorded_patches(
     let npms = is_from_npm_12.then(|| npm_records_drift(&resolved, graph));
     if let Some(Ok(aube_lockfile::DriftStatus::Fresh)) = npms {
         graph.patched_dependencies = paths;
-        graph.patched_dependency_hashes = hashes;
+        graph.patched_dependency_hashes = written_patch_hashes(hashes);
         return;
     }
     let recorded = graph.patched_dependencies.keys();
@@ -619,15 +642,14 @@ pub(crate) fn complete_recorded_patches(
         let known = graph.patched_dependencies.entry(key.clone());
         if known.or_insert_with(|| path.clone()) == path {
             let known = graph.patched_dependency_hashes.entry(key);
-            known.or_insert_with(|| hash.clone());
+            known.or_insert_with(|| hash.written().to_string());
         }
     }
-    let recorded = (
-        &graph.patched_dependencies,
-        &graph.patched_dependency_hashes,
-    );
     resolved.retain(|key, _| {
-        recorded.0.get(key) == paths.get(key) && recorded.1.get(key) == hashes.get(key)
+        let recorded = graph.patched_dependency_hashes.get(key);
+        let is_same = |(recorded, hash): (&String, &RecordedHash)| hash.is_either(recorded);
+        graph.patched_dependencies.get(key) == paths.get(key)
+            && recorded.zip(hashes.get(key)).is_some_and(is_same)
     });
     if let Err(error) = record_npm_patches(&resolved, graph, target) {
         tracing::debug!("npm's records of the patches left out: {error}");
@@ -716,7 +738,12 @@ fn verify_patches_used(
              in your dependencies."
                 .to_string()
         });
-    if kind == aube_lockfile::LockfileKind::Bun || allow_unused_patches(cwd) {
+    let allows_unused = patch_setting(
+        cwd,
+        |yaml| yaml.allow_unused_patches,
+        |manifest| manifest.allow_unused_patches(),
+    );
+    if kind == aube_lockfile::LockfileKind::Bun || allows_unused.unwrap_or(false) {
         tracing::warn!(
             code = aube_codes::warnings::WARN_AUBE_UNUSED_PATCH,
             "{message} {hint}"
@@ -730,20 +757,19 @@ fn verify_patches_used(
     ))
 }
 
-/// Resolve `allowUnusedPatches` from the two homes pnpm 10 honors it in
-/// — the manifest and the workspace yaml. Each
-/// reader applies its own brand gating, so a nub-identity project sees
+/// A setting for patches, from the two homes pnpm 10 honors it in — the workspace yaml and
+/// the manifest. Each reader applies its own brand gating, so a nub-identity project sees
 /// only neutral, un-branded config.
-fn allow_unused_patches(cwd: &Path) -> bool {
-    if let Ok(ws) = aube_manifest::workspace::WorkspaceConfig::load(cwd)
-        && let Some(allow) = ws.allow_unused_patches
-    {
-        return allow;
-    }
-    aube_manifest::PackageJson::from_path(&cwd.join("package.json"))
-        .ok()
-        .and_then(|m| m.allow_unused_patches())
-        .unwrap_or(false)
+fn patch_setting(
+    cwd: &Path,
+    in_yaml: impl FnOnce(&aube_manifest::workspace::WorkspaceConfig) -> Option<bool>,
+    in_manifest: impl FnOnce(&aube_manifest::PackageJson) -> Option<bool>,
+) -> Option<bool> {
+    let yaml = aube_manifest::workspace::WorkspaceConfig::load(cwd).ok();
+    yaml.as_ref().and_then(in_yaml).or_else(|| {
+        let manifest = aube_manifest::PackageJson::from_path(&cwd.join("package.json")).ok();
+        in_manifest(&manifest?)
+    })
 }
 
 /// Drop an entry from `patchedDependencies` in whichever file declares
@@ -915,16 +941,17 @@ mod tests {
             rel: "patches/ms@2.1.3.patch".into(),
             content: content.into(),
             integrity: String::new(),
+            is_lenient: false,
         }
     }
 
-    /// `content_hash` must equal pnpm's `createHexHashFromFile`: sha256
+    /// `fingerprint` must equal pnpm's `createHexHashFromFile`: sha256
     /// hex of the UTF-8 text. sha256 of `"hello\n"` is the known vector
     /// from pnpm's own crypto.hash tests.
     #[test]
-    fn content_hash_matches_pnpm_sha256_hex() {
+    fn fingerprint_matches_pnpm_sha256_hex() {
         assert_eq!(
-            patch_with_content("hello\n").content_hash(),
+            patch_with_content("hello\n").to_linker().fingerprint(),
             "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"
         );
     }
@@ -933,10 +960,10 @@ mod tests {
     /// Windows hashes identically to the same patch on POSIX (matches
     /// pnpm's `readNormalizedFile`).
     #[test]
-    fn content_hash_normalizes_crlf_to_lf() {
+    fn fingerprint_normalizes_crlf_to_lf() {
         assert_eq!(
-            patch_with_content("hello\r\n").content_hash(),
-            patch_with_content("hello\n").content_hash(),
+            patch_with_content("hello\r\n").to_linker().fingerprint(),
+            patch_with_content("hello\n").to_linker().fingerprint(),
         );
     }
 

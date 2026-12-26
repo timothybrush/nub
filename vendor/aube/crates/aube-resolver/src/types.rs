@@ -255,17 +255,8 @@ impl MinimumReleaseAge {
     /// falls back rather than fail, so it takes them.
     pub fn undated(&self) -> UndatedVersions {
         match self.undated {
-            UndatedVersions::Refused => self.undated_in_primer(),
+            UndatedVersions::Refused if !self.strict => UndatedVersions::Passed,
             undated => undated,
-        }
-    }
-
-    /// The same for the bundled metadata, whose gaps say nothing about the registry.
-    pub(crate) fn undated_in_primer(&self) -> UndatedVersions {
-        if self.strict {
-            UndatedVersions::Refused
-        } else {
-            UndatedVersions::Passed
         }
     }
 
@@ -461,10 +452,24 @@ pub enum ResolutionMode {
 /// What a command picked for a dependency before the resolve.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Pick {
-    Version(String),
+    Version {
+        version: String,
+        /// What the command asks for, which takes more than the range that's saved for the
+        /// version. In an npm project a peer can bring about another version in it.
+        asked: String,
+    },
     /// The newest commit a git dependency's spec leads to, whichever one the lockfile
     /// holds.
     NewestCommit,
+}
+
+impl Pick {
+    pub fn version(&self) -> Option<&str> {
+        match self {
+            Self::Version { version, .. } => Some(version),
+            Self::NewestCommit => None,
+        }
+    }
 }
 
 /// See [`Resolver::with_picks`](crate::Resolver::with_picks). The inner maps go by the name in `package.json`.

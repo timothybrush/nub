@@ -1,6 +1,6 @@
 use super::bin_linking::{
     LinkAllBinsInput, ManagedBinLinks, bin_links_changed_by_scripts, is_built, link_all_bins,
-    packages_in, remove_undeclared_bin_links, unbuilt_links,
+    materialized_pkg_dir, packages_in, remove_undeclared_bin_links, unbuilt_links,
 };
 use super::dep_selection::DepSelection;
 use super::lifecycle::{
@@ -52,6 +52,8 @@ pub(super) struct FinalizePhaseInput<'a> {
     pub(super) default_trust_floor: &'a super::default_trust::DefaultTrustFloor,
     pub(super) jail_policy: &'a JailBuildPolicy,
     pub(super) stats: &'a aube_linker::LinkStats,
+    /// See [`crate::patch_package::patched_packages`].
+    pub(super) patched: &'a BTreeSet<String>,
     pub(super) managed_bin_links: &'a ManagedBinLinks,
     pub(super) node_linker: aube_linker::NodeLinker,
     /// Whether the linker put the packages in the shared store: what it did,
@@ -280,6 +282,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
         default_trust_floor,
         jail_policy,
         stats,
+        patched,
         managed_bin_links,
         node_linker,
         shared_store,
@@ -394,7 +397,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
         if let Some(pkg) = graph_for_link.packages.get(dep_path)
             && let Some(package_dir) = placements_ref.and_then(|p| p.package_dir(dep_path))
         {
-            forget_unbuilt(package_dir, &pkg.name)?;
+            forget_unbuilt(package_dir, &pkg.name);
         }
     }
 
@@ -419,6 +422,19 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
         )
     };
 
+    let hashing = super::GraphHashing {
+        project_dir: cwd,
+        build_policy,
+        default_trust_enabled: aube_settings::resolved::default_trust(settings_ctx),
+        node_version,
+        patch_hashes: &patch_hashes,
+    };
+    let mut build_keys = super::BuildKeys::new(
+        graph_for_link,
+        &hashing,
+        default_trust_floor,
+        source_scripts,
+    );
     // Recorded once the tree is linked and before any script can fail,
     // so a failed hook never leaves the previous install's groups behind.
     if !virtual_store_only {
@@ -428,15 +444,6 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
         state::write_linked_importers(cwd, &graph_for_link.importers.keys().cloned().collect())
             .into_diagnostic()
             .wrap_err("failed to record the linked importers")?;
-        let default_trust = aube_settings::resolved::default_trust(settings_ctx);
-        let mut build_keys = super::BuildKeys::new(
-            graph_for_link,
-            build_policy,
-            default_trust,
-            default_trust_floor,
-            node_version,
-            source_scripts,
-        );
         let earlier = state::read_build_keys(cwd);
         // `rebuild` goes by the install before it, not by this relink. One by an
         // older version recorded no trust, so none is assumed.
@@ -495,6 +502,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
             aube_dir,
             graph_for_link,
             build_policy,
+            &build_keys.hashes,
             default_trust_floor,
             virtual_store_dir_max_length,
             cfg!(windows) && shared_store,
@@ -567,6 +575,33 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
             let phase_start = std::time::Instant::now();
             relink_bins(graph_for_link)?;
             phase_timings.record("relink_bins", phase_start.elapsed());
+        }
+    }
+
+    // What the project patches gets files of its own, whether a hook below applies the
+    // patches or somebody does it later. A restored build shares its files with the
+    // side-effects cache, so this waits for the builds.
+    for (dep_path, pkg) in &graph_for_link.packages {
+        if !patched.contains(&pkg.name) {
+            continue;
+        }
+        let entry = materialized_pkg_dir(
+            aube_dir,
+            dep_path,
+            &pkg.name,
+            virtual_store_dir_max_length,
+            None,
+        );
+        let dirs = match placements_ref {
+            Some(placements) => placements.all_package_dirs(dep_path),
+            None => std::slice::from_ref(&entry),
+        };
+        for dir in dirs {
+            aube_scripts::break_cas_hardlinks(dir)
+                .into_diagnostic()
+                .wrap_err_with(|| {
+                    format!("failed to copy the files of {} before its patch", pkg.name)
+                })?;
         }
     }
 
@@ -698,16 +733,18 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
             .wrap_err("failed to record the linked graph")?;
     }
 
-    // A `--prod`/`--dev`/`--no-optional` install writes no state, so the
-    // next install rebuilds the full graph. A `--filter` install writes
+    // A `--prod`/`--dev`/`--no-optional` install writes a state that only `prune`
+    // reads, so the next install rebuilds the full graph. A `--filter` install writes
     // one that records its selection (`workspace_selection`), which is
     // what lets a repeat of it take the warm path, and leaves out the
     // per-package hashes: they would describe the whole graph to the
     // next install's delta passes, which would then skip linking and
     // building what this one never touched.
-    let records_tree = describes_tree && !virtual_store_only && !dep_selection.is_filtered();
+    let records_inputs = describes_tree && !virtual_store_only;
+    let records_tree = records_inputs && !dep_selection.is_filtered();
     let scoped = workspace_selection.is_some();
-    if records_tree {
+    let in_part = scoped || dep_selection.is_filtered();
+    if records_inputs {
         let phase_start = std::time::Instant::now();
         // Fingerprint every package in the final graph so the next
         // install can diff and skip unchanged entries. Missing or
@@ -718,7 +755,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
         // dep_path in the writeback `graph`. Any miss falls back to a
         // fresh compute over `graph`. Under npm's `legacy-peer-deps` only
         // the linked graph has the links to peers, so it always holds.
-        let (package_content_hashes, package_subtree_hashes, graph_lthash) = if scoped {
+        let (package_content_hashes, package_subtree_hashes, graph_lthash) = if in_part {
             (BTreeMap::new(), BTreeMap::new(), String::new())
         } else {
             let package_content_hashes = current_leaf_hashes
@@ -751,9 +788,9 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
         // One parse for every prior-install field this block consumes.
         // The per-field accessors each re-parse the full O(graph) state
         // file; on a large monorepo that was four parses of the same
-        // bytes. The diagnostics below compare graphs, so a scoped
-        // install, which records none, skips them.
-        let prior_state = if scoped {
+        // bytes. The diagnostics below compare graphs, so an install of
+        // a part, which records none, skips them.
+        let prior_state = if in_part {
             None
         } else {
             state::read_state_delta_snapshot(cwd)
@@ -871,7 +908,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
         state::write_state(
             cwd,
             state::WriteStateInput {
-                section_filtered: dep_selection.prod_or_dev_axis(),
+                section_filtered: dep_selection.is_filtered(),
                 package_jsons,
                 cli_flags,
                 package_content_hashes,
@@ -902,6 +939,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
                 locked_versions_checked,
                 injected_copies,
                 optional_engines,
+                patch_folders: crate::patch_package::folders_in_scripts(manifests),
             },
         )
         .into_diagnostic()
@@ -948,6 +986,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
         }
         phase_timings.record("sweep", phase_start.elapsed());
     }
+    crate::commands::cache::tidy_unpacked_metadata();
 
     let elapsed = start.elapsed();
     tracing::debug!(
@@ -1183,6 +1222,7 @@ mod tests {
                 locked_versions_checked: false,
                 injected_copies: BTreeMap::new(),
                 optional_engines: Some(BTreeMap::new()),
+                patch_folders: BTreeSet::new(),
             },
         )
         .expect("state should write");

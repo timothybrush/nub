@@ -1,7 +1,7 @@
 use crate::{
     DependencyPolicy, InjectedProjects, LinkedManifestReader, LockedReads, MinimumReleaseAge,
     Picks, ReadPackageHook, ResolutionMode, ResolvedPackage, Resolver, SupportedArchitectures,
-    Unlocked, locked_commits, override_rule,
+    UnfetchedOptionals, Unlocked, locked_commits, override_rule,
 };
 use crate::{FxHashMap, FxHashSet};
 use aube_registry::client::RegistryClient;
@@ -86,9 +86,10 @@ impl Resolver {
             root_path_peers: aube_util::engine_context().root_path_peers,
             resolve_peers_from_workspace_root: true,
             lockfile_per_project: false,
+            unfetched_optionals: Default::default(),
+            overrides_projects: true,
             registry_supports_time_field: false,
             full_metadata: false,
-            force_metadata_primer: false,
             packument_network_concurrency: None,
         }
     }
@@ -166,9 +167,10 @@ impl Resolver {
                 root_path_peers: aube_util::engine_context().root_path_peers,
                 resolve_peers_from_workspace_root: true,
                 lockfile_per_project: false,
+                unfetched_optionals: Default::default(),
+                overrides_projects: true,
                 registry_supports_time_field: false,
                 full_metadata: false,
-                force_metadata_primer: false,
                 packument_network_concurrency: None,
             },
             rx,
@@ -342,6 +344,18 @@ impl Resolver {
         self
     }
 
+    pub fn with_unfetched_optionals(mut self, value: UnfetchedOptionals) -> Self {
+        self.unfetched_optionals = value;
+        self
+    }
+
+    /// Whether an override is for what a project itself depends on as well. Yarn 1's are only
+    /// for the dependencies of packages.
+    pub fn with_overridden_projects(mut self, value: bool) -> Self {
+        self.overrides_projects = value;
+        self
+    }
+
     /// Configure pnpm's `registry-supports-time-field`. When true,
     /// the resolver keeps using the abbreviated (corgi) packument
     /// path even when `time:` is needed, saving one full-packument
@@ -360,14 +374,6 @@ impl Resolver {
     /// leaves out.
     pub fn with_full_metadata(mut self, value: bool) -> Self {
         self.full_metadata = value;
-        self
-    }
-
-    /// Force the bundled metadata primer on for npm-compatible
-    /// mirrors. Normally the primer only seeds npmjs.org cache entries
-    /// because it was generated from npmjs metadata.
-    pub fn with_force_metadata_primer(mut self, value: bool) -> Self {
-        self.force_metadata_primer = value;
         self
     }
 
@@ -525,10 +531,11 @@ impl Resolver {
         self
     }
 
-    /// Leave optional peers at the versions that `lockfile` has for them, where the weights of
-    /// [`Self::with_version_weights`] do so, in a resolve that reuses nothing else of it. One
-    /// with an existing lockfile does so anyway.
-    pub fn with_recorded_peers(mut self, lockfile: Arc<aube_lockfile::LockfileGraph>) -> Self {
+    /// For a resolve that replaces `lockfile` without reusing its entries. If an optional
+    /// package of it can't be had, the resolve stops or says so. Optional peers stay at the
+    /// versions they have there, where the weights of [`Self::with_version_weights`] do so. A
+    /// resolve with an existing lockfile does both anyway.
+    pub fn with_recorded_lockfile(mut self, lockfile: Arc<aube_lockfile::LockfileGraph>) -> Self {
         self.recorded_lockfile = Some(lockfile);
         self
     }

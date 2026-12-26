@@ -45,14 +45,16 @@ type AnsweringYaml = (PathBuf, bool);
 
 /// The workspace yamls that answer for `project_dir`, the nearest first: its own, and
 /// for one alone inside a workspace that doesn't list it the workspace's, which gives
-/// it the safeguards ([`Heir::Enclosed`]).
+/// it the safeguards ([`Heir::Enclosed`]). Where the workspace is ignored, its own gives
+/// no more than that either.
 fn answering_yamls(project_dir: &Path) -> Vec<AnsweringYaml> {
     if workspace_yaml_names().is_empty() {
         return Vec::new();
     }
     let around = super::enclosing_workspaces(project_dir);
     let around = around.iter().filter_map(|dir| workspace_yaml_existing(dir));
-    let own = workspace_yaml_existing(project_dir).map(|path| (path, false));
+    let is_ignored = super::WorkspaceRule::current().is_ignored();
+    let own = workspace_yaml_existing(project_dir).map(|path| (path, is_ignored));
     own.into_iter()
         .chain(around.map(|path| (path, true)))
         .collect()
@@ -282,8 +284,8 @@ pub struct WorkspaceConfig {
     #[serde(default)]
     pub hoist_pattern: Option<Vec<String>>,
 
-    /// Whether workspace packages get symlinked into each importer's
-    /// `node_modules/`. Default true.
+    /// Whether the hoist patterns apply to workspace packages too.
+    /// Default true.
     #[serde(default)]
     pub hoist_workspace_packages: Option<bool>,
 
@@ -402,6 +404,11 @@ pub struct WorkspaceConfig {
         alias = "allowNonAppliedPatches"
     )]
     pub allow_unused_patches: Option<bool>,
+
+    /// Whether a package is installed all the same where its patch doesn't fit. pnpm 10 has it
+    /// in both files too.
+    #[serde(default, rename = "ignorePatchFailures")]
+    pub ignore_patch_failures: Option<bool>,
 
     /// os/cpu/libc widening set. pnpm v10 moved this alongside
     /// `overrides` — users generating a cross-platform lockfile on
@@ -903,9 +910,10 @@ impl WorkspaceConfig {
 
 /// The settings the engine takes from either file of a pnpm project. The lists
 /// of builds that may run are left out: those count wherever they are.
-const IN_EITHER_FILE: [&str; 9] = [
+const IN_EITHER_FILE: [&str; 10] = [
     "allowUnusedPatches",
     "allowedDeprecatedVersions",
+    "ignorePatchFailures",
     "ignoredOptionalDependencies",
     "overrides",
     "packageExtensions",

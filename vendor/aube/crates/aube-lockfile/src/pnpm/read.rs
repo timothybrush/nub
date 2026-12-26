@@ -89,6 +89,45 @@ fn render_lockfile_version(value: &yaml_serde::Value) -> String {
     }
 }
 
+fn unsupported_version(path: &Path, version: String) -> Error {
+    let remedy = if version.starts_with("13") {
+        "Remove `format: v13` under `lockfile` in pnpm-workspace.yaml and re-lock (`pnpm install`), then `aube install`."
+    } else {
+        "Re-lock under pnpm 9+ (`pnpm install`), then `aube install`."
+    };
+    Error::UnsupportedPnpmLockfileVersion {
+        path: path.to_path_buf(),
+        version,
+        remedy,
+    }
+}
+
+/// The error that [`parse`] has for the version of `content`, the lockfile at `path`,
+/// without parsing the rest. A lockfile that says nothing about its version passes.
+pub fn check_version(path: &Path, content: &str) -> Result<(), Error> {
+    let Some(version) = declared_version(content) else {
+        return Ok(());
+    };
+    let major = version.split('.').next().and_then(|it| it.parse().ok());
+    if major == Some(LOCKFILE_MAJOR) {
+        return Ok(());
+    }
+    Err(unsupported_version(path, version.to_string()))
+}
+
+/// The `lockfileVersion` of a `pnpm-lock.yaml`, read off its own line in the document after
+/// pnpm 11's leading one. pnpm has written it quoted (`'9.0'`), bare (`5.4`) and, in the v13
+/// format, as JSON.
+pub(super) fn declared_version(content: &str) -> Option<&str> {
+    let (_, main) = super::env::split_env_document(content);
+    main.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        let version = value.trim_matches(|c: char| !c.is_ascii_digit());
+        (key.trim().trim_matches('"') == "lockfileVersion" && !version.is_empty())
+            .then_some(version)
+    })
+}
+
 /// Parse a pnpm-lock.yaml file into a LockfileGraph.
 pub fn parse(path: &Path) -> Result<LockfileGraph, Error> {
     parse_with_options(path, ParseOptions::default())
@@ -323,10 +362,8 @@ pub(crate) fn parse_str(
     match lockfile_version_major(&raw.lockfile_version) {
         Some(LOCKFILE_MAJOR) => {}
         _ => {
-            return Err(Error::UnsupportedPnpmLockfileVersion {
-                path: path.to_path_buf(),
-                version: render_lockfile_version(&raw.lockfile_version),
-            });
+            let version = render_lockfile_version(&raw.lockfile_version);
+            return Err(unsupported_version(path, version));
         }
     }
 
@@ -971,7 +1008,7 @@ pub(crate) fn parse_str(
         if local_source.is_none()
             && tarball_url
                 .as_deref()
-                .is_some_and(tarball_url_needs_preserve)
+                .is_some_and(crate::is_outside_npm_registry)
         {
             recorded.extra_meta.insert(
                 crate::EXTRA_PRESERVE_TARBALL_URL.to_string(),
@@ -1514,6 +1551,7 @@ pub(crate) fn parse_str(
         packages,
         registries_in_keys,
         unlinked_members: BTreeSet::new(),
+        is_unfinished: false,
         nested_peers: BTreeSet::new(),
         settings,
         overrides: raw.overrides.unwrap_or_default(),
@@ -1537,6 +1575,7 @@ pub(crate) fn parse_str(
         patched_dependencies,
         patched_dependency_hashes,
         stacked_patches: BTreeMap::new(),
+        unlocked_resolutions: Vec::new(),
         trusted_dependencies: None,
         runtimes,
         extra_fields: BTreeMap::new(),
@@ -1546,13 +1585,6 @@ pub(crate) fn parse_str(
     super::excluded_links::restore(&mut graph, project_dir, options.plain_ranges);
     graph.read_registries(&aube_util::engine_context().named_registries);
     Ok(graph)
-}
-
-fn tarball_url_needs_preserve(url: &str) -> bool {
-    let Some((host, _)) = super::http_url_host_and_path(url) else {
-        return false;
-    };
-    !matches!(host.as_str(), "registry.npmjs.org" | "registry.yarnpkg.com")
 }
 
 /// Convert a raw `variations` variant into the typed graph shape.

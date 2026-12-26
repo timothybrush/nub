@@ -13,7 +13,9 @@ mod write;
 #[cfg(test)]
 mod tests;
 
-pub use checksum::{package_extensions_checksum, pnpmfile_checksum};
+pub use checksum::{
+    RecordedHash, has_pnpm_9_checksums, package_extensions_checksum, patch_hash, pnpmfile_checksum,
+};
 pub(crate) use dep_path::respell_reference;
 pub use env::{
     EnvDependency, EnvLockfile, compose_with_env_document, has_main_document,
@@ -22,7 +24,7 @@ pub use env::{
 pub(crate) use project_fields::PROJECT_FIELDS;
 pub use project_fields::linked_dir;
 pub(crate) use read::parse_str;
-pub use read::{parse, parse_with_options};
+pub use read::{check_version, parse, parse_with_options};
 pub(crate) use write::render;
 pub use write::write;
 

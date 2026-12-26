@@ -139,21 +139,6 @@ impl LockfileKind {
         }
     }
 
-    /// Whether the format records each package's own manifest fields: its
-    /// `peerDependencies` and its `os`/`cpu`. Without them they have to come
-    /// from the packages themselves.
-    pub fn records_package_metadata(self) -> bool {
-        match self {
-            LockfileKind::Yarn => false,
-            LockfileKind::Aube
-            | LockfileKind::Pnpm
-            | LockfileKind::Npm
-            | LockfileKind::NpmShrinkwrap
-            | LockfileKind::YarnBerry
-            | LockfileKind::Bun => true,
-        }
-    }
-
     /// Whether an optional dependency is left out when the running Node doesn't
     /// meet its `engines.node`. npm and pnpm do it; Bun and Yarn 2 and later
     /// install the package. Yarn 1 leaves it out too, unless `.yarnrc` sets
@@ -243,6 +228,20 @@ impl LockfileKind {
         }
     }
 
+    /// Whether each archive that a package is from needs its hash there. A commit at GitHub,
+    /// GitLab, or Bitbucket is the archive that the host serves of it. The others have the
+    /// commit, and do without a hash. The lockfile named for the embedder goes as pnpm's.
+    pub fn records_archive_hashes(self) -> bool {
+        match self {
+            LockfileKind::Aube | LockfileKind::Pnpm => true,
+            LockfileKind::Npm
+            | LockfileKind::NpmShrinkwrap
+            | LockfileKind::Yarn
+            | LockfileKind::YarnBerry
+            | LockfileKind::Bun => false,
+        }
+    }
+
     /// Whether the format's dedupe moves each range to the highest version the
     /// lockfile holds that satisfies it, as Yarn's does. In the others some versions
     /// are preferred, such as those that a project itself asks for.
@@ -302,32 +301,16 @@ impl LockfileKind {
         }
     }
 
-    /// Whether an entry has to say where its archive is. Yarn 1 takes one that
-    /// doesn't for no entry at all, and picks a version afresh.
-    pub fn requires_tarball_url(self) -> bool {
+    /// Whether an entry says where its archive is, in Bun's only for a registry other than
+    /// npm's. npm does without, but Yarn 1 takes an entry that doesn't for none at all, and
+    /// picks a version afresh.
+    pub fn records_tarball_url(self) -> bool {
         match self {
-            LockfileKind::Yarn => true,
-            LockfileKind::Aube
-            | LockfileKind::Pnpm
-            | LockfileKind::Npm
-            | LockfileKind::NpmShrinkwrap
-            | LockfileKind::YarnBerry
-            | LockfileKind::Bun => false,
-        }
-    }
-
-    /// Whether the format records the integrity of a package's tarball. Yarn
-    /// 2+ records a checksum of the zip it repacks the tarball into, which
-    /// says nothing about the tarball.
-    pub fn records_integrity(self) -> bool {
-        match self {
-            LockfileKind::YarnBerry => false,
-            LockfileKind::Aube
-            | LockfileKind::Pnpm
-            | LockfileKind::Npm
+            LockfileKind::Npm
             | LockfileKind::NpmShrinkwrap
             | LockfileKind::Yarn
             | LockfileKind::Bun => true,
+            LockfileKind::Aube | LockfileKind::Pnpm | LockfileKind::YarnBerry => false,
         }
     }
 }
@@ -908,6 +891,7 @@ fn records_same_config(kind: LockfileKind, a: &LockfileGraph, b: &LockfileGraph)
         recorded_projects: _,
         // Only a `yarn.lock` has some, and none is written from a graph.
         stacked_patches: _,
+        unlocked_resolutions: _,
         // The identity hash covers these, but for what `packageExtensions` added.
         importers: _,
         // What a resolve finds out, or carries over from the file.
@@ -916,6 +900,7 @@ fn records_same_config(kind: LockfileKind, a: &LockfileGraph, b: &LockfileGraph)
         bun_file: _,
         times: _,
         skipped_optional_dependencies: _,
+        is_unfinished: _,
         bun_config_version: _,
         bun_lockfile_version: _,
         extra_fields: _,
@@ -1189,6 +1174,17 @@ pub fn parse_lockfile_with_kind_and_options(
         graph.required_peers = crate::required_peers(&projects.collect::<Vec<_>>());
     }
     Ok((graph, kind))
+}
+
+/// [`parse_lockfile`] with `content` in place of what the file has by now.
+pub fn parse_earlier_lockfile(
+    project_dir: &Path,
+    manifest: &aube_manifest::PackageJson,
+    content: String,
+) -> Result<LockfileGraph, Error> {
+    let (path, kind) =
+        lockfile_to_read(project_dir).ok_or_else(|| Error::NotFound(project_dir.to_path_buf()))?;
+    parse_one(&path, content, kind, manifest, ParseOptions::default())
 }
 
 /// Read the lockfile of an npm or Bun project with what `projects` and the
@@ -2448,14 +2444,28 @@ pub(crate) fn refine_yarn_kind(path: &Path, kind: LockfileKind) -> LockfileKind 
     }
 }
 
+/// `path` as someone in the current directory would write it.
+fn from_current_dir(path: &Path) -> std::path::Display<'_> {
+    let current = std::env::current_dir().ok();
+    let below = current.and_then(|dir| path.strip_prefix(dir).ok());
+    below.unwrap_or(path).display()
+}
+
+/// The pnpm that wrote a `lockfileVersion`, for those still around.
+fn pnpm_era(version: &str) -> &'static str {
+    match version {
+        "6.0" | "6" => " (pnpm 8)",
+        "5.4" => " (pnpm 7)",
+        "5.3" => " (pnpm 6)",
+        _ => "",
+    }
+}
+
 #[derive(Debug, thiserror::Error, miette::Diagnostic)]
 pub enum Error {
     #[error("no lockfile found in {0}")]
     #[diagnostic(code(ERR_AUBE_NO_LOCKFILE))]
     NotFound(std::path::PathBuf),
-    #[error("unsupported lockfile format: {0}")]
-    #[diagnostic(code(ERR_AUBE_LOCKFILE_UNSUPPORTED_FORMAT))]
-    UnsupportedFormat(String),
     /// `package.json` declares a package manager but the only
     /// lockfile(s) on disk belong to other tools. Emitted by
     /// [`crate::resolve_project_lockfile_kind`]; the fields stay
@@ -2503,16 +2513,17 @@ pub enum Error {
     /// parse into an *empty* graph rather than failing, so without
     /// this guard an install would link nothing and still exit 0.
     /// A format newer than v9 is refused too, rather than half read.
-    #[error("lockfile {path} declares lockfileVersion {version}, which aube does not support")]
-    #[diagnostic(
-        code(ERR_AUBE_UNSUPPORTED_PNPM_LOCKFILE_VERSION),
-        help(
-            "aube reads pnpm lockfile version 9, which pnpm v9 and newer write unless `lockfile.format` in pnpm-workspace.yaml says otherwise. regenerate it with `npx pnpm@latest install`, or delete the lockfile and run `aube install` to resolve from package.json"
-        )
+    #[error(
+        "{} is lockfileVersion {version}{}; aube reads v9 (pnpm 9+).",
+        from_current_dir(.path),
+        pnpm_era(.version)
     )]
+    #[diagnostic(code(ERR_AUBE_LOCKFILE_UNSUPPORTED_FORMAT))]
     UnsupportedPnpmLockfileVersion {
         path: std::path::PathBuf,
         version: String,
+        #[help]
+        remedy: &'static str,
     },
     /// A lockfile whose declared `lockfileVersion` is v9 or newer but
     /// whose body is pre-v9 (top-level `dependencies:`, no
@@ -2523,7 +2534,7 @@ pub enum Error {
         "lockfile {path} declares lockfileVersion {version} but its body uses the pre-v9 pnpm layout ({marker})"
     )]
     #[diagnostic(
-        code(ERR_AUBE_UNSUPPORTED_PNPM_LOCKFILE_VERSION),
+        code(ERR_AUBE_LOCKFILE_UNSUPPORTED_FORMAT),
         help(
             "aube reads pnpm lockfile version 9 (pnpm v9 and newer). regenerate it with `npx pnpm@latest install`, or delete the lockfile and run `aube install` to resolve from package.json"
         )

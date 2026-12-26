@@ -1,6 +1,7 @@
 use crate::commands::inject::is_current;
 use crate::commands::install::DepSelection;
 use crate::commands::pack;
+use crate::patch_package;
 use aube_registry::RegistryPackage;
 use aube_util::{LockfilePlace, NamedRegistries};
 use rayon::prelude::*;
@@ -11,6 +12,10 @@ use std::path::{Path, PathBuf};
 const DEFAULT_STATE_DIR: &str = "node_modules";
 const INSTALL_STATE_FILE_NAME: &str = "state.json";
 const FRESH_STATE_FILE_NAME: &str = "fresh.json";
+/// The state of an install without some dependency groups. See [`write_state`].
+const PARTIAL_STATE_FILE_NAME: &str = "partial.json";
+/// The lockfile as the last install left it. pnpm and npm keep one in `node_modules`, too.
+const INSTALLED_LOCKFILE_FILE_NAME: &str = "lockfile";
 const LINKED_GRAPH_FILE_NAME: &str = "linked-graph.json";
 const LICENSE_STATE_FILE_NAME: &str = "licenses.json";
 const HOISTED_PLACEMENTS_FILE_NAME: &str = "hoisted-placements.json";
@@ -298,6 +303,10 @@ pub struct InstallState {
     /// is older than the check and may hold a package this Node rules out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub optional_engines: Option<BTreeMap<String, bool>>,
+    /// The patches of `patch-package`. A script of the project applies them, so a new one
+    /// takes an install that runs those scripts.
+    #[serde(default, skip_serializing_if = "patch_package::Recorded::is_empty")]
+    pub patch_package: patch_package::Recorded,
     /// The checksum each `file:` tarball was installed at, keyed like
     /// `local_directory_hashes`: the integrity the lockfile records for it,
     /// which the install verified or computed. A rebuild can keep the size,
@@ -380,6 +389,9 @@ struct FreshnessState {
     /// See [`InstallState::optional_engines`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     optional_engines: Option<BTreeMap<String, bool>>,
+    /// See [`InstallState::patch_package`].
+    #[serde(default, skip_serializing_if = "patch_package::Recorded::is_empty")]
+    patch_package: patch_package::Recorded,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     local_archive_integrity: Option<BTreeMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -481,6 +493,11 @@ impl ManifestRead {
         };
         Ok((bytes, read))
     }
+
+    /// Whether the file had the same content.
+    pub fn is_same(&self, other: &Self) -> bool {
+        self.hash == other.hash
+    }
 }
 
 /// The `package.json`s that one step of an install read, by path, each as that
@@ -535,6 +552,7 @@ impl From<&InstallState> for FreshnessState {
             locked_versions_checked: state.locked_versions_checked,
             injected_copies: state.injected_copies.clone(),
             optional_engines: state.optional_engines.clone(),
+            patch_package: state.patch_package.clone(),
             local_archive_integrity: state.local_archive_integrity.clone(),
             git_prepare_forced: state.git_prepare_forced,
         }
@@ -884,18 +902,174 @@ pub fn known_linked_importers(project_dir: &Path) -> Option<BTreeSet<String>> {
     last_linked_importers(project_dir).flatten()
 }
 
-/// Whether the last install linked a tree this version would link differently
-/// from the same lockfile, so nothing can match its packages to the graph.
-pub fn installed_links_outdated(project_dir: &Path) -> bool {
+/// What [`check_lockfiles`] notes where none has changed.
+#[derive(Default)]
+struct CheckedLockfiles {
+    is_missing: bool,
+    refreshed_meta: bool,
+}
+
+/// Compare the lockfiles with those of the last install. `Err` names the one that has changed.
+fn check_lockfiles(
+    project_dir: &Path,
+    state: &mut FreshnessState,
+) -> Result<CheckedLockfiles, String> {
+    // Check lockfile hash. Honor `gitBranchLockfile` so a branch-specific
+    // lockfile is the freshness anchor when present, but fall back to the
+    // base lockfile names so a freshly-enabled branch doesn't loop on
+    // "no lockfile found" — see `active_lockfile` for the full resolution
+    // order.
+    let _diag_lock = aube_util::diag::Span::new(aube_util::diag::Category::Frozen, "lockfile_hash");
+    let (lockfile_name, lockfile_path) = active_lockfile(project_dir);
+    let mut checked = CheckedLockfiles::default();
+    if let Some(path) = lockfile_path {
+        // This branch also absorbs a `sharedWorkspaceLockfile` flip from
+        // false to true. The previous false-layout install left a
+        // non-empty `member_lockfile_hashes` and an empty `lockfile_hash`
+        // (no shared root lockfile then), but a shared root lockfile now
+        // exists, so we land here. Its hash can't match the empty recorded
+        // one, so we report a change and the full reinstall rewrites the
+        // state into the shared shape.
+        //
+        // `(size, mtime)` fast path first, mirroring `package_json_meta`:
+        // a matching snapshot skips re-reading + BLAKE3-hashing the
+        // lockfile — the single largest file this check touches on big
+        // monorepos. A miss (older state, mtime-only touch, or a real
+        // edit) falls through to the hash.
+        let current_meta = FileMeta::capture(&path);
+        let meta_matches = match (&current_meta, &state.lockfile_meta) {
+            (Some(current), Some(stored)) => current == stored,
+            _ => false,
+        };
+        if !meta_matches {
+            let current_hash = hash_file(&path);
+            if current_hash != state.lockfile_hash {
+                return Err(format!("{lockfile_name} has changed"));
+            }
+            // Hash matched but the snapshot drifted (touch(1), older
+            // state without the field). Refresh it so the next check
+            // takes the stat-only path.
+            if let Some(current) = current_meta
+                && state.lockfile_meta.as_ref() != Some(&current)
+            {
+                state.lockfile_meta = Some(current);
+                checked.refreshed_meta = true;
+            }
+        }
+    } else if state.member_lockfile_hashes.is_empty() {
+        checked.is_missing = true;
+    }
+    // Under `sharedWorkspaceLockfile=false` the members own the lockfiles,
+    // so verify them whenever any were recorded — independent of the root
+    // lockfile. A workspace root that is *itself* a package carries its own
+    // per-project lockfile, so `lockfile_path` is `Some` and the branch
+    // above only checked the root; a member lockfile can still drift under
+    // it. Checking here too keeps member add/remove/edit busting the warm
+    // path instead of silently reporting "up to date". When no shared root
+    // lockfile exists, this is also the only member check (the `else if`
+    // above just avoids a spurious "no lockfile found").
+    if !state.member_lockfile_hashes.is_empty()
+        && let Some(reason) = member_lockfiles_stale(project_dir, state)
+    {
+        return Err(reason);
+    }
+    Ok(checked)
+}
+
+/// What has changed since the last install.
+pub enum Change {
+    /// The lockfile or a project is gone, or another version linked the tree.
+    Tree(String),
+    /// The lockfile. It may have the same for the projects that are installed.
+    Lockfile(String),
+    /// A `package.json`, or a project is new. The lockfile may have what it asks for already.
+    Manifest(String),
+}
+
+/// What has changed since the last install in what the projects ask for. `None` too where
+/// nothing is installed.
+///
+/// Not what is missing from the tree or what other settings would link, as
+/// [`check_needs_install`] does. A `prune` leaves less, and settings can be those of a flag.
+pub fn changed_since_install(project_dir: &Path) -> Option<Change> {
+    let mut state = read_last_state(project_dir)?;
+    let linked_from = outdated_links_lockfile(
+        project_dir,
+        state.layout.as_ref(),
+        &state.member_lockfile_hashes,
+    );
+    if let Some(linked_from) = linked_from {
+        return Some(Change::Tree(format!(
+            "node_modules was linked from {linked_from} by an older version"
+        )));
+    }
+    let mut manifests = state.package_json_hashes.keys();
+    if let Some(gone) = manifests.find(|rel| !recorded_manifest(project_dir, rel).exists()) {
+        return Some(Change::Tree(format!("{gone} is missing")));
+    }
+    match check_lockfiles(project_dir, &mut state) {
+        Err(reason) => return Some(Change::Lockfile(reason)),
+        Ok(checked) if checked.is_missing => {
+            return Some(Change::Tree("the lockfile is missing".into()));
+        }
+        Ok(_) => {}
+    }
+    package_jsons_stale(project_dir, &state)
+        .or_else(|| new_workspace_member(project_dir, &state))
+        .map(Change::Manifest)
+}
+
+/// What the last install linked.
+pub struct LastInstall {
+    /// The importers that it linked, if it had a `--filter`.
+    pub selection: Option<BTreeSet<String>>,
+    /// Those of every importer there was, by their paths.
+    manifests: BTreeMap<String, String>,
+    /// Its lockfile, unless each project has its own.
+    pub lockfile: Option<String>,
+}
+
+impl LastInstall {
+    pub fn read(project_dir: &Path) -> Option<Self> {
+        let state = read_last_state(project_dir)?;
+        let copy = state_dir(project_dir).join(INSTALLED_LOCKFILE_FILE_NAME);
+        // An older version writes its state without a copy.
+        let is_its_own = |text: &String| hash_bytes(text.as_bytes()) == state.lockfile_hash;
+        let lockfile = std::fs::read_to_string(copy).ok().filter(is_its_own);
+        Some(Self {
+            selection: state.workspace_selection,
+            manifests: state.package_json_hashes,
+            lockfile: lockfile.filter(|_| state.member_lockfile_hashes.is_empty()),
+        })
+    }
+
+    fn knew(&self, importer: &str) -> bool {
+        importer == "." || {
+            let manifest = format!("{importer}/package.json");
+            self.manifests.contains_key(&manifest)
+        }
+    }
+
+    pub fn linked(&self, importer: &str) -> bool {
+        match &self.selection {
+            Some(linked) => linked.contains(importer),
+            None => self.knew(importer),
+        }
+    }
+
+    /// Whether the install left out `importer`, rather than that it's new.
+    pub fn left_out(&self, importer: &str) -> bool {
+        !self.linked(importer) && self.knew(importer)
+    }
+}
+
+/// The state of the last install, one without some dependency groups included.
+fn read_last_state(project_dir: &Path) -> Option<FreshnessState> {
     let (_, state_path) = resolve_paths(project_dir);
-    read_or_migrate_fresh_state(&state_path).is_some_and(|state| {
-        outdated_links_lockfile(
-            project_dir,
-            state.layout.as_ref(),
-            &state.member_lockfile_hashes,
-        )
-        .is_some()
-    })
+    let partial = std::fs::read(state_path.join(PARTIAL_STATE_FILE_NAME)).ok();
+    partial
+        .and_then(|json| serde_json::from_slice(&json).ok())
+        .or_else(|| read_or_migrate_fresh_state(&state_path))
 }
 
 fn check_needs_install_inner(
@@ -959,12 +1133,6 @@ fn check_needs_install_compute(
         return Some(format!("{name} is missing"));
     }
 
-    // Check lockfile hash. Honor `gitBranchLockfile` so a branch-specific
-    // lockfile is the freshness anchor when present, but fall back to the
-    // base lockfile names so a freshly-enabled branch doesn't loop on
-    // "no lockfile found" — see `active_lockfile` for the full resolution
-    // order.
-    let _diag_lock = aube_util::diag::Span::new(aube_util::diag::Category::Frozen, "lockfile_hash");
     if let Some(linked_from) = outdated_links_lockfile(
         project_dir,
         state.layout.as_ref(),
@@ -984,61 +1152,10 @@ fn check_needs_install_compute(
     {
         return Some("the lockfile has a workspace member as a registry package".into());
     }
-    let (lockfile_name, lockfile_path) = active_lockfile(project_dir);
-    let mut lockfile_missing = false;
-    let mut refreshed_lockfile_meta = false;
-    if let Some(path) = lockfile_path {
-        // This branch also absorbs a `sharedWorkspaceLockfile` flip from
-        // false to true. The previous false-layout install left a
-        // non-empty `member_lockfile_hashes` and an empty `lockfile_hash`
-        // (no shared root lockfile then), but a shared root lockfile now
-        // exists, so we land here. Its hash can't match the empty recorded
-        // one, so we report a change and the full reinstall rewrites the
-        // state into the shared shape.
-        //
-        // `(size, mtime)` fast path first, mirroring `package_json_meta`:
-        // a matching snapshot skips re-reading + BLAKE3-hashing the
-        // lockfile — the single largest file this check touches on big
-        // monorepos. A miss (older state, mtime-only touch, or a real
-        // edit) falls through to the hash.
-        let current_meta = FileMeta::capture(&path);
-        let meta_matches = match (&current_meta, &state.lockfile_meta) {
-            (Some(current), Some(stored)) => current == stored,
-            _ => false,
-        };
-        if !meta_matches {
-            let current_hash = hash_file(&path);
-            if current_hash != state.lockfile_hash {
-                return Some(format!("{lockfile_name} has changed"));
-            }
-            // Hash matched but the snapshot drifted (touch(1), older
-            // state without the field). Refresh it so the next check
-            // takes the stat-only path.
-            if let Some(current) = current_meta
-                && state.lockfile_meta.as_ref() != Some(&current)
-            {
-                state.lockfile_meta = Some(current);
-                refreshed_lockfile_meta = true;
-            }
-        }
-    } else if state.member_lockfile_hashes.is_empty() {
-        lockfile_missing = true;
-    }
-    // Under `sharedWorkspaceLockfile=false` the members own the lockfiles,
-    // so verify them whenever any were recorded — independent of the root
-    // lockfile. A workspace root that is *itself* a package carries its own
-    // per-project lockfile, so `lockfile_path` is `Some` and the branch
-    // above only checked the root; a member lockfile can still drift under
-    // it. Checking here too keeps member add/remove/edit busting the warm
-    // path instead of silently reporting "up to date". When no shared root
-    // lockfile exists, this is also the only member check (the `else if`
-    // above just avoids a spurious "no lockfile found").
-    if !state.member_lockfile_hashes.is_empty()
-        && let Some(reason) = member_lockfiles_stale(project_dir, &state)
-    {
-        return Some(reason);
-    }
-    drop(_diag_lock);
+    let lockfiles = match check_lockfiles(project_dir, &mut state) {
+        Ok(checked) => checked,
+        Err(reason) => return Some(reason),
+    };
 
     let _diag_pjs =
         aube_util::diag::Span::new(aube_util::diag::Category::Frozen, "package_jsons_stale");
@@ -1049,17 +1166,9 @@ fn check_needs_install_compute(
 
     // `package_jsons_stale` only revisits members recorded at the last
     // install, so a member added *since* has no recorded manifest hash and
-    // is invisible to it. Under `sharedWorkspaceLockfile=false` the
-    // `member_lockfiles_stale` check above already busts on a new member,
-    // but the default shared layout records no per-member lockfile state,
-    // so nothing there re-enumerates the workspace — a newly-added member
-    // silently reports "up to date" (nubjs/nub#441). Fill that gap by
-    // re-enumerating current members whenever no per-member lockfile state
-    // was recorded (shared layout, and a per-project layout that had no
-    // members last install); the non-empty case is already covered above.
-    if state.member_lockfile_hashes.is_empty()
-        && let Some(reason) = new_workspace_member(project_dir, &state)
-    {
+    // is invisible to it. Without re-enumerating current members, a
+    // newly-added one silently reports "up to date" (nubjs/nub#441).
+    if let Some(reason) = new_workspace_member(project_dir, &state) {
         return Some(reason);
     }
 
@@ -1162,6 +1271,10 @@ fn check_needs_install_compute(
         {
             return Some(reason);
         }
+        let projects = recorded_projects(&state.package_json_hashes);
+        if state.patch_package.is_outdated(project_dir, projects) {
+            return Some("a patch for patch-package has changed".into());
+        }
     }
 
     // No settings_hash check when cli_flags is None. That path feeds
@@ -1172,7 +1285,7 @@ fn check_needs_install_compute(
     // --node-linker=hoisted` writes a hash with cli_flags set, then
     // bare `aube run` reads without the flag, mismatches, and triggers
     // a spurious auto-install.
-    if lockfile_missing {
+    if lockfiles.is_missing {
         return Some("no lockfile found".into());
     }
 
@@ -1257,7 +1370,7 @@ fn check_needs_install_compute(
         }
         None => {}
     }
-    if (refreshed_metadata || refreshed_lockfile_meta)
+    if (refreshed_metadata || lockfiles.refreshed_meta)
         && let Err(err) = write_fresh_state(&state_path, &state)
     {
         tracing::debug!(
@@ -1302,13 +1415,24 @@ fn optional_engines_changed(
     ))
 }
 
+/// Where the `package.json` is that a state records as `rel`.
+fn recorded_manifest(project_dir: &Path, rel: &str) -> PathBuf {
+    match rel {
+        "." => project_dir.join("package.json"),
+        _ => project_dir.join(rel),
+    }
+}
+
+/// The folders of the manifests that a state records.
+fn recorded_projects(manifests: &BTreeMap<String, String>) -> impl Iterator<Item = &str> {
+    manifests
+        .keys()
+        .map(|rel| rel.strip_suffix("package.json").unwrap_or(rel))
+}
+
 fn package_jsons_stale(project_dir: &Path, state: &FreshnessState) -> Option<String> {
     for (rel, stored_hash) in &state.package_json_hashes {
-        let path = if rel == "." {
-            project_dir.join("package.json")
-        } else {
-            project_dir.join(rel)
-        };
+        let path = recorded_manifest(project_dir, rel);
         if !path.exists() {
             return Some(format!("{rel} is missing"));
         }
@@ -1392,18 +1516,18 @@ fn collect_member_lockfile_state(
 
 /// Freshness check for the per-member lockfiles recorded under
 /// `sharedWorkspaceLockfile=false`. Re-enumerates the current workspace
-/// members so an added or removed member invalidates the warm path,
-/// and compares each member's lockfile with the same mtime-then-hash
-/// fast path [`package_jsons_stale`] uses. Returns `Some(reason)` on
-/// the first drift, `None` when every member lockfile matches what the
-/// last install recorded.
+/// members so a removed member invalidates the warm path (an added one is for
+/// [`new_workspace_member`]), and compares each member's lockfile with the
+/// same mtime-then-hash fast path [`package_jsons_stale`] uses. Returns
+/// `Some(reason)` on the first drift, `None` when every member lockfile
+/// matches what the last install recorded.
 fn member_lockfiles_stale(project_dir: &Path, state: &FreshnessState) -> Option<String> {
     let members = aube_workspace::find_workspace_packages(project_dir).unwrap_or_default();
     let mut seen = std::collections::BTreeSet::new();
     for member_dir in &members {
         let key = relative_path_or_original(member_dir, project_dir);
         let Some(stored_hash) = state.member_lockfile_hashes.get(&key) else {
-            return Some(format!("{key} is a new workspace member"));
+            continue;
         };
         seen.insert(key.clone());
         let Some(path) = active_lockfile(member_dir).1 else {
@@ -1522,11 +1646,12 @@ fn new_workspace_member(project_dir: &Path, state: &FreshnessState) -> Option<St
 }
 
 /// Write state file after a successful install. `section_filtered` should be
-/// `true` when the install omitted dependency sections, so that
-/// `check_needs_install` knows to trigger a full re-install before commands
-/// that expect the whole graph. `cli_flags` is the install's `opts.cli_flags`
-/// bag — threaded through so the stored `settings_hash` reflects CLI overrides
-/// (e.g. `--node-linker=hoisted`) that shaped the tree on disk.
+/// `true` when the install omitted dependency sections. Its state goes in a file
+/// that only [`changed_since_install`] reads, so to `check_needs_install` it left
+/// none, and commands that expect the whole graph trigger a full re-install.
+/// `cli_flags` is the install's `opts.cli_flags` bag — threaded through so the
+/// stored `settings_hash` reflects CLI overrides (e.g. `--node-linker=hoisted`)
+/// that shaped the tree on disk.
 pub struct WriteStateLayout<'a> {
     pub graph: &'a aube_lockfile::LockfileGraph,
     pub node_linker: aube_linker::NodeLinker,
@@ -1641,6 +1766,8 @@ pub struct WriteStateInput<'a> {
     pub injected_copies: crate::commands::inject::Copies,
     /// See [`InstallState::optional_engines`].
     pub optional_engines: Option<BTreeMap<String, bool>>,
+    /// See [`patch_package::folders_in_scripts`].
+    pub patch_folders: BTreeSet<String>,
 }
 
 pub fn write_state(project_dir: &Path, input: WriteStateInput<'_>) -> Result<(), std::io::Error> {
@@ -1661,6 +1788,7 @@ pub fn write_state(project_dir: &Path, input: WriteStateInput<'_>) -> Result<(),
         locked_versions_checked,
         injected_copies,
         optional_engines,
+        patch_folders,
     } = input;
 
     let state_path = state_dir(project_dir);
@@ -1703,6 +1831,11 @@ pub fn write_state(project_dir: &Path, input: WriteStateInput<'_>) -> Result<(),
         .into_iter()
         .map(|(rel, read)| (rel, read.hash))
         .collect();
+    let patch_package = patch_package::Recorded::new(
+        project_dir,
+        recorded_projects(&package_json_hashes),
+        patch_folders,
+    );
 
     // `sharedWorkspaceLockfile=false` writes one lockfile per member and
     // no shared root lockfile, so `lockfile_hash` is empty above.
@@ -1741,11 +1874,17 @@ pub fn write_state(project_dir: &Path, input: WriteStateInput<'_>) -> Result<(),
         locked_versions_checked,
         injected_copies,
         optional_engines,
+        patch_package,
         local_archive_integrity: Some(local_archive_integrity),
         git_prepare_forced,
     };
 
     let fresh_state = FreshnessState::from(&state);
+    let partial = state_path.join(PARTIAL_STATE_FILE_NAME);
+    if section_filtered {
+        return aube_util::fs_atomic::atomic_write(&partial, &serde_json::to_vec(&fresh_state)?);
+    }
+    let _ = std::fs::remove_file(partial);
     if read_package_licenses(&state_path)
         .as_ref()
         .is_none_or(|licenses| licenses.fingerprint != license_fingerprint)
@@ -1885,15 +2024,15 @@ fn collect_local_archive_integrity(
 
 fn snapshot_active_lockfile(
     project_dir: &Path,
-    _state_path: &Path,
+    state_path: &Path,
 ) -> Result<(String, Option<String>), std::io::Error> {
+    let copy = state_path.join(INSTALLED_LOCKFILE_FILE_NAME);
     let (name, path) = active_lockfile(project_dir);
-    let Some(path) = path else {
+    let Some(content) = path.and_then(|path| std::fs::read(path).ok()) else {
+        let _ = std::fs::remove_file(copy);
         return Ok((String::new(), None));
     };
-    let Ok(content) = std::fs::read(&path) else {
-        return Ok((String::new(), None));
-    };
+    aube_util::fs_atomic::atomic_write(&copy, &content)?;
     Ok((hash_bytes(&content), Some(name)))
 }
 
@@ -2390,10 +2529,6 @@ struct LinkedGraph {
 struct LinkedDep {
     name: String,
     dep_path: String,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    dev: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    optional: bool,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -2445,8 +2580,6 @@ pub fn write_linked_graph(
                 let deps = deps.iter().map(|dep| LinkedDep {
                     name: dep.name.clone(),
                     dep_path: dep.dep_path.clone(),
-                    dev: dep.dep_type == aube_lockfile::DepType::Dev,
-                    optional: dep.dep_type == aube_lockfile::DepType::Optional,
                 });
                 (importer.clone(), deps.collect())
             })
@@ -2548,24 +2681,37 @@ pub fn linked_graph(
         packages.insert(key, pkg);
     }
     graph.packages = packages;
-    // Only the importers the lockfile names: `prune` sweeps each one's
-    // directory.
+    // Only the importers the lockfile names, since `prune` sweeps each one's directory, with
+    // what they ask for. The first formats of npm and Yarn don't record that, so there it's
+    // from each `package.json`, which can have changed since. An install also links a peer of
+    // the project itself that npm's tree has ([`aube_lockfile::LockfileGraph::link_found_peers`]).
+    let asked = std::mem::take(&mut graph.importers);
+    let projects = &graph.recorded_projects;
+    let is_peer = |importer: &str, name: &str| {
+        let peers = |field: &&str| projects.get(importer)?.get(*field)?.get(name);
+        let fields = ["peerDependencies", "peerDependenciesMeta"];
+        fields.iter().find_map(peers).is_some()
+    };
     graph.importers = linked
         .importers
         .into_iter()
-        .filter(|(importer, _)| graph.importers.contains_key(importer))
-        .map(|(importer, deps)| {
-            let deps = deps.into_iter().map(|dep| aube_lockfile::DirectDep {
-                name: dep.name,
-                dep_path: dep.dep_path,
-                dep_type: match (dep.dev, dep.optional) {
-                    (true, _) => aube_lockfile::DepType::Dev,
-                    (_, true) => aube_lockfile::DepType::Optional,
-                    _ => aube_lockfile::DepType::Production,
-                },
-                specifier: None,
+        .filter_map(|(importer, deps)| {
+            let asked = asked.get(&importer)?;
+            let deps = deps.into_iter().filter_map(|dep| {
+                let dep_type = match asked.iter().find(|it| it.name == dep.name) {
+                    Some(it) => it.dep_type,
+                    None if is_peer(&importer, &dep.name) => aube_lockfile::DepType::Optional,
+                    None => return None,
+                };
+                Some(aube_lockfile::DirectDep {
+                    name: dep.name,
+                    dep_path: dep.dep_path,
+                    dep_type,
+                    specifier: None,
+                })
             });
-            (importer, deps.collect())
+            let deps = deps.collect();
+            Some((importer, deps))
         })
         .collect();
     Some(graph)
@@ -2594,6 +2740,36 @@ fn read_state(state_path: &Path) -> Option<InstallState> {
 fn parse_state(state_path: &Path) -> Option<InstallState> {
     let content = std::fs::read_to_string(install_state_file(state_path)).ok()?;
     serde_json::from_str(&content).ok()
+}
+
+/// What there is of the last install's record of the tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TreeRecord {
+    Readable,
+    /// None, as before the first install and after one that didn't finish.
+    Missing,
+    /// It lost what was in it, as a power cut does to a file written shortly before, and so
+    /// may the packages that were put in the tree at that time.
+    Damaged,
+}
+
+pub fn tree_record(project_dir: &Path) -> TreeRecord {
+    let state_path = state_dir(project_dir);
+    let is_empty = |name| {
+        state_path
+            .join(name)
+            .metadata()
+            .is_ok_and(|file| file.len() == 0)
+    };
+    if is_empty(UNFINISHED_FILE_NAME) {
+        TreeRecord::Damaged
+    } else if parse_state(&state_path).is_some() {
+        TreeRecord::Readable
+    } else if install_state_file(&state_path).exists() {
+        TreeRecord::Damaged
+    } else {
+        TreeRecord::Missing
+    }
 }
 
 fn install_state_file(state_path: &Path) -> PathBuf {
@@ -2685,31 +2861,23 @@ fn no_integrity_source(
     }
 }
 
-/// The [`no_integrity_source`] of each registry package without a checksum, by dep path.
-/// It takes the checksum's part in the name of the package's folder in the global
-/// virtual store: two registries can hold other bytes for one version, and the
-/// name has to be known before the download.
+/// The [`no_integrity_source`] of a registry package without a checksum. It takes the
+/// checksum's part in the name of the package's folder in the global virtual store: two
+/// registries can hold other bytes for one version, and the name has to be known before
+/// the download.
 pub fn no_integrity_sources(
     project_dir: &Path,
-    graph: &aube_lockfile::LockfileGraph,
-) -> BTreeMap<String, String> {
-    let mut packages = graph
-        .packages
-        .iter()
-        .filter(|(_, pkg)| pkg.integrity.is_none() && pkg.local_source.is_none())
-        .peekable();
-    if packages.peek().is_none() {
-        return BTreeMap::new();
+) -> impl Fn(&aube_lockfile::LockedPackage) -> Option<String> {
+    let client = std::cell::OnceCell::new();
+    move |pkg| {
+        if pkg.integrity.is_some() || pkg.local_source.is_some() {
+            return None;
+        }
+        let client = client.get_or_init(|| crate::commands::make_client(project_dir));
+        let package = crate::commands::locked_package(client, pkg).ok()?;
+        let pinned = pkg.tarball_url.as_deref();
+        Some(no_integrity_source(client, &package, &pkg.version, pinned))
     }
-    let client = crate::commands::make_client(project_dir);
-    packages
-        .filter_map(|(dep_path, pkg)| {
-            let pinned = pkg.tarball_url.as_deref();
-            let package = crate::commands::locked_package(&client, pkg).ok()?;
-            let source = no_integrity_source(&client, &package, &pkg.version, pinned);
-            Some((dep_path.clone(), source))
-        })
-        .collect()
 }
 
 /// Read the global no-integrity binding for one resolved tarball `url`: the
@@ -3196,9 +3364,14 @@ fn hash_settings(project_dir: &Path, cli_flags: &[(String, String)]) -> String {
     // The project's package manager says which of several overrides applies, so
     // another pin can move a version. Hashed only for one that differs from the
     // current pnpm.
-    let selection = aube_util::engine_context().override_selections[0];
+    let engine = aube_util::engine_context();
+    let selection = engine.override_selections[0];
     if selection != aube_util::overrides::OverrideSelection::CURRENT {
         hasher.update(format!("override_selection={selection:?}\0").as_bytes());
+    }
+    let keys = engine.override_keys();
+    if keys != aube_util::overrides::KeySyntax::CURRENT {
+        hasher.update(format!("override_keys={keys:?}\0").as_bytes());
     }
     // additional tree shape settings. cover enable_modules_dir flip
     // (pnpm equivalent of --lockfile-only persistent), virtual_store_only,
@@ -3496,8 +3669,8 @@ fn hash_settings(project_dir: &Path, cli_flags: &[(String, String)]) -> String {
         hasher.update(&std::fs::read(project_dir.join(file)).unwrap_or_default());
         hasher.update(b"\x1e");
     }
-    // Those of patch-package, which the project's own `postinstall` applies, and of Yarn,
-    // whose `patch:` ranges name them.
+    // Those that a script of the project may apply, and Yarn's, whose `patch:` ranges name
+    // them. For patch-package's, wherever they are, see `patch_package`.
     for dir in ["patches", ".yarn/patches"] {
         let Ok(entries) = std::fs::read_dir(project_dir.join(dir)) else {
             continue;
@@ -3622,14 +3795,16 @@ fn empty_blake3_hash() -> &'static str {
 mod tests {
     use super::{
         InstallLayoutMode, InstallLayoutState, InstallState, InstalledPackageState, LINKS_REVISION,
-        WriteStateInput, WriteStateLayout, deferred_dep_builds_stale, empty_blake3_hash,
-        fresh_state_file, gvs_nested_links_are_current, hash_file, hash_release_age_settings,
-        hash_release_policy, hash_settings, install_state_file, linked_graph, links_outdated,
-        member_lockfiles_stale, names_a_registry, new_workspace_member, outdated_links_lockfile,
-        package_json_reads, preview_list, read_hoisted_placements, read_or_migrate_fresh_state,
+        TreeChange, TreeRecord, UNFINISHED_FILE_NAME, WriteStateInput, WriteStateLayout,
+        deferred_dep_builds_stale, empty_blake3_hash, fresh_state_file,
+        gvs_nested_links_are_current, hash_file, hash_release_age_settings, hash_release_policy,
+        hash_settings, install_state_file, linked_graph, links_outdated, member_lockfiles_stale,
+        names_a_registry, new_workspace_member, outdated_links_lockfile, package_json_reads,
+        patch_package, preview_list, read_hoisted_placements, read_or_migrate_fresh_state,
         read_state, read_state_startup_snapshot, relative_path_or_original,
-        release_policy_changed_since_last_run, remove_state, state_dir, verify_install_layout,
-        write_build_keys, write_hoisted_placements, write_linked_graph, write_state,
+        release_policy_changed_since_last_run, remove_state, state_dir, tree_record,
+        verify_install_layout, write_build_keys, write_hoisted_placements, write_linked_graph,
+        write_state,
     };
     use aube_registry::RegistryPackage;
     use aube_util::NamedRegistries;
@@ -3883,6 +4058,7 @@ mod tests {
             locked_versions_checked: false,
             injected_copies: BTreeMap::new(),
             optional_engines: Some(BTreeMap::new()),
+            patch_package: patch_package::Recorded::default(),
             local_archive_integrity: Some(BTreeMap::new()),
             git_prepare_forced: None,
         };
@@ -4573,6 +4749,7 @@ mod tests {
             locked_versions_checked: false,
             injected_copies: BTreeMap::new(),
             optional_engines: Some(BTreeMap::new()),
+            patch_package: patch_package::Recorded::default(),
             local_archive_integrity: Some(BTreeMap::new()),
             git_prepare_forced: None,
         };
@@ -4635,6 +4812,7 @@ mod tests {
             locked_versions_checked: false,
             injected_copies: BTreeMap::new(),
             optional_engines: Some(BTreeMap::new()),
+            patch_package: patch_package::Recorded::default(),
             local_archive_integrity: Some(BTreeMap::new()),
             git_prepare_forced: None,
         };
@@ -4692,6 +4870,7 @@ mod tests {
             locked_versions_checked: false,
             injected_copies: BTreeMap::new(),
             optional_engines: Some(BTreeMap::new()),
+            patch_package: patch_package::Recorded::default(),
             local_archive_integrity: Some(BTreeMap::new()),
             git_prepare_forced: None,
         };
@@ -4924,16 +5103,13 @@ mod tests {
         let tarball = |registry| format!("https://reg.test/{registry}/foo/-/foo-1.0.0.tgz");
         let mut pkg = no_integrity_pkg();
         pkg.tarball_url = Some(tarball("one"));
-        let mut graph = aube_lockfile::LockfileGraph::default();
-        graph.packages.insert(pkg.dep_path.clone(), pkg.clone());
         for (project, checksum, source) in [
             (&one, Some("sha512-one"), tarball("one")),
             (&two, None, format!("{} {}", tarball("two"), tarball("one"))),
         ] {
             let bound = super::read_no_integrity_index_for(project, [&pkg]);
             assert_eq!(bound.get("foo@1.0.0").map(String::as_str), checksum);
-            let sources = super::no_integrity_sources(project, &graph);
-            assert_eq!(sources["foo@1.0.0"], source);
+            assert_eq!(super::no_integrity_sources(project)(&pkg), Some(source));
         }
     }
 
@@ -5016,6 +5192,7 @@ mod tests {
             locked_versions_checked: false,
             injected_copies: BTreeMap::new(),
             optional_engines: Some(BTreeMap::new()),
+            patch_package: patch_package::Recorded::default(),
             local_archive_integrity: Some(BTreeMap::new()),
             git_prepare_forced: None,
         };
@@ -5037,10 +5214,10 @@ mod tests {
     }
 
     #[test]
-    fn member_lockfiles_stale_detects_edit_add_and_remove() {
+    fn member_lockfiles_stale_detects_edit_and_remove() {
         // Config-only `sharedWorkspaceLockfile=false` layout: with no
         // shared root lockfile to anchor on, the warm path verifies each
-        // member's own lockfile. Drive the edit / add / remove detection
+        // member's own lockfile. Drive the edit / remove detection
         // directly — no install or registry needed.
         let dir = temp_project_dir("member-lockfiles-stale");
         std::fs::write(
@@ -5089,6 +5266,7 @@ mod tests {
             locked_versions_checked: false,
             injected_copies: BTreeMap::new(),
             optional_engines: Some(BTreeMap::new()),
+            patch_package: patch_package::Recorded::default(),
             local_archive_integrity: Some(BTreeMap::new()),
             git_prepare_forced: None,
         };
@@ -5105,14 +5283,9 @@ mod tests {
         std::fs::write(&a_lock, "lockfileVersion: '9.0'\n# a\n").unwrap();
         assert_eq!(member_lockfiles_stale(&dir, &state), None);
 
-        // A brand-new member (absent from the recorded state) busts it.
-        let c_dir = dir.join("packages/c");
+        // A new member is for `new_workspace_member`.
         write_member("c", "lockfileVersion: '9.0'\n# c\n");
-        assert_eq!(
-            member_lockfiles_stale(&dir, &state),
-            Some("packages/c is a new workspace member".to_string())
-        );
-        std::fs::remove_dir_all(&c_dir).unwrap();
+        assert_eq!(member_lockfiles_stale(&dir, &state), None);
 
         // A removed member (recorded but gone) busts it.
         std::fs::remove_dir_all(dir.join("packages/b")).unwrap();
@@ -5177,6 +5350,7 @@ mod tests {
             locked_versions_checked: false,
             injected_copies: BTreeMap::new(),
             optional_engines: Some(BTreeMap::new()),
+            patch_package: patch_package::Recorded::default(),
             local_archive_integrity: Some(BTreeMap::new()),
             git_prepare_forced: None,
         };
@@ -5244,6 +5418,7 @@ mod tests {
             locked_versions_checked: false,
             injected_copies: BTreeMap::new(),
             optional_engines: Some(BTreeMap::new()),
+            patch_package: patch_package::Recorded::default(),
             local_archive_integrity: Some(BTreeMap::new()),
             git_prepare_forced: None,
         };
@@ -5406,6 +5581,24 @@ mod tests {
     }
 
     #[test]
+    fn a_record_that_lost_its_content_is_a_damaged_one() {
+        for file in [
+            install_state_file(Path::new("")),
+            UNFINISHED_FILE_NAME.into(),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = state_dir(dir.path()).join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "").unwrap();
+            assert_eq!(tree_record(dir.path()), TreeRecord::Damaged, "{path:?}");
+        }
+        // A link phase that was cut short has a name in its mark, and wrote no record.
+        let dir = tempfile::tempdir().unwrap();
+        std::mem::forget(TreeChange::begin(dir.path()).unwrap());
+        assert_eq!(tree_record(dir.path()), TreeRecord::Missing);
+    }
+
+    #[test]
     fn recorded_release_policy_hash_round_trips_through_write_state() {
         // The narrowing only works if the hash `write_state` records is the one
         // `release_policy_changed_since_last_run` later compares against. If
@@ -5455,11 +5648,14 @@ mod tests {
                     locked_versions_checked: false,
                     injected_copies: BTreeMap::new(),
                     optional_engines: Some(BTreeMap::new()),
+                    patch_folders: BTreeSet::new(),
                 },
             )
             .expect("state should write");
         };
+        assert_eq!(tree_record(&dir), TreeRecord::Missing);
         write(&dir);
+        assert_eq!(tree_record(&dir), TreeRecord::Readable);
 
         assert!(
             !release_policy_changed_since_last_run(&dir, &[]),
@@ -5572,6 +5768,7 @@ mod tests {
                 locked_versions_checked: false,
                 injected_copies: BTreeMap::new(),
                 optional_engines: Some(BTreeMap::new()),
+                patch_package: patch_package::Recorded::default(),
                 local_archive_integrity: Some(BTreeMap::new()),
                 git_prepare_forced: None,
             }

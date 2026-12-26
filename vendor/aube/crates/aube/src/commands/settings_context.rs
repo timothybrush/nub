@@ -1,13 +1,16 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
+use aube_lockfile::LockfileKind;
 use aube_registry::RegistryPackage;
 use aube_registry::client::RegistryClient;
 use aube_registry::config::NpmConfig;
 use miette::{Context, miette};
 
 use super::{CatalogMap, config, install};
+use crate::diagnostic::IntoDiagnostic;
 
 /// Process-wide snapshot of the top-level `--frozen-lockfile` /
 /// `--no-frozen-lockfile` / `--prefer-frozen-lockfile` flags. Set once
@@ -699,6 +702,57 @@ pub(crate) fn locked_package(
     Ok(client.package(locked.registry_name(), locked.named_registry())?)
 }
 
+/// What the registry says about each of `packages`, with the publish times for `full`. A report
+/// without the packages it couldn't ask about reads as if all were well, so a request that
+/// fails is an error, as in every package manager. Only npm passes over a package that the
+/// registry lacks or refuses.
+pub(crate) async fn fetch_packuments<'a>(
+    cwd: &Path,
+    client: &Arc<RegistryClient>,
+    packages: impl IntoIterator<Item = &'a RegistryPackage>,
+    full: bool,
+) -> miette::Result<HashMap<RegistryPackage, aube_registry::Packument>> {
+    let cache_dir = if full {
+        packument_full_cache_dir()
+    } else {
+        packument_cache_dir()
+    };
+    let mut requests = tokio::task::JoinSet::new();
+    for package in packages.into_iter().cloned().collect::<BTreeSet<_>>() {
+        let (client, cache_dir) = (client.clone(), cache_dir.clone());
+        requests.spawn(async move {
+            let answer = if full {
+                let packument = client.fetch_packument_with_time_cached(&package, &cache_dir);
+                packument.await
+            } else {
+                client.fetch_packument_cached(&package, &cache_dir).await
+            };
+            (package, answer)
+        });
+    }
+    let mut packuments = HashMap::new();
+    let mut failed = BTreeMap::new();
+    while let Some(request) = requests.join_next().await {
+        let (package, answer) = request.into_diagnostic()?;
+        match answer {
+            Ok(packument) => drop(packuments.insert(package, packument)),
+            Err(error) => drop(failed.insert(package, error)),
+        }
+    }
+    let is_npm = matches!(
+        aube_lockfile::detect_existing_lockfile_kind(&super::lockfile_project_dir(cwd)),
+        Some(LockfileKind::Npm | LockfileKind::NpmShrinkwrap)
+    );
+    for (package, error) in failed {
+        let message = format!("failed to fetch {}: {error}", package.name());
+        if !is_npm || !error.is_about_one_package() {
+            return Err(install::fetch_failure(&error, message));
+        }
+        eprintln!("warn: {message}");
+    }
+    Ok(packuments)
+}
+
 /// The packages in `graph` that `cwd`'s dependencies ask a named registry for and
 /// that an install would take from the configured one.
 pub(crate) fn misplaced_packages<'a>(
@@ -1046,9 +1100,8 @@ pub(crate) fn resolved_cache_dir_with_ctx(
     // rather than introducing one. Under an embedder with its own
     // `config_env_prefix` it is the ONLY spelling that reaches the cache:
     // aube's branded alias is gated off by `env_prefix = None`, and the host's
-    // form (`NUB_CACHE_DIR`) is not in the table, so without this the resolver
-    // primer — which reads `config_env` directly — was the knob's sole
-    // consumer and the cache it names silently ignored it (#654).
+    // form (`NUB_CACHE_DIR`) is not in the table, so without this the cache it
+    // names silently ignores it (#654).
     // `cacheDir` carries no `managedPolicy`, so returning early here skips no
     // hardening pass. A setting that grows one must not be short-circuited
     // this way, and the assert is what turns that from a note into a tripwire:
@@ -1175,7 +1228,7 @@ pub(crate) fn resolve_modules_dir_name_for_cwd(cwd: &std::path::Path) -> String 
 /// The settings can say another layout than the one that is there: a
 /// `--node-linker=hoisted` was never written to them, and a drive without links
 /// only holds the flat one. They decide for a tree of another tool, which left no
-/// state. A filtered install (`--prod`) writes no state either, but it does record
+/// state. A filtered install (`--prod`) leaves none here either, but it does record
 /// where a hoisted link put each package, which an isolated one doesn't.
 pub(crate) fn tree_is_hoisted(
     cwd: &std::path::Path,

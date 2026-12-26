@@ -4,11 +4,11 @@ use crate::semver_util::{highest_stable_version, star_as_latest};
 use crate::trust::{MissingTimeDetails, TrustDowngradeDetails};
 use crate::{AgeGateCause, AgeLimit, MinimumReleaseAge, ResolveTask, UndatedVersions};
 use aube_codes::errors::*;
-use aube_registry::Packument;
+use aube_registry::{NetworkMode, Packument};
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum Error {
-    #[error("no version of {} matches range `{}`", .0.name, .0.range)]
+    #[error("{}", format_no_match(.0))]
     NoMatch(Box<NoMatchDetails>),
     #[error(
         "no version of {} matching {} {}",
@@ -22,6 +22,9 @@ pub enum Error {
     ReleaseAgeMissingTime(Box<UndatedDetails>),
     #[error("registry error for {0}: {1}")]
     Registry(String, String),
+    /// The registry answered that it has no such package.
+    #[error("registry error for {0}: {1}")]
+    Unpublished(String, String),
     /// A git dependency's repository no longer has the commit asked of it.
     #[error("{1}")]
     GitCommitMissing(String, String),
@@ -76,7 +79,7 @@ pub enum Error {
     InvalidPackageExtension(String),
     /// A dependency asks a registry that the project doesn't declare.
     #[error("{0}")]
-    MissingNamedRegistry(aube_registry::Error),
+    MissingNamedRegistry(std::sync::Arc<aube_registry::Error>),
     /// `error` for a package that is also a project of the workspace, which
     /// [`PlainRanges::Registry`](aube_util::pkg::PlainRanges) left unlinked.
     #[error("{error}")]
@@ -89,10 +92,17 @@ pub enum Error {
     /// a path.
     #[error("{1}")]
     RootPathPeer(Box<RootPathPeerDetails>, Box<Error>),
+    /// Why an optional dependency can't be fetched, where pnpm doesn't go on without it.
+    #[error("{error}")]
+    UnfetchedOptional {
+        wanted: String,
+        is_locked: bool,
+        error: Box<Error>,
+    },
 }
 
 /// Context attached to a [`Error::RootPathPeer`].
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct RootPathPeerDetails {
     pub name: String,
     pub version: String,
@@ -108,7 +118,7 @@ pub struct RootPathPeerDetails {
 /// member the spec asks for. They differ only for the alias form
 /// (`"card": "workspace:components-card@*"`), and keeping both is what
 /// lets the message point at the name the user actually has to fix.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct WorkspacePkgNotFoundDetails {
     pub dep_name: String,
     pub spec: String,
@@ -123,7 +133,7 @@ pub struct WorkspacePkgNotFoundDetails {
 /// Context attached to a `WorkspaceVersionMismatch` error — an aliased
 /// `workspace:<target>@<range>` whose range the local copy of `target`
 /// does not satisfy.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct WorkspaceVersionMismatchDetails {
     pub dep_name: String,
     pub spec: String,
@@ -137,7 +147,7 @@ pub struct WorkspaceVersionMismatchDetails {
 /// show importer path, parent chain, and what versions the packument
 /// actually contains. Boxed into the enum variant to keep `Error`'s size
 /// under `clippy::result_large_err`.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct NoMatchDetails {
     pub name: String,
     pub range: String,
@@ -160,9 +170,11 @@ pub struct NoMatchDetails {
     /// beta / rc builds. Help text steers them toward `name@next` or a
     /// prerelease range.
     pub only_prereleases: bool,
+    /// Only the cache was asked, so the registry may well have such a version.
+    pub is_offline: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct AgeGateDetails {
     pub name: String,
     /// The identity `minimumReleaseAgeExclude` actually matches on —
@@ -194,7 +206,7 @@ pub struct AgeGateDetails {
 /// error from `AgeGate` because the remedies are disjoint — no window would
 /// ever have admitted these versions, so the ordinary "loosen
 /// `minimumReleaseAge`" advice is wrong here.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct UndatedDetails {
     pub name: String,
     /// The exclude-matching identity — see [`AgeGateDetails::registry_name`].
@@ -211,7 +223,7 @@ pub struct UndatedDetails {
     pub by_setting: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct CatalogDetails {
     pub name: String,
     pub spec: String,
@@ -229,7 +241,7 @@ pub struct CatalogDetails {
     pub chained_value: Option<String>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ExoticSubdepDetails {
     pub name: String,
     pub spec: String,
@@ -239,6 +251,16 @@ pub struct ExoticSubdepDetails {
 }
 
 impl Error {
+    /// Whether it's unknown if the registry has what was asked for: the request failed, or
+    /// only the cache was asked.
+    pub(crate) fn is_unanswered(&self) -> bool {
+        match self {
+            Self::Registry(..) => true,
+            Self::NoMatch(d) => d.is_offline,
+            _ => false,
+        }
+    }
+
     /// Whether the limit for new versions or the trust policy refuses a version.
     pub(crate) fn is_refusal(&self) -> bool {
         matches!(
@@ -284,12 +306,14 @@ impl Error {
 impl miette::Diagnostic for Error {
     fn code<'a>(&'a self) -> Option<Box<dyn std::fmt::Display + 'a>> {
         Some(Box::new(match self {
+            Self::NoMatch(d) if d.is_offline => ERR_AUBE_OFFLINE,
             Self::NoMatch(_) => ERR_AUBE_NO_MATCHING_VERSION,
             Self::AgeGate(_) => ERR_AUBE_NO_MATURE_MATCHING_VERSION,
             Self::ReleaseAgeMissingTime(_) => ERR_AUBE_RELEASE_AGE_MISSING_TIME,
-            Self::Registry(_, msg) | Self::GitCommitMissing(_, msg) => {
+            Self::Registry(_, msg) | Self::Unpublished(_, msg) | Self::GitCommitMissing(_, msg) => {
                 match classify_registry_error(msg) {
                     RegistryErrorKind::Offline => ERR_AUBE_OFFLINE,
+                    RegistryErrorKind::Hook => ERR_AUBE_PNPMFILE_FAIL,
                     _ => ERR_AUBE_REGISTRY_ERROR,
                 }
             }
@@ -304,7 +328,9 @@ impl miette::Diagnostic for Error {
             Self::WorkspaceVersionMismatch(_) => ERR_AUBE_NO_MATCHING_VERSION,
             Self::InvalidPackageExtension(_) => ERR_AUBE_INVALID_PACKAGE_EXTENSION,
             Self::MissingNamedRegistry(_) => ERR_AUBE_MISSING_NAMED_REGISTRY,
-            Self::UnlinkedSibling { error, .. } | Self::RootPathPeer(_, error) => {
+            Self::UnlinkedSibling { error, .. }
+            | Self::RootPathPeer(_, error)
+            | Self::UnfetchedOptional { error, .. } => {
                 return error.code();
             }
         }))
@@ -312,12 +338,13 @@ impl miette::Diagnostic for Error {
 
     fn help<'a>(&'a self) -> Option<Box<dyn std::fmt::Display + 'a>> {
         match self {
+            Self::NoMatch(d) if d.is_offline => Some(Box::new(format_not_cached_help(d))),
             Self::NoMatch(d) => Some(Box::new(format_no_match_help(d))),
             Self::AgeGate(d) => Some(Box::new(format_age_gate_help(d))),
             Self::ReleaseAgeMissingTime(d) => Some(Box::new(format_undated_help(d))),
-            Self::Registry(name, msg) | Self::GitCommitMissing(name, msg) => {
-                Some(Box::new(format_registry_help(name, msg)))
-            }
+            Self::Registry(name, msg)
+            | Self::Unpublished(name, msg)
+            | Self::GitCommitMissing(name, msg) => Some(Box::new(format_registry_help(name, msg))),
             Self::UnknownCatalog(d) => Some(Box::new(format_unknown_catalog_help(d))),
             Self::UnknownCatalogEntry(d) => Some(Box::new(format_unknown_catalog_entry_help(d))),
             Self::BlockedExoticSubdep(d) => Some(Box::new(format_exotic_subdep_help(d))),
@@ -348,6 +375,25 @@ impl miette::Diagnostic for Error {
                 Some(Box::new(help))
             }
             Self::RootPathPeer(d, _) => Some(Box::new(format_root_path_peer_help(d))),
+            Self::UnfetchedOptional {
+                wanted,
+                is_locked,
+                error,
+            } => {
+                let mut help = match is_locked {
+                    true => format!(
+                        "`{wanted}` is optional, but the lockfile has it and would lose it."
+                    ),
+                    false => format!(
+                        "`{wanted}` is optional, but pnpm refuses a lockfile without it in a \
+                         frozen install."
+                    ),
+                };
+                if let Some(more) = error.help() {
+                    help.push_str(&format!("\n{more}"));
+                }
+                Some(Box::new(help))
+            }
         }
     }
 }
@@ -445,7 +491,26 @@ fn format_trust_missing_time_help(d: &MissingTimeDetails) -> String {
 /// the original package.json spec (if rewritten by catalog/override/
 /// alias), and a sample of the highest non-prerelease versions so the
 /// diagnostic can tell the user how close they were.
-pub(crate) fn build_no_match(task: &ResolveTask, packument: &Packument) -> NoMatchDetails {
+pub(crate) fn build_no_match(
+    task: &ResolveTask,
+    packument: &Packument,
+    mode: NetworkMode,
+) -> NoMatchDetails {
+    NoMatchDetails {
+        name: task.name.clone(),
+        importer: task.importer.clone(),
+        ancestors: task.ancestors.to_vec(),
+        original_spec: task.original_specifier.clone(),
+        ..no_match_for(&task.range, packument, mode)
+    }
+}
+
+/// What [`build_no_match`] says of `packument`, whoever asks for `range`.
+pub(crate) fn no_match_for(
+    range: &str,
+    packument: &Packument,
+    mode: NetworkMode,
+) -> NoMatchDetails {
     let mut stable: Vec<(node_semver::Version, &str)> = Vec::new();
     let mut prerelease: Vec<(node_semver::Version, &str)> = Vec::new();
     for v in packument.versions.keys() {
@@ -465,7 +530,7 @@ pub(crate) fn build_no_match(task: &ResolveTask, packument: &Packument) -> NoMat
     // listing only stables there reads as "nothing else exists".
     let (pool, only_prereleases) = if stable.is_empty() {
         (prerelease, true)
-    } else if range_names_prerelease(&task.range) {
+    } else if range_names_prerelease(range) {
         let mut all = stable;
         all.extend(prerelease);
         all.sort_by(|a, b| b.0.cmp(&a.0));
@@ -479,14 +544,15 @@ pub(crate) fn build_no_match(task: &ResolveTask, packument: &Packument) -> NoMat
         .map(|(_, s)| s.to_string())
         .collect();
     NoMatchDetails {
-        name: task.name.clone(),
-        range: task.range.clone(),
-        importer: task.importer.clone(),
-        ancestors: task.ancestors.to_vec(),
-        original_spec: task.original_specifier.clone(),
+        name: packument.name.clone(),
+        range: range.to_string(),
+        importer: String::new(),
+        ancestors: Vec::new(),
+        original_spec: None,
         available,
         total_versions: packument.versions.len(),
         only_prereleases,
+        is_offline: mode == NetworkMode::Offline,
     }
 }
 
@@ -631,6 +697,27 @@ fn format_no_match_help(d: &NoMatchDetails) -> String {
     s
 }
 
+const OFFLINE_HELP: &str = "`--offline` uses only what earlier installs left in the cache — run the command once without it";
+
+fn format_no_match(d: &NoMatchDetails) -> String {
+    let NoMatchDetails { name, range, .. } = d;
+    match d.is_offline {
+        true => format!("offline: no version of {name} in the local cache matches `{range}`"),
+        false => format!("no version of {name} matches range `{range}`"),
+    }
+}
+
+fn format_not_cached_help(d: &NoMatchDetails) -> String {
+    let mut s = String::new();
+    push_importer(&mut s, &d.importer);
+    push_chain(&mut s, &d.ancestors, &d.name);
+    if !d.available.is_empty() {
+        s.push_str(&format!("known versions: {}\n", d.available.join(", ")));
+    }
+    s.push_str(OFFLINE_HELP);
+    s
+}
+
 fn format_age_gate_help(d: &AgeGateDetails) -> String {
     let mut s = String::new();
     push_importer(&mut s, &d.importer);
@@ -754,12 +841,10 @@ pub(crate) fn format_registry_help_for(
         s.push_str(&format!("package: {name}\n"));
     }
     let help: &str = match kind {
+        RegistryErrorKind::Offline => OFFLINE_HELP,
         RegistryErrorKind::NetworkDenied => {
             s.push_str(&aube_util::agent_sandbox::network_denied_help_for(sandbox));
             return s;
-        }
-        RegistryErrorKind::Offline => {
-            "`--offline` uses only what earlier installs left in the cache — run the command once without it"
         }
         RegistryErrorKind::Tarball => {
             "tarball download or integrity check failed — try `aube store prune` to clear the cache; if the lockfile references a tarball that moved, delete the lockfile entry for this package and re-resolve"
