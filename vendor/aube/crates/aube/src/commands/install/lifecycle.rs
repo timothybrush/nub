@@ -1,4 +1,5 @@
-use miette::{Context, IntoDiagnostic, miette};
+use crate::diagnostic::IntoDiagnostic;
+use miette::{Context, miette};
 
 use super::bin_linking::materialized_pkg_dir;
 use super::node_gyp_bootstrap;
@@ -517,9 +518,9 @@ impl JailBuildPolicy {
 fn resolve_jail_grant_path(project_dir: &std::path::Path, raw: &str) -> std::path::PathBuf {
     let path = raw.trim();
     if let Some(rest) = path.strip_prefix("~/")
-        && let Some(home) = std::env::var_os("HOME")
+        && let Some(home) = aube_util::home::user_home()
     {
-        return std::path::PathBuf::from(home).join(rest);
+        return home.join(rest);
     }
     let path = std::path::Path::new(path);
     if path.is_absolute() {
@@ -602,10 +603,8 @@ pub(super) fn resolve_link_strategy(
                     gvs_dir = %probe_dst.display(),
                     "global virtual store dir is on a different volume than `storeDir`; \
                      install will fall back to per-file copy. Move the two onto one \
-                     volume with `globalVirtualStoreDir` \
-                     (`AUBE_GLOBAL_VIRTUAL_STORE_DIR`, virtual store only), \
-                     `cacheDir` (`AUBE_CACHE_DIR`, the whole cache), or `storeDir` \
-                     (`AUBE_STORE_DIR`)."
+                     volume with `globalVirtualStoreDir` (virtual store only), \
+                     `cacheDir` (the whole cache), or `storeDir`."
                 );
             } else {
                 tracing::debug!(
@@ -1007,6 +1006,16 @@ pub(crate) async fn run_dep_lifecycle_scripts(
     } else {
         node_gyp_bootstrap::lazy_shim_bin_dir(&project_bin_dir)?
     });
+    if any_jailed && let Some(jail_env) = aube_util::engine_context().jail_env {
+        let project_dir = project_dir.to_path_buf();
+        // Blocking, because the embedder can have to download what it names.
+        let env = tokio::task::spawn_blocking(move || jail_env(&project_dir))
+            .await
+            .into_diagnostic()?;
+        for jail in jobs.iter_mut().filter_map(|job| job.jail.as_mut()) {
+            jail.embedder_env = env.clone();
+        }
+    }
 
     // Pass 2 (dependency-ordered, parallel within each phase): all jobs are
     // registered up front, but a job does not start until every EARLIER phase
@@ -1065,6 +1074,7 @@ pub(crate) async fn run_dep_lifecycle_scripts(
     let modules_dir_name = modules_dir_name.to_string();
     let should_save_side_effects_cache = side_effects_cache.should_save();
     let runs_again = side_effects_cache.runs_again();
+    let open_jail_named = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     // A required build's failure stops every LATER phase from starting, and
     // nothing else: the jobs already past the gate in the failing job's own
     // phase run to completion, so every failure among them is collected and
@@ -1097,6 +1107,7 @@ pub(crate) async fn run_dep_lifecycle_scripts(
         let phase_remaining = phase_remaining.clone();
         let abort_after_phase = abort_after_phase.clone();
         let not_started = not_started.clone();
+        let open_jail_named = open_jail_named.clone();
         let task = crate::dep_chain::scope_current(async move {
             // The task owns a `phase_tx` clone until the guard below takes it,
             // so `changed()` can never see every sender dropped and the error
@@ -1210,40 +1221,80 @@ pub(crate) async fn run_dep_lifecycle_scripts(
                     .unwrap_or_default();
                 let jail = job.jail.as_ref();
                 let _jail_home_cleanup = jail.map(aube_scripts::ScriptJailHomeCleanup::new);
-                let mut ran_here = 0usize;
-                for hook in aube_scripts::DEP_LIFECYCLE_HOOKS {
-                    let did_run = aube_scripts::run_dep_hook(
-                        &job.package_dir,
-                        &project_dir,
-                        &modules_dir_name,
-                        &job.manifest,
-                        hook,
-                        &tool_dirs,
-                        jail,
-                    )
-                    .await
-                    // `wrap_err`, never `miette!("{e}")`: the typed
-                    // `aube_scripts::Error` has to stay reachable for
-                    // `exit_code_for_report` to hand the script's own exit code
-                    // to the process.
-                    .wrap_err_with(|| {
-                        format!(
-                            "lifecycle script {} failed for {}@{}",
-                            hook.script_name(),
-                            job.name,
-                            job.version
-                        )
-                    })?;
-                    if did_run {
-                        tracing::debug!(
-                            "ran {} for {}@{}",
-                            hook.script_name(),
-                            job.name,
-                            job.version
-                        );
-                        ran_here += 1;
-                    }
+                if jail.is_some()
+                    && !aube_scripts::JAIL_LIMITS_ACCESS
+                    && !open_jail_named.swap(true, std::sync::atomic::Ordering::AcqRel)
+                {
+                    tracing::warn!(
+                        code = aube_codes::warnings::WARN_AUBE_JAIL_LIMITS_ONLY_VARIABLES,
+                        "On Windows, `jailBuilds` only keeps environment variables back from install scripts. It doesn't limit their access to files or the network.",
+                    );
                 }
+                let run_hooks = async {
+                    let mut ran_here = 0usize;
+                    for hook in aube_scripts::DEP_LIFECYCLE_HOOKS {
+                        let did_run = aube_scripts::run_dep_hook(
+                            &job.package_dir,
+                            &project_dir,
+                            &modules_dir_name,
+                            &job.manifest,
+                            hook,
+                            &tool_dirs,
+                            jail,
+                        )
+                        .await
+                        // `wrap_err`, never `miette!("{e}")`: the typed
+                        // `aube_scripts::Error` has to stay reachable for
+                        // `exit_code_for_report` to hand the script's own exit code
+                        // to the process.
+                        .wrap_err_with(|| {
+                            format!(
+                                "lifecycle script {} failed for {}@{}",
+                                hook.script_name(),
+                                job.name,
+                                job.version
+                            )
+                        })?;
+                        if did_run {
+                            tracing::debug!(
+                                "ran {} for {}@{}",
+                                hook.script_name(),
+                                job.name,
+                                job.version
+                            );
+                            ran_here += 1;
+                        }
+                    }
+                    Ok(ran_here)
+                };
+                let ran_here = match run_hooks.await {
+                    Ok(ran_here) => ran_here,
+                    Err(error) => {
+                        // `rebuild` was asked for the scripts, so their failure is its own.
+                        if runs_again {
+                            return Err(error);
+                        }
+                        let package_dir = job.package_dir.clone();
+                        let before = crate::engines::engine_name_before();
+                        let keep = move || cache_entry.keep_earlier_build(before, &package_dir);
+                        let kept = tokio::task::spawn_blocking(keep).await;
+                        if !matches!(kept, Ok(Ok(true))) {
+                            tracing::debug!("no earlier build of {spec} to keep: {kept:?}");
+                            return Err(error);
+                        }
+                        tracing::warn!(
+                            code = aube_codes::warnings::WARN_AUBE_EARLIER_BUILD_KEPT,
+                            "{spec} couldn't be built again, so it keeps the build that an earlier version of {} made, which may be for another Node. The next `{}` tries again: {error:#}",
+                            aube_util::embedder().name,
+                            aube_util::cmd("install"),
+                        );
+                        return Ok(DepLifecycleOutcome {
+                            package_contents_changed: true,
+                            unbuilt: vec![job.source_key.clone().unwrap_or(spec)],
+                            ..Default::default()
+                        });
+                    }
+                };
                 if ran_here > 0 {
                     // A dep build writes its output in place — `node-gyp` emits
                     // `build/Release/*.node` right here — and those inodes are
@@ -1575,7 +1626,7 @@ pub(super) async fn run_import_on_blocking(
     strict_integrity: bool,
     strict_pkg_content_check: bool,
 ) -> miette::Result<(aube_store::PackageIndex, std::time::Duration)> {
-    use miette::IntoDiagnostic;
+    use crate::diagnostic::IntoDiagnostic;
     tokio::task::spawn_blocking(move || -> miette::Result<_> {
         let import_start = std::time::Instant::now();
         let index = import_verified_tarball_streamed(
@@ -1839,7 +1890,7 @@ pub(super) async fn fetch_and_import_tarball_streaming(
                 })?;
             if !matched {
                 return Err(local(miette!(
-                    "{display_name}@{version}: SRI uses non-SHA-512 algo, streaming path cannot re-hash. Set AUBE_DISABLE_TARBALL_STREAM=1 to force buffered fetch{}",
+                    "{display_name}@{version}: SRI uses non-SHA-512 algo, streaming path cannot re-hash{}",
                     crate::dep_chain::format_chain_for(registry_name, version)
                 )));
             }
@@ -1890,6 +1941,8 @@ pub(super) async fn fetch_and_import_tarball_streaming(
 pub(in crate::commands::install) struct UnreviewedBuild {
     pub spec_key: String,
     pub suspicions: Vec<aube_scripts::Suspicion>,
+    /// An entry that allows with a `*` and looks like this package's name.
+    pub look_alike: Option<String>,
 }
 
 /// What one pass over the linked graph found in the way of dependency
@@ -1976,6 +2029,7 @@ pub(super) fn unreviewed_dep_builds(
             unreviewed.push(UnreviewedBuild {
                 spec_key,
                 suspicions: aube_scripts::sniff_lifecycle(&dep_manifest),
+                look_alike: policy.look_alike_allow(&pkg.name).map(str::to_string),
             });
         }
     }

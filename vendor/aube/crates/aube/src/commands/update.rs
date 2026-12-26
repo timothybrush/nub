@@ -3,14 +3,16 @@ use super::install;
 use super::locked_versions::{LockedGate, LockedPolicy};
 use super::specifier;
 use super::update_picker;
+use crate::diagnostic::IntoDiagnostic;
 use aube_linker::PackageNameMatcher;
-use aube_lockfile::{DepType, LocalSource, LockedPackage, LockfileGraph};
+use aube_lockfile::{DepType, LocalSource, LockedPackage, LockfileGraph, LockfileKind};
 use aube_manifest::PackageJson;
 use aube_registry::{NetworkMode, RegistryPackage};
 use aube_settings::resolved::CatalogMode;
+use aube_util::name_match::pattern_matches;
 use aube_util::pkg::catalog_name;
-use aube_workspace::selector::glob_match;
-use miette::{Context, IntoDiagnostic, miette};
+use aube_workspace::Members;
+use miette::{Context, miette};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
@@ -219,7 +221,7 @@ async fn run_inner(
         Some(ws) if ws != cwd && resolve_shared_workspace_lockfile(&ws) => ws,
         _ => cwd.clone(),
     };
-    let update = Update::at(root, &args, depth, args.pnpmfile_flags().anchored(&cwd))?;
+    let update = Update::at(root, &args, depth)?;
     match update.plan(&cwd, manifest, recursive).await? {
         Planned::Update(project) => update.apply(vec![*project]).await?,
         Planned::Nothing => return Ok(None),
@@ -262,7 +264,6 @@ struct Update<'a> {
     root: PathBuf,
     /// The manifest at `root`.
     manifest: PackageJson,
-    pnpmfile: crate::pnpmfile::PnpmfileFlags,
     lockfile: Option<LockfileGraph>,
     catalogs: super::CatalogMap,
     ignored_optional: BTreeSet<String>,
@@ -333,17 +334,19 @@ impl ProjectUpdate {
 }
 
 impl<'a> Update<'a> {
-    fn at(
-        root: PathBuf,
-        args: &'a UpdateArgs,
-        depth: usize,
-        pnpmfile: crate::pnpmfile::PnpmfileFlags,
-    ) -> miette::Result<Self> {
+    fn at(root: PathBuf, args: &'a UpdateArgs, depth: usize) -> miette::Result<Self> {
         let manifest = super::load_manifest_or_default(&root)?;
         let (workspace, _) = aube_manifest::workspace::load_both(&root).unwrap_or_default();
+        let lockfile_kind = super::lockfile_kind_for_write(&root)?;
         let lockfile = match aube_lockfile::parse_lockfile(&root, &manifest) {
             Ok(mut graph) => {
                 super::ignored_builds::complete_approved_commits(&root, &mut graph)?;
+                if matches!(
+                    lockfile_kind,
+                    LockfileKind::Npm | LockfileKind::NpmShrinkwrap
+                ) {
+                    drop_deleted_members(&mut graph, &root);
+                }
                 Some(graph)
             }
             // Written again without them, it would drop the other projects.
@@ -363,13 +366,12 @@ impl<'a> Update<'a> {
         Ok(Update {
             args,
             depth,
-            pnpmfile,
             lockfile,
             catalogs: super::load_workspace_catalogs(&root)?,
             ignored_optional: aube_manifest::effective_ignored_optional_dependencies(
                 &manifest, &workspace,
             ),
-            lockfile_kind: super::lockfile_kind_for_write(&root)?,
+            lockfile_kind,
             workspace: match crate::dirs::find_workspace_root(&root) {
                 Some(workspace) if args.latest && links_by_range => {
                     let mut dirs = aube_workspace::find_workspace_packages(&workspace)
@@ -1188,7 +1190,7 @@ impl<'a> Update<'a> {
         let (mut resolver, hooks) = super::ResolveHooks::attach(
             resolver,
             &self.root,
-            &self.pnpmfile,
+            &args.pnpmfile_flags(),
             self.lockfile.as_ref(),
             &self.manifest,
         )
@@ -1204,15 +1206,8 @@ impl<'a> Update<'a> {
         // A project with a lockfile of its own needs the members too: a
         // `workspace:<name>@<range>` alias is rewritten to its target's directory
         // (nubjs/nub#721).
-        let (workspace_versions, workspace_dirs) = workspace_members(&self.root)?;
-        let mut member_importers = BTreeMap::new();
-        for (name, dir) in &workspace_dirs {
-            let importer = super::workspace_importer_path(&self.root, dir)?;
-            member_importers.insert(name.clone(), importer);
-        }
-        resolver = resolver
-            .with_project_root(self.root.clone())
-            .with_workspace_member_importers(member_importers);
+        let members = workspace_members(&self.root)?;
+        resolver = resolver.with_project_root(self.root.clone());
 
         let mut manifests: Vec<(String, PackageJson)> = Vec::new();
         for project in &projects {
@@ -1265,7 +1260,9 @@ impl<'a> Update<'a> {
                     &importer,
                     &mut manifest,
                     &self.declared(&importer, &unpinned),
-                    |name, spec| resolver.override_decides(&importer, &unpinned, name, spec),
+                    |name, spec| {
+                        resolver.override_decides(&members, &importer, &unpinned, name, spec)
+                    },
                 );
                 member_pins.push((importer.clone(), pins));
                 manifests.push((importer, manifest));
@@ -1307,18 +1304,29 @@ impl<'a> Update<'a> {
                 let asks = self.declared(&project.importer, &project.asks);
                 let decided = |key: &&String| {
                     asks.get(*key).is_some_and(|(spec, _)| {
-                        resolver.override_decides(&project.importer, &project.asks, key, spec)
+                        let (path, manifest) = (&project.importer, &project.asks);
+                        resolver.override_decides(&members, path, manifest, key, spec)
                     })
                 };
                 project.keys.iter().filter(decided).cloned().collect()
             })
             .collect();
         let mut graph = resolver
-            .resolve_workspace(&manifests, reused.as_ref(), &workspace_versions)
+            .resolve_workspace(&manifests, reused.as_ref(), &members)
             .await
             .map_err(miette::Report::new)
             .wrap_err("failed to resolve dependencies")?;
         install::warn_replaced_members(self.lockfile_kind, &replaced);
+        if cfg!(debug_assertions) {
+            super::member_links::assert_members_linked(
+                &self.root,
+                self.lockfile_kind,
+                &self.asks_before(&manifests, &projects),
+                &graph,
+                self.lockfile.as_ref(),
+                &Default::default(),
+            );
+        }
         for (importer, pins) in &member_pins {
             for dep in graph.importers.get_mut(importer).into_iter().flatten() {
                 if let Some((_, spec)) = pins.iter().find(|(name, _)| *name == dep.name) {
@@ -1401,9 +1409,31 @@ impl<'a> Update<'a> {
             .iter()
             .find(|project| project.importer == ".")
             .map_or(&self.manifest, |project| &project.manifest);
-        install::finalize_lockfile_graph(&self.root, &mut graph, manifest, &self.pnpmfile).await?;
+        let pnpmfile = args.pnpmfile_flags();
+        install::finalize_lockfile_graph(&self.root, &mut graph, manifest, &pnpmfile).await?;
         super::write_and_log_lockfile(&self.root, &graph, manifest)?;
         Ok(())
+    }
+
+    /// The projects of `manifests` with their ranges from before the command, but without
+    /// those that it names.
+    fn asks_before(
+        &self,
+        manifests: &[(String, PackageJson)],
+        projects: &[ProjectUpdate],
+    ) -> Vec<(String, PackageJson)> {
+        let asks = manifests.iter().filter_map(|(importer, _)| {
+            let mut manifest = self.manifest_of(importer).ok()?;
+            let of_it = projects.iter().filter(|it| it.importer == *importer);
+            for name in of_it.flat_map(|project| project.explicit_specs.keys()) {
+                manifest.dependencies.remove(name);
+                manifest.dev_dependencies.remove(name);
+                manifest.optional_dependencies.remove(name);
+                manifest.peer_dependencies.remove(name);
+            }
+            Some((importer.clone(), manifest))
+        });
+        asks.collect()
     }
 
     fn manifest_of(&self, importer: &str) -> miette::Result<PackageJson> {
@@ -1731,41 +1761,19 @@ fn select_global_updates(
     Ok(by_hash.into_values().collect())
 }
 
-/// Every workspace member, as `name` → version and `name` → its
-/// directory.
-///
-/// One walk fills both, and both are written in the same breath, so
-/// they cannot disagree: the resolver checks a `workspace:` target
-/// against the version map and then reads its directory out of the
-/// other, and a target present in one but not the other reports as
-/// "not in this workspace" while the error itself lists it
-/// (nubjs/nub#721).
-///
-/// Directories rather than importer paths because the caller has to
-/// express them relative to whichever project root its resolve runs
-/// in, which this function cannot know.
-pub(super) fn workspace_members(
-    cwd: &std::path::Path,
-) -> miette::Result<(
-    HashMap<String, String>,
-    BTreeMap<String, std::path::PathBuf>,
-)> {
+/// The projects of the workspace that `cwd` is in, with their paths from there: a project
+/// with a lockfile of its own resolves in its own folder.
+pub(super) fn workspace_members(cwd: &std::path::Path) -> miette::Result<Members> {
     let workspace_root = crate::dirs::find_workspace_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
     let workspace_packages = aube_workspace::find_workspace_packages(&workspace_root)
         .map_err(miette::Report::new)
         .wrap_err("failed to discover workspace packages")?;
-    let mut versions = HashMap::new();
-    let mut dirs = BTreeMap::new();
+    let root_importer = super::workspace_importer_path(cwd, &workspace_root)?;
+    let mut projects = Vec::new();
     // Include the root package itself as a workspace target so
     // sub-packages can use `workspace:*` to depend on it.
     match aube_manifest::PackageJson::from_path(&workspace_root.join("package.json")) {
-        Ok(root) => {
-            if let Some(name) = root.name {
-                let version = root.version.unwrap_or_else(|| "0.0.0".to_string());
-                versions.insert(name.clone(), version);
-                dirs.insert(name, workspace_root.clone());
-            }
-        }
+        Ok(root) => projects.push((root_importer.clone(), root)),
         // Yaml-only workspaces may not have a root package.json;
         // Io errors are expected and silently skipped.
         Err(aube_manifest::Error::Io(..)) => {}
@@ -1777,19 +1785,19 @@ pub(super) fn workspace_members(
         let pkg_manifest = aube_manifest::PackageJson::from_path(&pkg_dir.join("package.json"))
             .map_err(miette::Report::new)
             .wrap_err_with(|| format!("failed to read {}/package.json", pkg_dir.display()))?;
-        if let Some(name) = pkg_manifest.name {
-            let version = pkg_manifest.version.unwrap_or_else(|| "0.0.0".to_string());
-            versions.insert(name.clone(), version);
-            dirs.insert(name, pkg_dir);
-        } else {
+        let Some(pkg_manifest) = super::named_member(&pkg_dir, pkg_manifest) else {
+            continue;
+        };
+        if pkg_manifest.name.is_none() {
             tracing::warn!(
                 code = aube_codes::warnings::WARN_AUBE_WORKSPACE_PACKAGE_MISSING_NAME,
                 "workspace package at {} has no 'name' field; skipping workspace version registration",
                 pkg_dir.display()
             );
         }
+        projects.push((super::workspace_importer_path(cwd, &pkg_dir)?, pkg_manifest));
     }
-    Ok((versions, dirs))
+    Ok(Members::new(&projects, &root_importer))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2418,8 +2426,7 @@ async fn run_filtered(
 
         super::retarget_cwd(&root)?;
         let lock = super::take_install_project_lock(&root)?;
-        let pnpmfile = args.pnpmfile_flags().anchored(&root);
-        let update = Update::at(root, &args, depth, pnpmfile)?;
+        let update = Update::at(root, &args, depth)?;
         let mut projects = Vec::new();
         for pkg in matched {
             match update
@@ -2529,7 +2536,7 @@ fn record_recursive_catalog_choices(
 }
 
 fn resolve_shared_workspace_lockfile(cwd: &std::path::Path) -> bool {
-    super::with_settings_ctx(cwd, aube_settings::resolved::shared_workspace_lockfile)
+    super::with_settings_ctx(cwd, super::install::shares_lockfile)
 }
 
 /// `updated` (the resolve of the projects an update covers, with its own top-level
@@ -2645,8 +2652,8 @@ fn expand_patterns(
         args.iter()
             .fold(all.then_some(None), |found, (name, spec)| {
                 match name.strip_prefix('!') {
-                    Some(name) if glob_match(name, candidate) => None,
-                    None if found.is_none() && glob_match(name, candidate) => Some(*spec),
+                    Some(name) if pattern_matches(name, candidate) => None,
+                    None if found.is_none() && pattern_matches(name, candidate) => Some(*spec),
                     _ => found,
                 }
             })
@@ -2666,6 +2673,18 @@ fn expand_patterns(
         }
     }
     expanded
+}
+
+/// Drop the members whose folder is gone, as npm's update does. The writer leaves out such
+/// a member's own entry in any case, and what only it needed would stay.
+fn drop_deleted_members(locked: &mut LockfileGraph, root: &Path) {
+    let folders = locked.file_link_importers();
+    let folders: BTreeSet<String> = folders.into_iter().map(str::to_string).collect();
+    locked.importers.retain(|importer, _| {
+        importer == "."
+            || folders.contains(importer)
+            || root.join(importer).join("package.json").is_file()
+    });
 }
 
 /// The projects with a package whose required dependency `locked` has no entry for.
@@ -3313,25 +3332,18 @@ mod tests {
         )
         .unwrap();
 
-        let versions = workspace_members(root).unwrap().0;
-        assert_eq!(versions.get("@my/root").unwrap(), "2.0.0");
-        assert_eq!(versions.get("@my/lib").unwrap(), "1.0.0");
-        assert_eq!(versions.len(), 2);
+        let members = workspace_members(root).unwrap();
+        assert_eq!(members.get("@my/root").unwrap().version, "2.0.0");
+        assert_eq!(members.get("@my/lib").unwrap().version, "1.0.0");
+        assert_eq!(members.iter().count(), 2);
     }
 
-    /// The directory map has to cover exactly the members the version map
-    /// does — a target in one but not the other is what made a
-    /// member-scoped `up` report a sibling as "not in this workspace"
-    /// while listing it as present (nubjs/nub#721).
-    ///
-    /// The second half pins the property the caller depends on: a
-    /// directory expressed against the resolve's project root yields that
-    /// frame's importer key, and the answer DIFFERS per frame — from the
-    /// workspace root `@my/lib` is `packages/lib`, from a sibling member
-    /// it is `../lib`. Gating the map on one frame is what left #721
-    /// reproducing under `shared-workspace-lockfile=false`.
+    /// The path of a project DIFFERS by the project that the resolve runs in: from the
+    /// workspace root `@my/lib` is `packages/lib`, from a sibling member it is `../lib`.
+    /// An update under `shared-workspace-lockfile=false` runs in a member
+    /// (nubjs/nub#721).
     #[test]
-    fn workspace_members_maps_every_member_to_its_directory() {
+    fn workspace_members_are_seen_from_the_project_that_resolves() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         std::fs::write(
@@ -3353,31 +3365,18 @@ mod tests {
             .unwrap();
         }
 
-        let (versions, dirs) = workspace_members(root).unwrap();
-        let mut named: Vec<&String> = versions.keys().collect();
-        named.sort();
-        let mut mapped: Vec<&String> = dirs.keys().collect();
-        mapped.sort();
-        assert_eq!(
-            named, mapped,
-            "every member with a version must also have a directory"
-        );
-
-        // Resolving from the workspace root — what a shared-lockfile
-        // member-scoped update uses.
-        let from_root =
-            |name: &str| crate::commands::workspace_importer_path(root, &dirs[name]).unwrap();
-        assert_eq!(from_root("@my/root"), ".");
-        assert_eq!(from_root("@my/lib"), "packages/lib");
-
-        // Resolving from a member — what an update under
-        // `shared-workspace-lockfile=false` uses. Same map, different
-        // frame, so the alias target has to come out `../lib`.
-        let app = root.join("packages/app");
-        assert_eq!(
-            crate::commands::workspace_importer_path(&app, &dirs["@my/lib"]).unwrap(),
-            "../lib"
-        );
+        for (from, expected) in [
+            (".", [".", "packages/app", "packages/lib"]),
+            ("packages/app", ["../..", ".", "../lib"]),
+        ] {
+            let members = workspace_members(&root.join(from)).unwrap();
+            let paths = ["@my/root", "@my/app", "@my/lib"].map(|name| {
+                let member = members.get(name).unwrap();
+                assert_eq!(member.is_root, name == "@my/root", "{name} from {from}");
+                member.importer.as_str()
+            });
+            assert_eq!(paths, expected, "from {from}");
+        }
     }
 
     #[test]
@@ -3397,9 +3396,9 @@ mod tests {
         )
         .unwrap();
 
-        let versions = workspace_members(root).unwrap().0;
-        assert_eq!(versions.get("@my/root").unwrap(), "0.0.0");
-        assert_eq!(versions.get("@my/lib").unwrap(), "1.0.0");
+        let members = workspace_members(root).unwrap();
+        assert_eq!(members.get("@my/root").unwrap().version, "0.0.0");
+        assert_eq!(members.get("@my/lib").unwrap().version, "1.0.0");
     }
 
     #[test]
@@ -3419,10 +3418,10 @@ mod tests {
         )
         .unwrap();
 
-        let versions = workspace_members(root).unwrap().0;
-        assert_eq!(versions.len(), 1);
-        assert_eq!(versions.get("@my/lib").unwrap(), "1.0.0");
-        assert!(!versions.contains_key("@my/root"));
+        let members = workspace_members(root).unwrap();
+        assert_eq!(members.iter().count(), 1);
+        assert_eq!(members.get("@my/lib").unwrap().version, "1.0.0");
+        assert!(members.get("@my/root").is_none());
     }
 
     #[test]
@@ -3443,9 +3442,9 @@ mod tests {
         )
         .unwrap();
 
-        let versions = workspace_members(root).unwrap().0;
-        assert_eq!(versions.get("@my/root").unwrap(), "3.0.0");
-        assert_eq!(versions.get("@my/docs").unwrap(), "1.0.0");
+        let members = workspace_members(root).unwrap();
+        assert_eq!(members.get("@my/root").unwrap().version, "3.0.0");
+        assert_eq!(members.get("@my/docs").unwrap().version, "1.0.0");
     }
 
     #[test]

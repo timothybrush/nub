@@ -5,8 +5,9 @@
 //! and filters them with simple selector predicates. No registry or security
 //! service calls are made.
 
+use crate::diagnostic::IntoDiagnostic;
 use aube_lockfile::{DepType, DirectDep, LocalSource, LockedPackage, LockfileGraph};
-use miette::{Context, IntoDiagnostic, miette};
+use miette::{Context, miette};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -114,13 +115,6 @@ fn selected_importers(
 
     let workspace_pkgs = aube_workspace::find_workspace_packages(root)
         .map_err(|e| miette!("failed to discover workspace packages: {e}"))?;
-    if workspace_pkgs.is_empty() {
-        return Err(miette!(
-            "{}: --filter requires a workspace root (aube-workspace.yaml, pnpm-workspace.yaml, or package.json with a `workspaces` field) at or above {}",
-            aube_util::cmd("query"),
-            root.display()
-        ));
-    }
     let selected = super::select_projects(root, &workspace_pkgs, filter, "query")?;
     if selected.is_empty() {
         super::no_projects_matched(root, filter, super::NoMatchReport::Quiet)?;

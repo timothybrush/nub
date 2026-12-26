@@ -1,8 +1,9 @@
 use super::add_supply_chain::AdvisoryVerdict;
 use super::locked_versions::{LockedGate, LockedPolicy, runs_scripts_when_fetched};
 use super::{make_client, specifier};
+use crate::diagnostic::IntoDiagnostic;
 use crate::progress::InstallProgress;
-use miette::{Context, IntoDiagnostic, miette};
+use miette::{Context, miette};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 
@@ -26,7 +27,6 @@ mod index_remap;
 mod layout;
 mod lifecycle;
 mod link;
-mod lockfile_dir;
 mod lockfile_write_overlap;
 mod materialize;
 // `pub` (not `pub(crate)`) so an embedder whose `current_exe()` is the binary
@@ -34,6 +34,7 @@ mod materialize;
 // the re-entry by module path as well as through `embed`. Standalone aube
 // reaches it the same way; widening visibility changes no behavior.
 pub mod node_gyp_bootstrap;
+mod own_stack;
 mod resolve;
 pub(crate) mod settings;
 mod side_effects_cache;
@@ -43,15 +44,16 @@ mod sweep;
 mod unreviewed_builds;
 mod workspace;
 
-pub(crate) use resolve::{check_patch_drift, read_replaced_members, warn_replaced_members};
+pub(crate) use resolve::{lacks_what_projects_ask, read_replaced_members, warn_replaced_members};
 pub(crate) use unreviewed_builds::defer_ignored_builds;
 
+pub use crate::patches::refuse_yarn_patches;
 use advisory::resolve_osv_routing_settings;
 pub use args::{EmbedderInstallOverrides, InstallArgs, InstallOptions, ProjectStages};
 pub(crate) use bin_linking::{
-    LinkDepBinsInput, ManagedBinLinks, PkgJsonCache, dep_modules_dir_for, is_built, link_dep_bins,
-    materialized_pkg_dir, packages_in, project_published_from, remove_managed_bin_links,
-    remove_unclaimed_preserved_bin_links, unbuilt_links,
+    LinkDepBinsInput, ManagedBinLinks, PkgJsonCache, bin_links_changed_by_scripts,
+    dep_modules_dir_for, is_built, link_dep_bins, materialized_pkg_dir, packages_in,
+    project_published_from, remove_undeclared_bin_links, unbuilt_links,
 };
 pub(crate) use bin_sweep::{dangling_commands, remove_commands};
 pub use control::{
@@ -73,16 +75,19 @@ pub(crate) use lifecycle::{
     run_dep_lifecycle_scripts, run_importer_lifecycle,
 };
 use lifecycle::{resolve_link_strategy, run_import_on_blocking, run_root_lifecycle_script};
-pub use resolve::{backfill_imported_graph, record_overrides};
+pub use resolve::{
+    adapt_projects, backfill_imported_graph, members_to_link, record_overrides, refuse_to_convert,
+};
 pub(crate) use sweep::linked_entries;
 pub use workspace::{
     fold_project_lockfile, import_destinations, projects_missing_from,
     unshared_lockfile_workspace_root, write_imported_lockfile,
 };
 pub(crate) use workspace::{
-    importer_project_dir, link_projects_of_update, link_workspace_projects,
-    order_lifecycle_manifests, parse_installed_graph, parse_member_lockfile_with_kind,
-    parse_project_lockfile, per_project_lockfile_root, project_lockfile_graph,
+    importer_project_dir, into_workspace_frame, link_npm_peers, link_projects_of_update,
+    link_workspace_projects, order_lifecycle_manifests, parse_installed_graph,
+    parse_member_lockfile_with_kind, parse_project_lockfile, per_project_lockfile_root,
+    project_lockfile_graph,
 };
 
 /// Record the project's pnpm pin in `pnpm-lock.yaml`'s env document after
@@ -90,12 +95,11 @@ pub(crate) use workspace::{
 /// [`crate::package_manager_pin`]). Best-effort like the runtime pin: an
 /// offline install that cannot resolve the pinned pnpm warns and goes on.
 pub(crate) async fn sync_package_manager_pin(
-    lockfile_dir: &std::path::Path,
+    cwd: &std::path::Path,
     network_mode: aube_registry::NetworkMode,
 ) {
-    if let Err(error) =
-        crate::package_manager_pin::sync_pnpm_env_lockfile(lockfile_dir, network_mode).await
-    {
+    use crate::package_manager_pin::sync_pnpm_env_lockfile;
+    if let Err(error) = sync_pnpm_env_lockfile(cwd, network_mode).await {
         tracing::warn!(
             code = aube_codes::warnings::WARN_AUBE_PACKAGE_MANAGER_PIN_NOT_RECORDED,
             "could not record the pinned pnpm in pnpm-lock.yaml: {error:?}"
@@ -115,55 +119,41 @@ fn bun_project_trusts(
 }
 
 /// Record in a lockfile that is up to date otherwise what its package manager takes
-/// from `package.json` on every install: the pinned pnpm, or what a Bun project
-/// trusts.
+/// from `package.json` on every install: the fields it copies (`edited`), the pinned
+/// pnpm, or what a Bun project trusts.
+#[allow(clippy::too_many_arguments)]
 async fn sync_with_manifests(
-    lockfile_dir: &std::path::Path,
+    cwd: &std::path::Path,
     kind: aube_lockfile::LockfileKind,
     graph: &aube_lockfile::LockfileGraph,
     manifests: &[(String, aube_manifest::PackageJson)],
     manifest: &aube_manifest::PackageJson,
+    edited: Option<&aube_lockfile::EditedLockfile>,
     network_mode: aube_registry::NetworkMode,
 ) -> miette::Result<()> {
+    if let Some(edited) = edited {
+        edited
+            .write()
+            .map_err(miette::Report::new)
+            .wrap_err("failed to write lockfile")?;
+    }
     if kind == aube_lockfile::LockfileKind::Pnpm {
-        sync_package_manager_pin(lockfile_dir, network_mode).await;
+        sync_package_manager_pin(cwd, network_mode).await;
     } else if bun_project_trusts(kind, graph, manifests) {
-        aube_lockfile::sync_trusted_dependencies(lockfile_dir, manifest)
+        aube_lockfile::sync_trusted_dependencies(cwd, manifest)
             .map_err(miette::Report::new)
             .wrap_err("failed to write lockfile")?;
     }
     Ok(())
 }
 
-pub(crate) fn resolve_active_lockfile_dir(
-    cwd: &std::path::Path,
-    manifest: &aube_manifest::PackageJson,
-    settings_ctx: &aube_settings::ResolveCtx<'_>,
-) -> miette::Result<std::path::PathBuf> {
-    layout::resolve_lockfile_location(cwd, manifest, settings_ctx).map(|(dir, _)| dir)
-}
-
-/// The lockfile of the project at `cwd`, wherever `lockfileDir` puts it, with the
-/// project as its `.`.
-pub(crate) fn read_active_lockfile(
-    cwd: &std::path::Path,
-    manifest: &aube_manifest::PackageJson,
-) -> miette::Result<aube_lockfile::LockfileGraph> {
-    let (dir, importer) = super::with_settings_ctx(cwd, |ctx| {
-        layout::resolve_lockfile_location(cwd, manifest, ctx)
-    })?;
-    let mut graph = aube_lockfile::parse_lockfile(&dir, manifest).map_err(miette::Report::new)?;
-    graph.rename_importer(&importer, ".");
-    Ok(graph)
-}
-use lockfile_dir::{
-    parse_lockfile_dir_remapped_with_kind_and_options, write_lockfile_dir_remapped,
-};
+pub(crate) use layout::{configured_lockfile_dir, shares_lockfile};
 use materialize::{
     GvsPrewarmInputs, MaterializeSender, VirtualStorePlanInputs, combine_install_pipeline_errors,
     plan_virtual_store, spawn_gvs_prewarm,
 };
 pub(crate) use settings::PeerDependencyRules;
+pub(crate) use settings::allowed_sources;
 pub(crate) use settings::declared_overrides;
 pub(crate) use settings::maybe_cleanup_unused_catalogs;
 pub(crate) use settings::resolve_catalog_prune;
@@ -191,7 +181,7 @@ use startup::{
 use summary::print_already_up_to_date;
 use workspace::{
     discover_workspace_plan, filter_graph_to_importers, fold_member_lockfiles,
-    per_project_write_selection, project_hook_importers, write_per_project_lockfiles,
+    per_project_write_selection, project_hook_importers,
 };
 
 /// Process-global toggle for the warm-relink store verification depth.
@@ -438,6 +428,27 @@ mod reentrancy_tests {
         assert!(second.path().join("aube-lock.yaml").is_file());
     }
 
+    #[test]
+    fn an_install_inside_another_one_leaves_its_stack_alone() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(project.path().join("package.json"), "{}\n").unwrap();
+        let options = explicit_options(project.path());
+
+        let outer = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                runtime.block_on(crate::dep_chain::scope(run(options)))
+            })
+            .unwrap();
+
+        outer.join().unwrap().unwrap();
+        assert!(project.path().join("aube-lock.yaml").is_file());
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn guarded_installs_can_run_concurrently() {
         let first = tempfile::tempdir().unwrap();
@@ -557,6 +568,10 @@ impl BuildKeys {
         self.trusted
             .extend(earlier.trusted.into_iter().filter(is_kept));
         self
+    }
+
+    pub(crate) fn names_any(&self) -> bool {
+        !self.packages.is_empty()
     }
 
     /// Whether the package has the path the engine of `node_version` builds it on.
@@ -761,19 +776,23 @@ async fn run_scoped(
     lock: &super::project_lock::ProjectLock,
 ) -> miette::Result<()> {
     let nested = lock.is_nested();
-    let control = opts.control.clone();
-    // Box the large install state machine before stacking task-local scopes.
-    // Keeping it inline overflowed a Tokio worker stack in the parallel-install
-    // regression test once runtime and script-settings scopes were added.
-    let install = Box::pin(run_inner(opts, cwd, nested));
-    control::scope(
-        control,
-        crate::runtime::scope(aube_scripts::scope(
-            lock.token(),
-            crate::dep_chain::scope(install),
-        )),
-    )
-    .await
+    let token = lock.token();
+    let start = move || {
+        let control = opts.control.clone();
+        // Box the large install state machine before stacking task-local scopes.
+        // Keeping it inline overflowed a Tokio worker stack in the parallel-install
+        // regression test once runtime and script-settings scopes were added.
+        let install = Box::pin(run_inner(opts, cwd, nested));
+        control::scope(
+            control,
+            crate::runtime::scope(aube_scripts::scope(token, crate::dep_chain::scope(install))),
+        )
+    };
+    if crate::dep_chain::is_inside_install() {
+        own_stack::run(start).await
+    } else {
+        start().await
+    }
 }
 
 async fn run_inner(
@@ -806,21 +825,14 @@ async fn run_inner(
     if !opts.dry_run {
         apply_force_state_reset(&cwd, &opts)?;
     }
-    // The pnpmfiles this install will run, resolved here because the
-    // `preResolution` gate below needs them before the settings context
-    // exists, and because a named one that is missing fails the install
-    // before anything else, as in pnpm. Re-resolved at each hook call site.
-    let early_pnpmfile_paths = crate::pnpmfile::Pnpmfiles::resolve(
-        &cwd,
-        if opts.pre_resolution_hook_already_ran {
-            Some(true)
-        } else {
-            opts.ignore_pnpmfile
-        },
-        opts.pnpmfile.as_deref(),
-        opts.global_pnpmfile.as_deref(),
-    )?
-    .ordered();
+    // The pnpmfiles this install runs. pnpm loads them before anything else, so a
+    // lifecycle script can't add one, and a named one that is missing fails here.
+    let pnpmfiles = opts.pnpmfiles(&cwd)?;
+    let pnpmfile_paths = pnpmfiles.ordered();
+    let pre_resolution_paths: &[std::path::PathBuf] = match opts.pre_resolution_hook_already_ran {
+        true => &[],
+        false => &pnpmfile_paths,
+    };
     // pnpm calls `preResolution` on every install, before it decides
     // whether the lockfile is up to date — the hook is how a pnpmfile
     // observes (and logs) the lockfile it is about to resolve against.
@@ -831,7 +843,7 @@ async fn run_inner(
     // without `preResolution`, and every project without a pnpmfile at
     // all, keeps the fast path untouched.
     let pre_resolution_hook_declared =
-        crate::pnpmfile::any_declares_hook(&early_pnpmfile_paths, "preResolution").await;
+        crate::pnpmfile::any_declares_hook(pre_resolution_paths, "preResolution").await;
 
     // The warm path historically tolerates workspace fields that cannot be
     // deserialized into the typed config as long as the raw settings needed
@@ -842,15 +854,17 @@ async fn run_inner(
     let fast_path_settings_ctx =
         files.ctx(&fast_path_workspace, &opts.env_snapshot, &opts.cli_flags);
 
-    // An argumentless `update` that runs the projects' hooks is a full
-    // install to pnpm, which runs them even when nothing changed.
-    let update_runs_project_hooks =
-        opts.script_command == "update" && !opts.skip_root_lifecycle && !nested;
+    // An argumentless `update` or a `dedupe` that runs the projects' hooks is a
+    // full install to pnpm, which runs them even when nothing changed.
+    let command_runs_project_hooks =
+        matches!(opts.script_command, "update" | "dedupe") && !opts.skip_root_lifecycle && !nested;
     // `rebuild` links a tree whose state is current: another Node builds a
     // package on another path.
     let links_to_build = opts.source_scripts.is_some();
-    let decline_fast_path =
-        opts.dry_run || pre_resolution_hook_declared || update_runs_project_hooks || links_to_build;
+    let decline_fast_path = opts.dry_run
+        || pre_resolution_hook_declared
+        || command_runs_project_hooks
+        || links_to_build;
     let fast_path_total = if decline_fast_path {
         None
     } else {
@@ -991,28 +1005,31 @@ async fn run_inner(
     }
 
     let layout::InstallLayoutConfig {
-        lockfile_dir,
-        lockfile_importer_key,
         modules_dir_name,
         aube_dir,
         lockfile_enabled,
+        lockfile_kept,
         shared_workspace_lockfile,
         lockfile_only_effective,
         lockfile_include_tarball_url,
     } = layout::resolve_install_layout(
         &cwd,
-        &manifest,
         &settings_ctx,
         opts.lockfile_only,
         opts.strict_no_lockfile,
     )?;
+    // CI freezes a lockfile somebody committed. The kept one follows `package.json`.
+    let mode = match mode {
+        FrozenMode::Frozen if lockfile_kept => FrozenMode::Prefer,
+        mode => mode,
+    };
 
     if !opts.dry_run {
         merge_branch_lockfiles_if_needed(
             &cwd,
             &manifest,
             &settings_ctx,
-            lockfile_enabled,
+            lockfile_enabled && !lockfile_kept,
             opts.merge_git_branch_lockfiles,
         )?;
     }
@@ -1076,8 +1093,12 @@ async fn run_inner(
     let manifests = workspace_plan.manifests;
     let mut manifest_reads = workspace_plan.manifest_reads;
     manifest_reads.extend(root_read.map(|read| (".".to_string(), read)));
-    let ws_package_versions = workspace_plan.ws_package_versions;
-    let ws_dirs = workspace_plan.ws_dirs;
+    let left_out = workspace_plan.left_out;
+    let members = workspace_plan.members;
+    let ws_dirs: BTreeMap<String, std::path::PathBuf> = members
+        .iter()
+        .map(|(name, it)| (name.to_string(), importer_project_dir(&cwd, &it.importer)))
+        .collect();
     let lifecycle_manifests = workspace_plan.lifecycle_manifests;
     let default_trust_enabled = aube_settings::resolved::default_trust(&settings_ctx);
     // The setting's env and `.npmrc` sources, not only the CLI flag, decide
@@ -1191,16 +1212,50 @@ async fn run_inner(
     // with no declaration — fails the install here with a structured
     // error before anything is resolved or written. Must happen before
     // the `--lockfile-only` block so that path doesn't bypass the
-    // format-preserving write logic. Skipped when `lockfile=false` —
-    // no lockfile is read and no format is preserved, so the install
-    // always writes nothing (see below).
+    // format-preserving write logic. Skipped without any lockfile, since
+    // nothing is written then (see below).
     let source_kind_before = if lockfile_enabled {
-        crate::commands::resolve_lockfile_kind_for_write(&lockfile_dir)?
+        crate::commands::resolve_lockfile_kind_for_write(&cwd)?
     } else {
         None
     };
     let write_kind =
         source_kind_before.unwrap_or_else(|| super::default_lockfile_kind(&settings_ctx));
+    let member_lockfiles = !shared_workspace_lockfile && has_workspace;
+    let lockfile_projects = if member_lockfiles {
+        let projects = manifests.iter();
+        projects
+            .map(|(importer, _)| importer_project_dir(&cwd, importer))
+            .collect()
+    } else {
+        vec![cwd.clone()]
+    };
+    if !lockfile_kept && !opts.dry_run && mode != FrozenMode::Frozen {
+        for project in &lockfile_projects {
+            crate::state::restore_kept_lockfile(project, write_kind, &settings_ctx)
+                .into_diagnostic()
+                .wrap_err("failed to write lockfile")?;
+        }
+    }
+    // Once `legacy-peer-deps` is switched, npm's next install takes the peers out of its
+    // lockfile or adds them. A frozen one leaves the file as it is.
+    let without_peers = aube_util::engine_context().legacy_peer_deps;
+    let lockfile_before = cwd.join(write_kind.filename());
+    let peers_switched = lockfile_enabled
+        && write_kind.is_npm()
+        && match without_peers {
+            true => aube_lockfile::npm::marks_peers(&lockfile_before),
+            false => {
+                aube_lockfile::on_disk(&lockfile_before).exists()
+                    && crate::state::read_state_legacy_peer_deps(&cwd)
+            }
+        };
+    let peers_unlocked = peers_switched && !without_peers;
+    let rewrite_lockfile = opts.rewrite_lockfile || peers_switched;
+    let mode = match mode {
+        FrozenMode::Prefer if peers_switched => FrozenMode::Fix,
+        mode => mode,
+    };
     let optional_filter =
         settings::optional_filter(&manifest, &ws_config_shared, &settings_ctx, write_kind);
 
@@ -1214,8 +1269,8 @@ async fn run_inner(
     // opposite of what pnpm/bun's default `install` does.
     //
     // Every mode but Frozen: `--no-frozen-lockfile`, `--force` and
-    // `preferFrozenLockfile: false` always resolve, and keep the locked
-    // versions as pnpm 10, 11 and 12 do. `update` is what upgrades. Frozen
+    // `preferFrozenLockfile: false` resolve (see `resolve::Reuse` for pnpm's
+    // exceptions), and keep the locked versions. `update` is what upgrades. Frozen
     // takes the lockfile as it is and never calls the resolver, except where
     // only the lockfile is wanted.
     //
@@ -1233,13 +1288,7 @@ async fn run_inner(
         parsed: lockfile_pre_parse,
         conflicted: lockfile_conflicted,
     } = if reads_lockfile {
-        resolve::pre_parse_lockfile(
-            mode,
-            &lockfile_dir,
-            &lockfile_importer_key,
-            &manifest,
-            lockfile_parse_options,
-        )?
+        resolve::pre_parse_lockfile(mode, &cwd, &manifest, lockfile_parse_options)?
     } else {
         Default::default()
     };
@@ -1248,7 +1297,6 @@ async fn run_inner(
     // check and the resolver hint read it: a root-only graph is stale against
     // every member manifest, so each install re-resolved the members from
     // scratch and dropped their locked versions.
-    let member_lockfiles = !shared_workspace_lockfile && has_workspace;
     let mut lockfile_pre_parse = if member_lockfiles && reads_lockfile {
         // A member left out for a config mismatch keeps the graph stale.
         let options = lockfile_parse_options;
@@ -1279,12 +1327,6 @@ async fn run_inner(
     // The `pnpmfileChecksum` a reused pnpm lockfile must record: the same
     // files and the same function the write path stamps with, so a lockfile
     // this install writes reads back fresh.
-    let pnpmfiles = crate::pnpmfile::Pnpmfiles::resolve(
-        &cwd,
-        opts.ignore_pnpmfile,
-        opts.pnpmfile.as_deref(),
-        opts.global_pnpmfile.as_deref(),
-    )?;
     let pnpmfile_checksum = pnpmfiles.lockfile_checksum().await;
 
     // `preResolution` runs here — once, on every install, before any
@@ -1298,14 +1340,13 @@ async fn run_inner(
     // is deliberately `None` under `--frozen-lockfile`, which resolves
     // nothing, but `wantedLockfile` is the file, not the subset the resolver
     // is willing to reuse, so parse for the hook when one is declared and
-    // nothing has been parsed yet. Under `lockfile=false` there is
-    // deliberately no lockfile to show, and pnpm passes an empty one there too.
+    // nothing has been parsed yet. Under `lockfile=false` that is the kept one,
+    // as pnpm falls back to its own record in `node_modules`.
     {
         let hook_lockfile =
             if pre_resolution_hook_declared && lockfile_enabled && lockfile_pre_parse.is_none() {
-                parse_lockfile_dir_remapped_with_kind_and_options(
-                    &lockfile_dir,
-                    &lockfile_importer_key,
+                aube_lockfile::parse_lockfile_with_kind_and_options(
+                    &cwd,
                     &manifest,
                     lockfile_parse_options,
                 )
@@ -1314,21 +1355,11 @@ async fn run_inner(
             } else {
                 None
             };
-        let pnpmfile_paths = crate::pnpmfile::Pnpmfiles::resolve(
-            &cwd,
-            if opts.pre_resolution_hook_already_ran {
-                Some(true)
-            } else {
-                opts.ignore_pnpmfile
-            },
-            opts.pnpmfile.as_deref(),
-            opts.global_pnpmfile.as_deref(),
-        )?
-        .ordered();
         let importer_ids: Vec<String> = manifests.iter().map(|(path, _)| path.clone()).collect();
         super::run_pnpmfile_pre_resolution(
-            &pnpmfile_paths,
+            pre_resolution_paths,
             &cwd,
+            &opts.cli_flags,
             lockfile_pre_parse
                 .as_ref()
                 .map(|(g, _)| g)
@@ -1339,19 +1370,32 @@ async fn run_inner(
         .await?;
     }
 
+    let mut reuse = resolve::Reuse::of(&opts, &settings_ctx, lockfile_pre_parse.as_ref());
+    // A hook that takes or gives the resolved lockfile needs a resolve.
+    if member_lockfiles
+        || pre_resolution_hook_declared
+        || reuse.edits.is_some()
+            && crate::pnpmfile::any_declares_hook(&pnpmfile_paths, "afterAllResolved").await
+    {
+        reuse.edits = None;
+    }
     let compares_lockfile = lockfile_enabled
         && match mode {
             FrozenMode::Frozen => true,
             FrozenMode::Prefer => lockfile_pre_parse.is_some(),
-            FrozenMode::No | FrozenMode::Fix => false,
+            FrozenMode::No | FrozenMode::Fix => reuse.keeps_current || reuse.edits.is_some(),
         };
-    let hooked_manifests = match compares_lockfile {
-        true => pnpmfiles.read_projects(&cwd, &manifests).await?,
-        false => None,
-    };
-    let declared_manifests = hooked_manifests.as_deref().unwrap_or(&manifests);
-    if hooked_manifests.is_some()
-        && lockfile_importer_key == "."
+    let mut read_package = crate::pnpmfile::ReadPackage::default();
+    let mut rewritten_manifests = None;
+    if compares_lockfile {
+        read_package = pnpmfiles.read_package(&cwd).await?;
+        let hook = read_package.hook.as_mut();
+        rewritten_manifests = aube_resolver::rewrite_projects(&manifests, &dependency_policy, hook)
+            .await
+            .map_err(miette::Report::new)?;
+    }
+    let declared_manifests = rewritten_manifests.as_deref().unwrap_or(&manifests);
+    if rewritten_manifests.is_some()
         && let Some((graph, _)) = &mut lockfile_pre_parse
     {
         let projects = aube_lockfile::Projects {
@@ -1361,17 +1405,13 @@ async fn run_inner(
         };
         graph.restore_excluded_links(projects, lockfile_parse_options.plain_ranges);
     }
-    // Withhold the resolver's existing-graph hint when reuse would defeat the
-    // very thing this install is re-resolving for — an age gate being
-    // revalidated, or a packageExtensions edit whose effect only lands when a
-    // packument is fetched. Scoped to real drift, so a steady-state install
-    // keeps full reuse: a lockfile written WITH the extensions already carries
-    // the extended deps, and reusing those is correct.
-    let existing_for_resolver: Option<&aube_lockfile::LockfileGraph> = resolve::existing_graph_hint(
+    let resolve_start = resolve::ResolveStart::new(
         lockfile_pre_parse.as_ref(),
+        mode,
         revalidate_release_policy,
         project_extensions.as_ref(),
         &pnpmfile_checksum,
+        &settings::recorded_settings(&settings_ctx),
     );
 
     // `--lockfile-only` short-circuit. Resolves (or reuses a fresh
@@ -1389,12 +1429,12 @@ async fn run_inner(
             match resolve::select_lockfile_result(resolve::SelectLockfileInput {
                 lockfile_enabled,
                 mode,
+                reuse,
                 cwd: &cwd,
-                lockfile_dir: &lockfile_dir,
-                lockfile_importer_key: &lockfile_importer_key,
                 manifest: &manifest,
                 parse_options: lockfile_parse_options,
                 manifests: declared_manifests,
+                read_package: read_package.hook.as_mut(),
                 ws_config: &ws_config_shared,
                 workspace_catalogs: &workspace_catalogs,
                 is_workspace_project,
@@ -1404,7 +1444,7 @@ async fn run_inner(
                 revalidate_release_policy,
                 project_extensions: project_extensions.as_ref(),
                 pnpmfile_checksum: &pnpmfile_checksum,
-                package_extensions: &dependency_policy.package_extensions,
+                dependency_policy: &dependency_policy,
                 member_lockfiles,
                 install_selection: &|graph| {
                     let scope = LinkScope {
@@ -1414,6 +1454,7 @@ async fn run_inner(
                             link::resolve_node_linker(&settings_ctx)?,
                             &manifests,
                         )),
+                        legacy_peers: None,
                         database_peers: None,
                         optional_peer_hoist: None,
                     };
@@ -1425,12 +1466,15 @@ async fn run_inner(
                         &scope,
                     ))
                 },
+                allowed_sources: optional_filter.sources,
                 strict_no_lockfile: opts.strict_no_lockfile,
                 read_manifest: &|path: &std::path::Path| {
                     aube_manifest::PackageJson::from_path(path).ok()
                 },
                 recorded_settings: &settings::recorded_settings(&settings_ctx),
-            })? {
+            })
+            .await?
+            {
                 Ok(selected) => {
                     super::refuse_misplaced_packages(&cwd, &selected.graph, opts.network_mode)
                         .await?;
@@ -1456,15 +1500,16 @@ async fn run_inner(
             }
         }
         resolve::run_lockfile_only(resolve::LockfileOnlyInput {
-            rewrite_lockfile: opts.rewrite_lockfile,
+            rewrite_lockfile,
+            peers_unlocked,
             picks: &opts.picks,
             cwd: &cwd,
             mode,
-            lockfile_dir: &lockfile_dir,
-            lockfile_importer_key: &lockfile_importer_key,
+            reuse,
             manifest: &manifest,
             manifests: &manifests,
             declared_manifests,
+            read_package: read_package.hook.as_mut(),
             per_project_write_selection: per_project_write_selection.as_ref(),
             ws_config: &ws_config_shared,
             workspace_catalogs: &workspace_catalogs,
@@ -1475,24 +1520,23 @@ async fn run_inner(
             lockfile_conflicted,
             revalidate_release_policy,
             locked_policy: &locked_policy,
-            existing_for_resolver,
+            start: resolve_start,
             write_kind,
             lockfile_enabled,
             lockfile_include_tarball_url,
             shared_workspace_lockfile,
             has_workspace,
             is_workspace_project,
-            ignore_pnpmfile: opts.ignore_pnpmfile,
+            pnpmfiles: &pnpmfiles,
             pnpmfile_checksum: &pnpmfile_checksum,
             network_mode: opts.network_mode,
-            global_pnpmfile: opts.global_pnpmfile.as_deref(),
-            pnpmfile: opts.pnpmfile.as_deref(),
             minimum_release_age_override: opts.minimum_release_age_override,
-            ws_package_versions: &ws_package_versions,
+            members: &members,
             write_lockfile: !opts.dry_run,
             prog_ref,
         })
         .await?;
+        read_package.finish().await;
         return Ok(());
     }
 
@@ -1505,15 +1549,7 @@ async fn run_inner(
     // install on a default project see a spurious `disabled → enabled`
     // transition and wipe `node_modules` (issue #71). `resolve_node_linker`
     // is the same resolver the link phase uses, so the two stay in lockstep.
-    let resolved_node_linker = link::resolve_node_linker(&settings_ctx)?;
-    let relinked_importers = workspace::relinked_importers(&cwd, resolved_node_linker, &manifests);
-    // A member relinked from this resolution gets its lockfile rewritten to
-    // match, or the next `prune` would read the old one.
-    let lockfile_write_selection = per_project_write_selection.as_ref().map(|selected| {
-        let mut write = selected.clone();
-        write.extend(relinked_importers.iter().filter(|i| *i != ".").cloned());
-        write
-    });
+    let requested_node_linker = link::resolve_node_linker(&settings_ctx)?;
     let resolved_hoist = aube_settings::resolved::hoist(&settings_ctx);
     // `hoist_explicit` is `Some` only when hoist was set at some tier above the
     // built-in default (embedder defaults COUNT); under the
@@ -1527,7 +1563,7 @@ async fn run_inner(
     gvs::reject_gvs_layout_contradiction(
         aube_settings::resolved::enable_global_virtual_store(&settings_ctx),
         hoist_explicit,
-        resolved_node_linker,
+        requested_node_linker,
     )?;
     // Resolve the (symlink-vs-disk × hidden-tree) materialization once, soundly:
     // the illegal shared-store-with-hidden-tree state is unrepresentable. Feeds
@@ -1535,14 +1571,42 @@ async fn run_inner(
     // records, so all act on the same values (issue #71 lockstep). The request
     // (`requested_gvs`) is not passed on: a record of it describes a layout the
     // linker may not have built.
-    let materialization = gvs::Materialization::resolve(
-        aube_util::embedder().gvs_over_default_hoist,
-        requested_gvs,
-        resolved_hoist,
-        hoist_explicit,
-        resolved_node_linker,
-    );
+    let materialize = |gvs: bool, node_linker| {
+        gvs::Materialization::resolve(
+            aube_util::embedder().gvs_over_default_hoist,
+            gvs,
+            resolved_hoist,
+            hoist_explicit,
+            node_linker,
+        )
+    };
+    let requested = materialize(requested_gvs, requested_node_linker);
+    let gvs::Layout {
+        node_linker: resolved_node_linker,
+        shared_store,
+    } = gvs::Layout {
+        node_linker: requested_node_linker,
+        shared_store: requested.uses_shared_store(),
+    }
+    .fit_to_drive(
+        &cwd.join(&modules_dir_name),
+        &aube_dir,
+        &super::global_virtual_store_dir_with_ctx(&cwd, &settings_ctx),
+        &settings_ctx,
+    )?;
+    let materialization = materialize(shared_store, resolved_node_linker);
     let effective_gvs = materialization.uses_shared_store();
+    let legacy_peer_deps = aube_util::engine_context().legacy_peer_deps;
+    let removes_outdated_entries =
+        link::removes_outdated_entries(&settings_ctx, resolved_node_linker, &opts);
+    let relinked_importers = workspace::relinked_importers(&cwd, resolved_node_linker, &manifests);
+    // A member relinked from this resolution gets its lockfile rewritten to
+    // match, or the next `prune` would read the old one.
+    let lockfile_write_selection = per_project_write_selection.as_ref().map(|selected| {
+        let mut write = selected.clone();
+        write.extend(relinked_importers.iter().filter(|i| *i != ".").cloned());
+        write
+    });
     if per_project_write_selection
         .as_ref()
         .is_some_and(|selected| selected.is_empty())
@@ -1556,12 +1620,16 @@ async fn run_inner(
     let link_scope = LinkScope {
         optional_filter: &optional_filter,
         projects: linked_projects(&relinked_importers),
+        legacy_peers: (legacy_peer_deps
+            && resolved_node_linker == aube_linker::NodeLinker::Isolated)
+            .then_some(manifests.as_slice()),
         database_peers: settings::resolve_database_peers(
             &settings_ctx,
             resolved_node_linker,
             &dependency_policy,
         ),
-        optional_peer_hoist: (effective_gvs && resolved_hoist).then(|| {
+        // npm's own tree has shown them everything there is to find.
+        optional_peer_hoist: (effective_gvs && resolved_hoist && !legacy_peer_deps).then(|| {
             aube_linker::NamePatterns::new(&aube_settings::resolved::hoist_pattern(&settings_ctx))
         }),
     };
@@ -1577,6 +1645,9 @@ async fn run_inner(
         &settings_ctx,
     );
     let mode_reset_pending = pending_mode_reset.is_some();
+    // The flat layout has no store in the project to fill ahead of the link phase.
+    let skip_prewarm =
+        mode_reset_pending || resolved_node_linker == aube_linker::NodeLinker::Hoisted;
 
     // The fetch-pipelined materializer (`spawn_gvs_prewarm`) must target the
     // SAME virtual store the link phase reads from, or its work is wasted and
@@ -1682,12 +1753,12 @@ async fn run_inner(
     let mut lockfile_result = resolve::select_lockfile_result(resolve::SelectLockfileInput {
         lockfile_enabled,
         mode,
+        reuse,
         cwd: &cwd,
-        lockfile_dir: &lockfile_dir,
-        lockfile_importer_key: &lockfile_importer_key,
         manifest: &manifest,
         parse_options: lockfile_parse_options,
         manifests: declared_manifests,
+        read_package: read_package.hook.as_mut(),
         ws_config: &ws_config_shared,
         workspace_catalogs: &workspace_catalogs,
         is_workspace_project,
@@ -1697,7 +1768,7 @@ async fn run_inner(
         revalidate_release_policy,
         project_extensions: project_extensions.as_ref(),
         pnpmfile_checksum: &pnpmfile_checksum,
-        package_extensions: &dependency_policy.package_extensions,
+        dependency_policy: &dependency_policy,
         member_lockfiles,
         install_selection: &|graph| {
             Ok(selected_for_install(
@@ -1708,12 +1779,17 @@ async fn run_inner(
                 &link_scope,
             ))
         },
+        allowed_sources: optional_filter.sources,
         strict_no_lockfile: opts.strict_no_lockfile,
         read_manifest: &read_for_drift,
         recorded_settings: &settings::recorded_settings(&settings_ctx),
-    })?;
+    })
+    .await?;
+    read_package.finish().await;
+    let mut edited = None;
     if let Ok(selected) = &mut lockfile_result {
         complete_commits(&build_policy, &mut selected.graph);
+        edited = selected.edited.take();
     }
     if mode == FrozenMode::Frozen
         && let Ok(selected) = &lockfile_result
@@ -1721,6 +1797,10 @@ async fn run_inner(
         super::refuse_misplaced_packages(&cwd, &selected.graph, opts.network_mode).await?;
     }
     let selected = lockfile_result.as_ref().ok();
+    if let Some(selected) = selected {
+        let policy = &dependency_policy;
+        resolve::refuse_exotic_subdeps(&selected.graph, &manifests, policy, &settings_ctx)?;
+    }
     resolve::warn_unlinked_members(
         &crate::state::members_installed_as_packages(&cwd),
         selected
@@ -1734,7 +1814,7 @@ async fn run_inner(
         let replaced = resolve::replaced_members(&cwd, graph, *kind, declared_manifests)?;
         warn_replaced_members(*kind, &replaced);
     }
-    let lockfile_behind = selected.is_some_and(|selected| selected.behind);
+    let lockfile_behind = selected.is_some_and(|selected| selected.behind || peers_switched);
 
     // Deprecation messages from freshly-resolved packages. Only the
     // no-lockfile branch below populates this; the lockfile-reuse branch
@@ -1753,7 +1833,7 @@ async fn run_inner(
         std::collections::HashMap::new();
 
     // What the prewarm put into the store, for a check in debug builds.
-    let prewarmed_graph: Option<std::sync::Arc<aube_lockfile::LockfileGraph>>;
+    let mut prewarmed_graph: Option<std::sync::Arc<aube_lockfile::LockfileGraph>>;
     // Captures the prewarm task's `compute_graph_hashes` output so the
     // link phase can reuse it instead of recomputing the same 4-pass
     // BLAKE3 walk over `graph.packages`. Populated by the no-lockfile
@@ -1785,6 +1865,61 @@ async fn run_inner(
     // or after the rare catch-up integrity rewrite joined it early).
     let mut lockfile_write_handle: Option<lockfile_write_overlap::LockfileWriteHandle> = None;
     let mut writes_lockfile = false;
+    // pnpm persists a top-level `time:` block only under `resolution-mode=time-based`;
+    // every other mode writes a `time:`-free lockfile even when the resolver kept
+    // publish times in memory (minimumReleaseAge / trustPolicy / the defaultTrust
+    // floor). Decided once here so EVERY lockfile write below — the main
+    // overlapped/inline write and the catch-up integrity rewrite alike — routes its
+    // graph through `lockfile_graph_for_write(_, persist_times)` and cannot diverge on
+    // the `time:` axis (the integrity rewrite once wrote its own un-stripped clone,
+    // re-introducing `time:`).
+    let persist_times = settings::resolve_resolution_mode(&settings_ctx)
+        == aube_resolver::ResolutionMode::TimeBased;
+    // Takes the full graph, before the host's platform leaves something out.
+    let write_lockfile = |graph: &aube_lockfile::LockfileGraph| -> miette::Result<_> {
+        // Strip `time:` on the writer's view (a clone) WITHOUT mutating the
+        // graph: the `defaultTrust` floor clones it further down and still
+        // needs `graph.times`. Both write paths below consume this same view,
+        // so the overlapped write and the killswitch write stay byte-identical
+        // to each other.
+        let write_graph = lockfile_write_overlap::lockfile_graph_for_write(graph, persist_times);
+        // The serialize + reformat + atomic write is the slowest serial span
+        // before the linker (10-55 ms on large trees). When the overlap is on,
+        // hand it a clone of the prepared graph and run it on a blocking thread
+        // so it overlaps `filter_graph` + the link phase; the handle is joined
+        // before `run_finalize_phase`. `AUBE_DISABLE_LOCKFILE_WRITE_OVERLAP=1`
+        // reverts to the inline serial write — byte-identical output, same error
+        // point, and no extra graph clone (the pre-overlap cost).
+        if lockfile_write_overlap::overlap_enabled() {
+            let write_inputs = lockfile_write_overlap::LockfileWriteInputs {
+                // `into_owned` reuses the `times`-stripped clone when one was
+                // made, so the task owns exactly the bytes the inline path would
+                // have written and the strip costs no second clone.
+                graph: write_graph.into_owned(),
+                manifest: manifest.clone(),
+                manifests: manifests.clone(),
+                cwd: cwd.clone(),
+                write_kind,
+                shared_workspace_lockfile,
+                has_workspace,
+                per_project_write_selection: lockfile_write_selection.clone(),
+                rewrite_lockfile,
+            };
+            return Ok(Some(lockfile_write_overlap::spawn(write_inputs)));
+        }
+        lockfile_write_overlap::write_one(
+            &write_graph,
+            &manifest,
+            &manifests,
+            &cwd,
+            write_kind,
+            shared_workspace_lockfile,
+            has_workspace,
+            lockfile_write_selection.as_ref(),
+            rewrite_lockfile,
+        )?;
+        Ok(None)
+    };
     // An offline install that skipped an optional package for being
     // unavailable must not leave state that lets the next (online) install
     // report "already up to date" without it.
@@ -1816,8 +1951,13 @@ async fn run_inner(
     );
     let (graph, package_indices, cached_count, fetch_count) = match lockfile_result {
         Ok(resolve::SelectedLockfile {
-            mut graph, kind, ..
+            mut graph,
+            kind,
+            has_new_rows,
+            ..
         }) => {
+            // Whole, before the platform and the selection leave something out.
+            let with_new_rows = has_new_rows.then(|| graph.clone());
             // What a classic yarn.lock lacks is resolved, with the resolver this
             // install would use; the graph as locked comes back when anything
             // was, so the new picks are vetted as a fresh resolve's are.
@@ -1994,6 +2134,14 @@ async fn run_inner(
                 false,
             );
             aube_resolver::refuse_locked_git_workspace_names(&lock_install_graph, &cwd)?;
+            aube_resolver::refuse_locked_sources(
+                &lock_install_graph.packages,
+                &lock_install_graph.importers,
+                &optional_filter.sources,
+            )?;
+            if resolved_node_linker == aube_linker::NodeLinker::Hoisted {
+                aube_linker::sys::check_folder_links(&cwd, &lock_install_graph, &ws_dirs)?;
+            }
 
             // Lockfile path: the total is known upfront, so seed the overall
             // bar with the package count and enter the fetch phase.
@@ -2134,6 +2282,7 @@ async fn run_inner(
                 patch_hashes: lock_patch_hashes,
                 node_version: lock_node_version,
                 build_policy: lock_build_policy,
+                removes_outdated_entries,
                 default_trust_enabled,
             })
             .await?;
@@ -2149,13 +2298,10 @@ async fn run_inner(
                 virtual_store_plan: lock_virtual_store_plan.clone(),
                 virtual_store_dir: aube_dir.clone(),
             };
-            let (lock_materialize_tx, lock_materialize_handle) = spawn_gvs_prewarm(
-                mode_reset_pending,
-                locked_gate.cleared(),
-                lock_prewarm_inputs,
-            );
+            let (lock_materialize_tx, lock_materialize_handle) =
+                spawn_gvs_prewarm(skip_prewarm, locked_gate.cleared(), lock_prewarm_inputs);
             let lock_project_local_dep_paths = if effective_gvs {
-                gvs::legacy_vite_project_local_closure(&graph)
+                gvs::legacy_vite_project_local_closure(&lock_install_graph)
             } else {
                 Default::default()
             };
@@ -2245,6 +2391,10 @@ async fn run_inner(
                 None => unreachable!("OSV JoinSet had exactly one spawned task"),
             };
             locked_gate.pass(None).await?;
+            if let Some(mut graph) = with_new_rows {
+                crate::commands::prepare_resolved_graph_for_lockfile_write(&mut graph);
+                lockfile_write_handle = write_lockfile(&graph)?;
+            }
             tracing::debug!(
                 "phase:fetch {:.1?} ({fetched} packages){}",
                 phase_start.elapsed(),
@@ -2327,13 +2477,6 @@ async fn run_inner(
             let stream_capacity = fetch_network_concurrency.saturating_mul(16).max(1024);
             let (resolver, mut resolved_rx) =
                 aube_resolver::Resolver::with_stream_capacity(client, stream_capacity);
-            let pnpmfile_paths = crate::pnpmfile::Pnpmfiles::resolve(
-                &cwd,
-                opts.ignore_pnpmfile,
-                opts.pnpmfile.as_deref(),
-                opts.global_pnpmfile.as_deref(),
-            )?
-            .ordered();
             // `preResolution` already ran, up where every install path
             // passes through it. Only the `readPackage` host is started
             // here, because it belongs to the resolve that follows.
@@ -2367,7 +2510,8 @@ async fn run_inner(
                 },
                 read_package_hook,
             )?
-            .with_missing_integrity_read(mode == FrozenMode::No)
+            .with_locked_reads(resolve_start.reads)
+            .with_peers_unlocked(peers_unlocked)
             .with_picks(opts.picks.clone())
             .with_linked_manifest_reader({
                 let reads = resolver_reads.clone();
@@ -2391,15 +2535,15 @@ async fn run_inner(
             let fetch_verify_integrity = verify_store_integrity_setting;
             let fetch_strict_integrity = strict_store_integrity_setting;
             let fetch_strict_pkg_content_check = strict_store_pkg_content_check_setting;
-            // Under `No` the resolver reads those from the registry instead.
-            let fetch_locked_without_integrity: std::collections::HashSet<String> =
-                existing_for_resolver
-                    .filter(|_| mode != FrozenMode::No)
-                    .into_iter()
-                    .flat_map(|graph| graph.packages.values())
-                    .filter(|pkg| pkg.integrity.is_none())
-                    .map(|pkg| pkg.registry_key())
-                    .collect();
+            // Unless the resolver reads those from the registry.
+            let fetch_locked_without_integrity: std::collections::HashSet<String> = (resolve_start
+                .graph)
+                .filter(|_| resolve_start.reads == aube_resolver::LockedReads::None)
+                .into_iter()
+                .flat_map(|graph| graph.packages.values())
+                .filter(|pkg| pkg.integrity.is_none())
+                .map(|pkg| pkg.registry_key())
+                .collect();
             let fetch_git_shallow_hosts = resolve_git_shallow_hosts(&settings_ctx);
             let fetch_deploy_all_files = aube_settings::resolved::deploy_all_files(&settings_ctx);
             // Host-side filter for the streaming fetch. The
@@ -2899,7 +3043,7 @@ async fn run_inner(
             let fetch_handle = tokio::spawn(fetch);
 
             // Run resolution (this streams packages to the fetch coordinator).
-            // With an `existing_for_resolver`, it reuses already-pinned
+            // With a lockfile, it reuses already-pinned
             // versions for unchanged specs and only re-resolves entries whose
             // spec drifted.
             aube_util::diag::instant(aube_util::diag::Category::Install, "resolve_begin", None);
@@ -2907,10 +3051,10 @@ async fn run_inner(
                 aube_util::diag::Span::new(aube_util::diag::Category::Install, "phase_resolve");
             let resolve_result = if has_workspace {
                 resolver
-                    .resolve_workspace(&manifests, existing_for_resolver, &ws_package_versions)
+                    .resolve_workspace(&manifests, resolve_start.graph, &members)
                     .await
             } else {
-                resolver.resolve(&manifest, existing_for_resolver).await
+                resolver.resolve(&manifest, resolve_start.graph).await
             }
             .map_err(miette::Report::new)
             .wrap_err("failed to resolve dependencies");
@@ -2920,6 +3064,16 @@ async fn run_inner(
                 return resolve_result.map(|_| unreachable!());
             }
             let mut graph = resolve_result.unwrap();
+            let npm_tree_is_one_file =
+                write_kind.is_npm() && (shared_workspace_lockfile || !has_workspace);
+            crate::commands::member_links::assert_members_linked(
+                &cwd,
+                write_kind,
+                &manifests,
+                &graph,
+                resolve_start.graph,
+                &opts.picks,
+            );
             // Snapshot per-direct-dep packument facts before dropping the
             // resolver — its `cache` field owns the only copy and the
             // install summary printer runs much later, well after the
@@ -2960,6 +3114,7 @@ async fn run_inner(
             if let Some((prior, _)) = lockfile_pre_parse.as_ref() {
                 graph.overlay_metadata_from(prior);
             }
+            graph.record_project_fields(&manifests, write_kind);
             // A pnpm lockfile's patchedDependencies block describes the
             // resolution that produced that lockfile; it is not authoritative
             // after manifest/workspace drift forced a fresh resolve. Replace
@@ -2969,6 +3124,12 @@ async fn run_inner(
             // hash-only scalar entries from being mistaken for file paths.
             if matches!(write_kind, aube_lockfile::LockfileKind::Pnpm) {
                 graph.patched_dependencies = crate::patches::read_patched_dependencies(&cwd)?;
+            }
+            // What a package finds for its peers under npm's `legacy-peer-deps` is what
+            // npm's tree has, and the prewarm below links it.
+            if link_scope.legacy_peers.is_some() && npm_tree_is_one_file {
+                graph.npm_tree =
+                    aube_lockfile::npm::tree(&cwd.join(write_kind.filename()), &graph, &manifest);
             }
             tracing::debug!("Resolved {} packages", graph.packages.len());
             // Seed the chain index for diagnostic enrichment. Any
@@ -3102,6 +3263,7 @@ async fn run_inner(
                 patch_hashes: materialize_patch_hashes,
                 node_version: node_version_for_prewarm.clone(),
                 build_policy: build_policy_for_prewarm.clone(),
+                removes_outdated_entries,
                 default_trust_enabled,
             })
             .await?;
@@ -3122,11 +3284,8 @@ async fn run_inner(
                 "materialize_spawn",
                 None,
             );
-            let (materialize_tx, materialize_handle) = spawn_gvs_prewarm(
-                mode_reset_pending,
-                locked_gate.cleared(),
-                materialize_inputs,
-            );
+            let (materialize_tx, materialize_handle) =
+                spawn_gvs_prewarm(skip_prewarm, locked_gate.cleared(), materialize_inputs);
             // Not received if the fetch has failed, which its handle says below.
             let _ = materializer_starts.send(materialize_tx);
 
@@ -3228,27 +3387,16 @@ async fn run_inner(
 
             // Write the lockfile in whatever format the project was already
             // using, or the configured creation default when none existed.
-            // Skipped entirely when `lockfile=false`.
-            //
-            // pnpm persists a top-level `time:` block only under
-            // `resolution-mode=time-based`; every other mode writes a
-            // `time:`-free lockfile even when the resolver kept publish
-            // times in memory (minimumReleaseAge / trustPolicy / the
-            // defaultTrust floor). Decided once here so EVERY lockfile
-            // write below — the main overlapped/inline write and the
-            // catch-up integrity rewrite alike — routes its graph through
-            // `lockfile_graph_for_write(_, persist_times)` and cannot
-            // diverge on the `time:` axis (the integrity rewrite once
-            // wrote its own un-stripped clone, re-introducing `time:`).
-            let persist_times = settings::resolve_resolution_mode(&settings_ctx)
-                == aube_resolver::ResolutionMode::TimeBased;
             if lockfile_enabled {
                 writes_lockfile = true;
                 if lockfile_include_tarball_url {
                     crate::commands::record_tarball_urls(&post_fetch_client, &mut graph);
                 }
-                if write_kind.is_npm() {
-                    bundles::record_bundled_packages(&mut graph, &indices);
+                // What a tarball ships isn't linked beside its package, and what it lacks
+                // is. The prewarm didn't know that.
+                if write_kind.is_npm() && bundles::record_bundled_packages(&mut graph, &indices) {
+                    prewarmed_graph = None;
+                    prewarm_graph_hashes = None;
                 }
                 // Record/refresh the devEngines runtime pin before the
                 // graph hits disk (pnpm 10.14+ parity).
@@ -3261,14 +3409,7 @@ async fn run_inner(
                 .await?;
                 // Record pnpm's config checksums (pnpm-lock.yaml only) so
                 // the written lockfile carries the same drift markers pnpm
-                // would. Resolve the local pnpmfile here where `opts` /
-                // `ws_config_shared` live; the helper skips non-pnpm formats.
-                let pnpmfiles = crate::pnpmfile::Pnpmfiles::resolve(
-                    &cwd,
-                    opts.ignore_pnpmfile,
-                    opts.pnpmfile.as_deref(),
-                    opts.global_pnpmfile.as_deref(),
-                )?;
+                // would. The helper skips non-pnpm formats.
                 settings::stamp_pnpm_config_checksums(
                     &mut graph,
                     write_kind,
@@ -3285,71 +3426,18 @@ async fn run_inner(
                 // from the lockfile records and a fresh resolve takes from the
                 // writer's placement. Read before the write below replaces the
                 // file whose tree a rewrite keeps.
-                if write_kind.is_npm()
-                    && matches!(resolved_node_linker, aube_linker::NodeLinker::Hoisted)
-                    && lockfile_importer_key == "."
-                    && (shared_workspace_lockfile || !has_workspace)
+                if matches!(resolved_node_linker, aube_linker::NodeLinker::Hoisted)
+                    && npm_tree_is_one_file
                 {
                     graph.npm_tree = aube_lockfile::npm::tree(
-                        &lockfile_dir.join(write_kind.filename()),
+                        &cwd.join(write_kind.filename()),
                         &graph,
                         &manifest,
                     );
                 }
-                // Strip `time:` on the writer's view (a clone) WITHOUT
-                // mutating the shared `graph` — the `defaultTrust` floor
-                // clones `graph` further down and still needs
-                // `graph.times`. Both write paths below consume this same
-                // view, so the overlapped write and the killswitch write
-                // stay byte-identical to each other.
-                let write_graph = lockfile_dir::lockfile_graph_for_write(&graph, persist_times);
-                // The serialize + reformat + atomic write is the slowest
-                // serial span before the linker (10-55 ms on large trees).
-                // When the overlap is on, hand it a clone of the prepared
-                // graph and run it on a blocking thread so it overlaps
-                // `filter_graph` + the link phase; the handle is joined
-                // before `run_finalize_phase`.
-                // `AUBE_DISABLE_LOCKFILE_WRITE_OVERLAP=1` reverts to the
-                // inline serial write — byte-identical output, same error
-                // point, and no extra graph clone (the pre-overlap cost).
-                if lockfile_write_overlap::overlap_enabled() {
-                    let write_inputs = lockfile_write_overlap::LockfileWriteInputs {
-                        // `into_owned` reuses the `times`-stripped clone when
-                        // one was made, so the task owns exactly the bytes the
-                        // inline path would have written and the strip costs
-                        // no second clone.
-                        graph: write_graph.into_owned(),
-                        manifest: manifest.clone(),
-                        manifests: manifests.clone(),
-                        lockfile_dir: lockfile_dir.clone(),
-                        lockfile_importer_key: lockfile_importer_key.clone(),
-                        cwd: cwd.clone(),
-                        write_kind,
-                        shared_workspace_lockfile,
-                        has_workspace,
-                        per_project_write_selection: lockfile_write_selection.clone(),
-                        rewrite_lockfile: opts.rewrite_lockfile,
-                    };
-                    lockfile_write_handle = Some(lockfile_write_overlap::spawn(write_inputs));
-                } else {
-                    // Killswitch-disabled inline write: borrow the call-site
-                    // values directly, same error point.
-                    lockfile_write_overlap::write_one(
-                        &write_graph,
-                        &manifest,
-                        &manifests,
-                        &lockfile_dir,
-                        &lockfile_importer_key,
-                        &cwd,
-                        write_kind,
-                        shared_workspace_lockfile,
-                        has_workspace,
-                        lockfile_write_selection.as_ref(),
-                        opts.rewrite_lockfile,
-                    )?;
-                }
+                lockfile_write_handle = write_lockfile(&graph)?;
             } else {
-                tracing::debug!("lockfile=false: skipping lockfile write");
+                tracing::debug!("no lockfile: skipping lockfile write");
             }
             let mut lockfile_graph_for_integrity_rewrite = lockfile_enabled.then(|| graph.clone());
             apply_computed_integrities(&mut graph, &computed_integrities, |_| true);
@@ -3392,7 +3480,7 @@ async fn run_inner(
             let skipped_by_selection = |dep_path: &str, pkg: &aube_lockfile::LockedPackage| {
                 install_graph.as_ref().is_some_and(|g| {
                     pkg.local_source.is_none()
-                        && !g.packages.contains_key(dep_path)
+                        && !g.holds(dep_path)
                         && !indices.contains_key(dep_path)
                 })
             };
@@ -3426,8 +3514,9 @@ async fn run_inner(
                 // Scope to what the streaming skip above can have
                 // deferred: registry tarballs, local sources whose own
                 // manifest fails the host check (a required native
-                // `filter_graph` kept), and the ones whose scripts run as
-                // they are fetched. Every other local source
+                // `filter_graph` kept), the ones whose scripts run as
+                // they are fetched, and the copies of workspace projects,
+                // which a resolve settles last. Every other local source
                 // already ran its `import_local_source` + `inc_reused`
                 // up front; link-only deps legitimately leave no
                 // `indices` entry, so a plain `!indices.contains_key`
@@ -3438,6 +3527,7 @@ async fn run_inner(
                         && !skipped_by_selection(dep_path, pkg)
                         && (pkg.local_source.as_ref().is_none_or(|source| {
                             fetch_defer_scripts && runs_scripts_when_fetched(source)
+                                || matches!(source, aube_lockfile::LocalSource::Directory(_))
                         }) || !optional_filter.fits(&pkg.os, &pkg.cpu, &pkg.libc, &pkg.engines))
                 })
                 .map(|(k, v)| (k.clone(), v.clone()))
@@ -3514,28 +3604,22 @@ async fn run_inner(
                         // rewrite overwrites that output, so it must honor
                         // `persist_times` identically or it re-introduces a
                         // `time:` block on non-time-based lockfiles.
-                        let lock_write_graph =
-                            lockfile_dir::lockfile_graph_for_write(lock_graph, persist_times);
-                        if shared_workspace_lockfile || !has_workspace {
-                            write_lockfile_dir_remapped(
-                                &lockfile_dir,
-                                &lockfile_importer_key,
-                                &lock_write_graph,
-                                &manifest,
-                                write_kind,
-                                false,
-                            )
-                            .map_err(miette::Report::new)
-                            .wrap_err("failed to write lockfile with computed integrity")?;
-                        } else {
-                            write_per_project_lockfiles(
-                                &cwd,
-                                &lock_write_graph,
-                                &manifests,
-                                write_kind,
-                                lockfile_write_selection.as_ref(),
-                            )?;
-                        }
+                        let lock_write_graph = lockfile_write_overlap::lockfile_graph_for_write(
+                            lock_graph,
+                            persist_times,
+                        );
+                        lockfile_write_overlap::write_one(
+                            &lock_write_graph,
+                            &manifest,
+                            &manifests,
+                            &cwd,
+                            write_kind,
+                            shared_workspace_lockfile,
+                            has_workspace,
+                            lockfile_write_selection.as_ref(),
+                            false,
+                        )
+                        .wrap_err("failed to record the computed integrity")?;
                     }
                 }
                 indices.extend(catchup_indices);
@@ -3602,6 +3686,11 @@ async fn run_inner(
     //     The lockfile on disk is untouched.
     let graph_for_link =
         filter_graph_for_install(&cwd, &workspace_packages, &graph, &opts, &link_scope, true);
+    // npm's peers can give one version several entries, where the resolve had one.
+    let package_indices = match link_scope.legacy_peers {
+        Some(_) => remap_indices_to_contextualized(package_indices, &graph_for_link),
+        None => package_indices,
+    };
     // The hoisted linker takes nothing from the prewarm, and its graph has npm's tree
     // only since the lockfile was written.
     debug_assert!(
@@ -3688,12 +3777,20 @@ async fn run_inner(
     // Every pre-link gate has passed: only now is it safe to drop a tree
     // linked under the other virtual-store mode (#841).
     if let Some(reset) = pending_mode_reset {
-        reset.reset(&[store.store_v1_dir(), store.virtual_store_dir()])?;
+        let mut keep = vec![store.store_v1_dir(), store.virtual_store_dir()];
+        let projects = lockfile_projects.iter();
+        keep.extend(projects.filter_map(|dir| aube_lockfile::kept_lockfile_dir(dir)));
+        reset.reset(&keep)?;
     }
     let tree_change = crate::state::TreeChange::begin(&cwd)
         .into_diagnostic()
         .wrap_err("failed to mark the install as unfinished")?;
     crate::state::remove_linked_graph(&cwd);
+    if !lockfile_kept {
+        for project in &lockfile_projects {
+            crate::state::remove_kept_lockfile(project, &settings_ctx);
+        }
+    }
     let link::LinkPhaseOutput {
         stats,
         node_linker,
@@ -3708,6 +3805,7 @@ async fn run_inner(
         after_unfinished: tree_change.after_unfinished(),
         register_in_store: opts.register_in_store,
         settings_ctx: &settings_ctx,
+        node_linker: resolved_node_linker,
         store: store.as_ref(),
         graph_for_link: &graph_for_link,
         package_indices: &package_indices,
@@ -3724,8 +3822,7 @@ async fn run_inner(
         link_concurrency_setting,
         materialization,
         has_workspace,
-        dep_selection_filtered: opts.dep_selection.is_filtered(),
-        workspace_filter_empty: opts.workspace_filter.is_empty(),
+        removes_outdated_entries,
         ignore_scripts: scripts.ignored(),
         floor_may_allow_any: default_trust_floor.may_allow_any(),
         prog_ref,
@@ -3744,11 +3841,12 @@ async fn run_inner(
         && (shared_workspace_lockfile || !has_workspace)
     {
         sync_with_manifests(
-            &lockfile_dir,
+            &cwd,
             write_kind,
             &graph,
             &manifests,
             &manifest,
+            edited.as_ref(),
             opts.network_mode,
         )
         .await?;
@@ -3770,6 +3868,7 @@ async fn run_inner(
         ws_dirs: &ws_dirs,
         manifests: &manifests,
         manifest_reads: &manifest_reads,
+        left_out: &left_out,
         manifest: &manifest,
         lifecycle_manifests: &lifecycle_manifests,
         project_hook_importers: &project_hook_importers,
@@ -4069,6 +4168,9 @@ struct LinkScope<'a> {
     /// The projects to link, or `None` for every one. See
     /// [`workspace::linked_workspace_selection`].
     projects: Option<std::collections::BTreeSet<String>>,
+    /// The manifest of every project, under npm's `legacy-peer-deps` in the isolated layout.
+    /// Packages and projects are linked to what npm's tree has for their peers then.
+    legacy_peers: Option<&'a [(String, aube_manifest::PackageJson)]>,
     /// `None` for a layout where a package finds what its manifest doesn't name without
     /// them, as under npm.
     database_peers: Option<aube_resolver::DatabasePeers<'a>>,
@@ -4152,6 +4254,13 @@ fn filter_graph_for_install(
     };
     // Before the projects are selected, or which of them an install names would decide what
     // a package that they share is linked to.
+    let mut selected = selected;
+    if let Some(manifests) = scope.legacy_peers {
+        aube_lockfile::npm::link_peers(&mut selected, |importer| {
+            let project = manifests.iter().find(|(path, _)| path == importer);
+            project.map(|(_, manifest)| manifest)
+        });
+    }
     let selected = match &scope.database_peers {
         Some(peers) => peers.link(selected, cwd),
         None => selected,

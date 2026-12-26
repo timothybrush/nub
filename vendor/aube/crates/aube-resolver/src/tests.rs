@@ -1,7 +1,37 @@
 use super::*;
 use aube_registry::{Dist, Packument, VersionMetadata};
 use aube_util::overrides::Above;
+use aube_workspace::Members;
 use miette::Diagnostic;
+
+/// With the rule of Nub's own limit for undated versions.
+#[allow(clippy::too_many_arguments)]
+fn pick_version<'a>(
+    packument: &'a Packument,
+    range: &str,
+    locked: Option<&str>,
+    pick_lowest: bool,
+    cutoff: Option<&str>,
+    exempt_cutoff: Option<&str>,
+    strict: bool,
+    is_age_exempt: impl Fn(&str, Option<&node_semver::Version>) -> bool,
+) -> PickResult<'a> {
+    let limit = MinimumReleaseAge {
+        strict,
+        ..Default::default()
+    };
+    semver_util::pick_version(
+        packument,
+        range,
+        locked.as_slice(),
+        pick_lowest,
+        cutoff,
+        exempt_cutoff,
+        strict,
+        limit.undated(),
+        is_age_exempt,
+    )
+}
 
 #[test]
 fn no_match_help_renders_context() {
@@ -69,6 +99,7 @@ fn build_age_gate_resolves_dist_tag_range() {
     let task = ResolveTask {
         name: "foo".into(),
         range: "latest".into(),
+        declared: None,
         dep_type: DepType::Production,
         is_root: true,
         parent: None,
@@ -80,6 +111,7 @@ fn build_age_gate_resolves_dist_tag_range() {
         blocks: Blocks::default(),
         range_from_override: false,
         auto_peer: false,
+        is_locked: false,
         registry: None,
         names_registry: false,
         override_decided: false,
@@ -104,6 +136,7 @@ fn builders_store_the_registry_name_for_an_aliased_task() {
     let task = ResolveTask {
         name: "foo".into(),
         range: "^1".into(),
+        declared: None,
         dep_type: DepType::Production,
         is_root: true,
         parent: None,
@@ -115,6 +148,7 @@ fn builders_store_the_registry_name_for_an_aliased_task() {
         blocks: Blocks::default(),
         range_from_override: false,
         auto_peer: false,
+        is_locked: false,
         registry: None,
         names_registry: false,
         override_decided: false,
@@ -133,7 +167,7 @@ fn builders_store_the_registry_name_for_an_aliased_task() {
 
     // The undated builder shares the field and the same failure mode.
     let undated_pack = make_packument("real-pkg", &["1.0.0"], "1.0.0");
-    let u = build_release_age_missing_time(&task, &undated_pack);
+    let u = build_release_age_missing_time(&task, &undated_pack, UndatedVersions::Refused);
     assert_eq!(u.name, "foo");
     assert_eq!(
         u.registry_name, "real-pkg",
@@ -151,6 +185,7 @@ fn build_no_match_falls_back_to_prereleases() {
     let task = ResolveTask {
         name: "alpha".into(),
         range: "^2".into(),
+        declared: None,
         dep_type: DepType::Production,
         is_root: true,
         parent: None,
@@ -162,6 +197,7 @@ fn build_no_match_falls_back_to_prereleases() {
         blocks: Blocks::default(),
         range_from_override: false,
         auto_peer: false,
+        is_locked: false,
         registry: None,
         names_registry: false,
         override_decided: false,
@@ -389,6 +425,7 @@ fn exclude_remedies_name_the_registry_identity_not_the_alias() {
         importer: ".".into(),
         ancestors: vec![],
         undated: vec!["1.2.3".into()],
+        by_setting: false,
     }));
     let help = undated.help().expect("help set").to_string();
     assert!(
@@ -404,14 +441,18 @@ fn exclude_remedies_name_the_registry_identity_not_the_alias() {
 /// likewise not offered — it installs the newest match with no age evidence.
 #[test]
 fn release_age_missing_time_names_the_registry_as_the_cause() {
-    let err = Error::ReleaseAgeMissingTime(Box::new(UndatedDetails {
-        name: "lodash".into(),
-        registry_name: "lodash".into(),
-        range: "^4".into(),
-        importer: ".".into(),
-        ancestors: vec![],
-        undated: vec!["4.17.21".into(), "4.17.20".into()],
-    }));
+    let refused = |by_setting| {
+        Error::ReleaseAgeMissingTime(Box::new(UndatedDetails {
+            name: "lodash".into(),
+            registry_name: "lodash".into(),
+            range: "^4".into(),
+            importer: ".".into(),
+            ancestors: vec![],
+            undated: vec!["4.17.21".into(), "4.17.20".into()],
+            by_setting,
+        }))
+    };
+    let err = refused(false);
     assert_eq!(
         err.code().expect("code set").to_string(),
         "ERR_AUBE_RELEASE_AGE_MISSING_TIME",
@@ -431,9 +472,12 @@ fn release_age_missing_time_names_the_registry_as_the_cause() {
         !help.contains("minimumReleaseAgeStrict"),
         "loosening strictness picks an undated version, so it is not a remedy: {help}"
     );
-    assert!(help.contains("undated matching versions: 4.17.21, 4.17.20"));
+    assert!(help.contains("undated versions: 4.17.21, 4.17.20"));
     assert!(help.contains("`lodash` to `minimumReleaseAgeExclude`"));
     assert!(help.contains("minimumReleaseAge=0"));
+    let setting = "minimumReleaseAgeIgnoreMissingTime";
+    assert!(!help.contains(setting));
+    assert!(refused(true).help().unwrap().to_string().contains(setting));
 }
 
 /// The mixed case stays an ordinary age gate: a populated `time` map with a
@@ -450,6 +494,7 @@ fn age_gate_lists_only_versions_the_registry_dated() {
     let task = ResolveTask {
         name: "lodash".into(),
         range: "^4".into(),
+        declared: None,
         dep_type: DepType::Production,
         is_root: true,
         parent: None,
@@ -461,6 +506,7 @@ fn age_gate_lists_only_versions_the_registry_dated() {
         blocks: Blocks::default(),
         range_from_override: false,
         auto_peer: false,
+        is_locked: false,
         registry: None,
         names_registry: false,
         override_decided: false,
@@ -470,8 +516,20 @@ fn age_gate_lists_only_versions_the_registry_dated() {
         ["4.17.20"]
     );
     assert_eq!(
-        build_release_age_missing_time(&task, &packument).undated,
+        build_release_age_missing_time(&task, &packument, UndatedVersions::Refused).undated,
         ["4.17.21"]
+    );
+
+    // By pnpm 11's rule an undated version refuses the ones the range admits, too.
+    let task = ResolveTask {
+        range: "4.17.20".into(),
+        ..task
+    };
+    let rule = UndatedVersions::ByPackage { pass: false };
+    let refused = build_release_age_missing_time(&task, &packument, rule);
+    assert_eq!(
+        (refused.undated, refused.by_setting),
+        (vec!["4.17.21".to_string()], true)
     );
 }
 
@@ -542,8 +600,8 @@ fn exotic_subdep_help_shows_chain_and_fix() {
     }));
     let help = err.help().expect("help set").to_string();
     assert!(help.contains("chain: some-pkg@1.0.0 > xlsx"));
-    assert!(help.contains("pin `xlsx`"));
-    assert!(help.contains("blockExoticSubdeps=false"));
+    assert!(help.contains("an override for `xlsx`"));
+    assert!(help.contains("config set blockExoticSubdeps false`"));
 }
 
 #[test]
@@ -600,6 +658,7 @@ fn exotic_subdeps_from_local_parents_are_allowed() {
     let task = ResolveTask {
         name: "xlsx".to_string(),
         range: "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz".to_string(),
+        declared: None,
         dep_type: DepType::Production,
         is_root: false,
         parent: Some("pi-web-ui@file+abc123".to_string()),
@@ -611,6 +670,7 @@ fn exotic_subdeps_from_local_parents_are_allowed() {
         blocks: Blocks::default(),
         range_from_override: false,
         auto_peer: false,
+        is_locked: false,
         registry: None,
         names_registry: false,
         override_decided: false,
@@ -635,6 +695,7 @@ fn exotic_subdeps_from_unknown_parents_stay_blocked() {
     let task = ResolveTask {
         name: "xlsx".to_string(),
         range: "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz".to_string(),
+        declared: None,
         dep_type: DepType::Production,
         is_root: false,
         parent: Some("pi-web-ui@file+missing".to_string()),
@@ -646,6 +707,7 @@ fn exotic_subdeps_from_unknown_parents_stay_blocked() {
         blocks: Blocks::default(),
         range_from_override: false,
         auto_peer: false,
+        is_locked: false,
         registry: None,
         names_registry: false,
         override_decided: false,
@@ -659,6 +721,7 @@ fn exotic_subdeps_from_registry_parents_stay_blocked() {
     let task = ResolveTask {
         name: "xlsx".to_string(),
         range: "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz".to_string(),
+        declared: None,
         dep_type: DepType::Production,
         is_root: false,
         parent: Some("pi-web-ui@0.68.1".to_string()),
@@ -670,6 +733,7 @@ fn exotic_subdeps_from_registry_parents_stay_blocked() {
         blocks: Blocks::default(),
         range_from_override: false,
         auto_peer: false,
+        is_locked: false,
         registry: None,
         names_registry: false,
         override_decided: false,
@@ -746,55 +810,6 @@ fn package_extension_selector_matches_wildcard_on_unparseable_version() {
     assert!(package_selector_matches("host@*", "host", "2.59.3"));
     assert!(package_selector_matches("host", "host", "whatever-ref"));
     assert!(!package_selector_matches("host@*", "other", "1.0.0"));
-}
-
-#[test]
-fn package_extensions_inject_into_flat_dep_map() {
-    // The non-registry (git/tarball/dir) resolve path carries a flat
-    // `name -> range` dep map. A matching `@*` extension must inject its
-    // `dependencies` so they get resolved + linked as siblings.
-    let mut deps = BTreeMap::new();
-    deps.insert("existing".to_string(), "1.0.0".to_string());
-    let extension = PackageExtension {
-        selector: "juggler@*".to_string(),
-        dependencies: [
-            (
-                "connector".to_string(),
-                "github:org/connector#abc".to_string(),
-            ),
-            ("existing".to_string(), "9.9.9".to_string()),
-        ]
-        .into_iter()
-        .collect(),
-        optional_dependencies: BTreeMap::new(),
-        peer_dependencies: BTreeMap::new(),
-        peer_dependencies_meta: BTreeMap::new(),
-        ..Default::default()
-    };
-
-    apply_package_extensions_to_deps("juggler", "0.0.0-git", &mut deps, &[extension]);
-
-    // Injected dep is added...
-    assert_eq!(deps.get("connector").unwrap(), "github:org/connector#abc");
-    // ...but the package's own declared dep stays authoritative.
-    assert_eq!(deps.get("existing").unwrap(), "1.0.0");
-}
-
-#[test]
-fn package_extensions_skip_flat_dep_map_on_selector_mismatch() {
-    let mut deps = BTreeMap::new();
-    let extension = PackageExtension {
-        selector: "other@*".to_string(),
-        dependencies: [("connector".to_string(), "1.0.0".to_string())]
-            .into_iter()
-            .collect(),
-        optional_dependencies: BTreeMap::new(),
-        peer_dependencies: BTreeMap::new(),
-        peer_dependencies_meta: BTreeMap::new(),
-        ..Default::default()
-    };
-    apply_package_extensions_to_deps("juggler", "1.0.0", &mut deps, &[extension]);
-    assert!(deps.is_empty());
 }
 
 #[test]
@@ -939,6 +954,7 @@ pub(crate) fn make_version(name: &str, version: &str) -> VersionMetadata {
         bin_dir: None,
         has_install_script: false,
         has_prepare_script: false,
+        version_missing: false,
         deprecated: None,
         approver: None,
         npm_user: None,
@@ -1062,6 +1078,47 @@ fn test_pick_version_falls_through_when_latest_outside_range() {
     )
     .unwrap();
     assert_eq!(result.version, "1.1.0");
+}
+
+/// As in npm, pnpm, and Bun 1.5.
+#[test]
+fn a_star_takes_the_prerelease_that_latest_names() {
+    let releases = ["0.9.0", "1.0.0-rc.1"];
+    let pick = |range, versions: &[&str], latest, locked, lowest| {
+        let packument = make_packument("foo", versions, latest);
+        let exempt = |_: &str, _: Option<&node_semver::Version>| false;
+        let result = pick_version(&packument, range, locked, lowest, None, None, false, exempt);
+        match result {
+            PickResult::Found(it) => it.version.clone(),
+            other => format!("{other:?}"),
+        }
+    };
+    for range in ["*", ""] {
+        let pick = |versions, latest, locked| pick(range, versions, latest, locked, false);
+        assert_eq!(pick(&releases[1..], "1.0.0-rc.1", None), "1.0.0-rc.1");
+        assert_eq!(pick(&releases, "1.0.0-rc.1", None), "1.0.0-rc.1");
+        assert_eq!(pick(&releases, "0.9.0", None), "0.9.0");
+        // A tag that is left from a version that is gone.
+        assert_eq!(pick(&releases, "1.0.0-rc.2", None), "0.9.0");
+        // The locked one still fits.
+        assert_eq!(pick(&releases, "1.0.0-rc.1", Some("0.9.0")), "0.9.0");
+    }
+    assert_eq!(pick("*", &releases, "1.0.0-rc.1", None, true), "0.9.0");
+    assert_eq!(pick(">=0", &releases, "1.0.0-rc.1", None, false), "0.9.0");
+
+    for (versions, version) in [(&releases[..], "0.9.0"), (&releases[1..], "1.0.0-rc.1")] {
+        let mut packument = make_packument("foo", versions, "1.0.0-rc.1");
+        deprecate(&mut packument, "1.0.0-rc.1", "Gone");
+        let exempt = |_: &str, _: Option<&node_semver::Version>| false;
+        let result = pick_version(&packument, "*", None, false, None, None, false, exempt);
+        assert_eq!(result.unwrap().version, version);
+    }
+
+    // The release age counts for it as it does for the tag. A release goes by the range.
+    let fresh = make_timed_packument("foo", &["1.0.0-rc.1"], &["1.0.0-rc.2"], "1.0.0-rc.2");
+    assert_eq!(pick_gated(&fresh, "*", true).unwrap().version, "1.0.0-rc.1");
+    let fresh = make_timed_packument("foo", &[], &["1.0.0", "1.1.0"], "1.1.0");
+    assert_eq!(pick_gated(&fresh, "*", false).unwrap().version, "1.0.0");
 }
 
 /// Mark `version` deprecated in an already-built test packument.
@@ -3281,7 +3338,7 @@ async fn full_metadata_reads_the_full_packument_when_no_time_is_needed() {
     let corgi_body = serde_json::to_vec(&corgi).unwrap();
     let mut full = serde_json::to_value(make_packument("foo", &["1.0.0"], "1.0.0")).unwrap();
     let version = full["versions"]["1.0.0"].as_object_mut().unwrap();
-    version.remove("hasInstallScript");
+    version.shift_remove("hasInstallScript");
     let license = serde_json::json!([{"type": "BSD", "url": "https://example.com/BSD"}, "MIT"]);
     version.insert("license".into(), license.clone());
     for key in aube_registry::NpmOnly::KEYS {
@@ -3660,7 +3717,7 @@ async fn an_entry_an_older_parse_wrote_answers_only_offline_and_last() {
         let path = entry(cache);
         let mut json: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        json.as_object_mut().unwrap().remove("format");
+        json.as_object_mut().unwrap().shift_remove("format");
         std::fs::write(&path, json.to_string()).unwrap();
     };
 
@@ -4172,6 +4229,67 @@ fn pick_version_lenient_mode_keeps_undated_versions_eligible() {
     assert_eq!(picked.unwrap().version, "1.1.0");
 }
 
+/// Measured with pnpm 10.34, 11.29 and 12.30, npm 11.20 and 12.2, and Bun 1.4.
+#[test]
+fn each_package_manager_has_its_own_rule_for_an_undated_version() {
+    use UndatedVersions::{ByPackage, Passed, Refused};
+    const OLD: &str = "2019-01-01T00:00:00.000Z";
+    const YOUNG: &str = "2999-01-01T00:00:00.000Z";
+    let times = [("1.0.0", OLD), ("1.1.0", OLD), ("1.2.0", YOUNG)];
+    for (undated, expected) in [
+        // pnpm 10, and Nub's own limit.
+        (Refused, ["1.1.0", "unknown", "1.1.0", "1.1.0"]),
+        // npm and Bun.
+        (Passed, ["1.1.0", "1.2.0", "1.2.0", "1.1.0"]),
+        // pnpm 11 and 12, and with `minimumReleaseAgeIgnoreMissingTime: false`.
+        (
+            ByPackage { pass: true },
+            ["1.1.0", "1.2.0", "1.2.0", "1.2.0"],
+        ),
+        (
+            ByPackage { pass: false },
+            ["1.1.0", "unknown", "unknown", "unknown"],
+        ),
+    ] {
+        let without = [
+            &[][..],
+            &["1.0.0", "1.1.0", "1.2.0"],
+            &["1.2.0"],
+            &["1.0.0"],
+        ];
+        for (left_out, expected) in without.into_iter().zip(expected) {
+            for strict in [true, false] {
+                let mut packument = make_packument("foo", &["1.0.0", "1.1.0", "1.2.0"], "1.2.0");
+                let dated = times.iter().filter(|(it, _)| !left_out.contains(it));
+                packument.time =
+                    (dated.map(|(it, time)| (it.to_string(), time.to_string()))).collect();
+                let limit = MinimumReleaseAge {
+                    limit: AgeLimit::Minutes(24 * 60),
+                    strict,
+                    undated,
+                    ..Default::default()
+                };
+                let pick =
+                    pick_direct_version(&packument, "foo", "^1.0.0", Some(&limit), None, false);
+                let picked = match &pick {
+                    PickResult::Found(meta) => &meta.version,
+                    PickResult::AgeGated(AgeGateCause::Undeterminable) => "unknown",
+                    other => panic!("{other:?}"),
+                };
+                // A lenient limit of Nub's or pnpm 10's takes them as npm does.
+                let expected = match (undated, left_out) {
+                    (Refused, [_, ..]) if !strict && left_out != ["1.0.0"] => "1.2.0",
+                    _ => expected,
+                };
+                assert_eq!(
+                    picked, expected,
+                    "{undated:?} without {left_out:?}, {strict}"
+                );
+            }
+        }
+    }
+}
+
 /// npm's full `time` map always carries `created`/`modified` bookkeeping keys
 /// beside the version keys. A mirror that serves ONLY those must still read as
 /// "no per-version times" and take the `modified` path, not as a fully-holed
@@ -4610,7 +4728,8 @@ fn apply_peer_contexts_per_range_satisfaction() {
         ..Default::default()
     };
     let hoisted = [(".".to_string(), BTreeSet::from(["react".to_string()]))];
-    let out = apply_hoisted_peer_contexts(graph, &hoisted.into(), &PeerContextOptions::default());
+    let options = PeerContextOptions::default();
+    let out = apply_hoisted_peer_contexts(graph, &hoisted.into(), None, &options, None);
 
     // consumer17 should be suffixed with react@17 (satisfies ^17).
     assert!(
@@ -5821,19 +5940,13 @@ async fn a_peer_a_workspace_member_satisfies_links_to_the_member() {
     web.dependencies
         .insert("react".to_string(), "workspace:*".to_string());
 
+    let projects = [
+        (".".to_string(), PackageJson::default()),
+        ("packages/react".to_string(), react),
+        ("packages/web".to_string(), web),
+    ];
     let graph = resolver
-        .resolve_workspace(
-            &[
-                (".".to_string(), PackageJson::default()),
-                ("packages/react".to_string(), react),
-                ("packages/web".to_string(), web),
-            ],
-            None,
-            &std::collections::HashMap::from([
-                ("react".to_string(), "18.2.0".to_string()),
-                ("web".to_string(), "0.0.0".to_string()),
-            ]),
-        )
+        .resolve_workspace(&projects, None, &Members::new(&projects, "."))
         .await
         .expect("resolve failed");
 
@@ -5880,19 +5993,13 @@ async fn an_alias_keyed_like_a_member_is_the_package_it_names() {
     web.dependencies
         .insert("ui".to_string(), "npm:other@^1.0.0".to_string());
 
+    let projects = [
+        (".".to_string(), PackageJson::default()),
+        ("packages/ui".to_string(), member("ui")),
+        ("packages/web".to_string(), web),
+    ];
     let graph = resolver
-        .resolve_workspace(
-            &[
-                (".".to_string(), PackageJson::default()),
-                ("packages/ui".to_string(), member("ui")),
-                ("packages/web".to_string(), web),
-            ],
-            None,
-            &std::collections::HashMap::from([
-                ("ui".to_string(), "1.0.0".to_string()),
-                ("web".to_string(), "1.0.0".to_string()),
-            ]),
-        )
+        .resolve_workspace(&projects, None, &Members::new(&projects, "."))
         .await
         .expect("resolve failed");
 
@@ -5954,19 +6061,13 @@ async fn resolve_member_beside_registry_copy(react_spec: &str) -> LockfileGraph 
         ..PackageJson::default()
     };
 
+    let projects = [
+        (".".to_string(), PackageJson::default()),
+        ("packages/react".to_string(), react),
+        ("packages/web".to_string(), web),
+    ];
     resolver
-        .resolve_workspace(
-            &[
-                (".".to_string(), PackageJson::default()),
-                ("packages/react".to_string(), react),
-                ("packages/web".to_string(), web),
-            ],
-            None,
-            &std::collections::HashMap::from([
-                ("react".to_string(), "18.2.0".to_string()),
-                ("web".to_string(), "0.0.0".to_string()),
-            ]),
-        )
+        .resolve_workspace(&projects, None, &Members::new(&projects, "."))
         .await
         .expect("resolve failed")
 }
@@ -6030,19 +6131,13 @@ async fn a_database_peer_lands_on_what_the_importer_chose() {
             version: Some("18.2.0".to_string()),
             ..PackageJson::default()
         };
+        let projects = [
+            (".".to_string(), PackageJson::default()),
+            ("packages/react".to_string(), react),
+            ("packages/web".to_string(), web),
+        ];
         let graph = resolver
-            .resolve_workspace(
-                &[
-                    (".".to_string(), PackageJson::default()),
-                    ("packages/react".to_string(), react),
-                    ("packages/web".to_string(), web),
-                ],
-                None,
-                &std::collections::HashMap::from([
-                    ("react".to_string(), "18.2.0".to_string()),
-                    ("web".to_string(), "0.0.0".to_string()),
-                ]),
-            )
+            .resolve_workspace(&projects, None, &Members::new(&projects, "."))
             .await
             .expect("resolve failed");
         let entry = crate::PackageExtension {
@@ -6053,6 +6148,7 @@ async fn a_database_peer_lands_on_what_the_importer_chose() {
         let peers = crate::DatabasePeers {
             extensions: &[entry],
             resolve_from_workspace_root: true,
+            root_path_peers: Default::default(),
             lockfile_per_project: false,
         };
         let graph = peers.link(graph, workspace.path());
@@ -6218,7 +6314,7 @@ async fn importer_peer_dependencies_are_seeded_as_direct_deps() {
         .resolve_workspace(
             &[(".".to_string(), root), ("packages/ui".to_string(), ui)],
             None,
-            &std::collections::HashMap::new(),
+            &Members::default(),
         )
         .await
         .expect("resolve failed");
@@ -6256,7 +6352,7 @@ async fn auto_install_peers_false_skips_importer_peer_dependencies() {
         .resolve_workspace(
             &[("packages/ui".to_string(), ui)],
             None,
-            &std::collections::HashMap::new(),
+            &Members::default(),
         )
         .await
         .expect("resolve failed");
@@ -6292,7 +6388,7 @@ async fn importer_optional_peer_dependencies_are_not_seeded() {
         .resolve_workspace(
             &[("packages/ui".to_string(), ui)],
             None,
-            &std::collections::HashMap::new(),
+            &Members::default(),
         )
         .await
         .expect("resolve failed");
@@ -6326,7 +6422,7 @@ async fn importer_peer_dependencies_do_not_duplicate_declared_deps() {
         .resolve_workspace(
             &[("packages/ui".to_string(), ui)],
             None,
-            &std::collections::HashMap::new(),
+            &Members::default(),
         )
         .await
         .expect("resolve failed");
@@ -6364,7 +6460,7 @@ async fn importer_peer_dependencies_resolve_per_importer_range() {
                 ("packages/two".to_string(), two),
             ],
             None,
-            &std::collections::HashMap::new(),
+            &Members::default(),
         )
         .await
         .expect("resolve failed");
@@ -6592,13 +6688,17 @@ async fn resolve_handles_lockfile_reused_name_with_incompatible_transitive_range
         ignored_optional_dependencies: BTreeSet::new(),
         times: BTreeMap::new(),
         skipped_optional_dependencies: BTreeMap::new(),
-        recorded_declarations: BTreeMap::new(),
+        recorded_projects: BTreeMap::new(),
         npm_tree: BTreeMap::new(),
+        npm_header: Default::default(),
+        kept_npm_copies: BTreeMap::new(),
+        bun_file: Default::default(),
         catalogs: BTreeMap::new(),
         bun_config_version: None,
         bun_lockfile_version: None,
         patched_dependencies: BTreeMap::new(),
         patched_dependency_hashes: BTreeMap::new(),
+        stacked_patches: BTreeMap::new(),
         trusted_dependencies: None,
         runtimes: BTreeMap::new(),
         extra_fields: BTreeMap::new(),
@@ -6676,13 +6776,17 @@ async fn lockfile_reuse_preserves_transitive_optional_edges() {
         ignored_optional_dependencies: BTreeSet::new(),
         times: BTreeMap::new(),
         skipped_optional_dependencies: BTreeMap::new(),
-        recorded_declarations: BTreeMap::new(),
+        recorded_projects: BTreeMap::new(),
         npm_tree: BTreeMap::new(),
+        npm_header: Default::default(),
+        kept_npm_copies: BTreeMap::new(),
+        bun_file: Default::default(),
         catalogs: BTreeMap::new(),
         bun_config_version: None,
         bun_lockfile_version: None,
         patched_dependencies: BTreeMap::new(),
         patched_dependency_hashes: BTreeMap::new(),
+        stacked_patches: BTreeMap::new(),
         trusted_dependencies: None,
         runtimes: BTreeMap::new(),
         extra_fields: BTreeMap::new(),
@@ -7174,6 +7278,168 @@ async fn an_unchanged_git_dependency_spelled_another_way_keeps_its_reused_parent
     }
 }
 
+// `blockExoticSubdeps` keeps out what a resolve would bring in, and every install of the
+// lockfile installs what that has. No case may ask the network, so what isn't taken from
+// the lockfile fails.
+#[tokio::test]
+async fn what_the_lockfile_has_at_the_same_edge_passes_the_exotic_guard() {
+    let git = LocalSource::Git(aube_lockfile::GitSource {
+        url: "git+ssh://git@github.com/acme/child.git".to_string(),
+        committish: None,
+        resolved: "98e8ff1da1a89f93d1397a24d7413ed15421c139".to_string(),
+        integrity: None,
+        subpath: None,
+    });
+    let archive = |integrity: &str| {
+        LocalSource::RemoteTarball(aube_lockfile::RemoteTarballSource {
+            url: "https://example.com/child-1.0.0.tgz".to_string(),
+            integrity: integrity.to_string(),
+            git_hosted: false,
+        })
+    };
+    let (of_git, of_archive) = (
+        "github:acme/child#main",
+        "https://example.com/child-1.0.0.tgz",
+    );
+    let archive_of = |integrity| (archive(integrity), of_archive);
+    // Every one leaves the lockfile as it is but for what it names. Whether the parent is
+    // looked up again, though locked, for the override another dependency of it has got.
+    let same = |_: &mut LockfileGraph| {};
+    let unreached = |lock: &mut LockfileGraph| lock.importers.clear();
+    let of_another_parent = |lock: &mut LockfileGraph| {
+        let mut parent = lock.packages.remove("parent@1.0.0").unwrap();
+        parent.version = "0.9.0".to_string();
+        parent.dep_path = "parent@0.9.0".to_string();
+        lock.packages.insert(parent.dep_path.clone(), parent);
+        lock.importers.get_mut(".").unwrap()[0].dep_path = "parent@0.9.0".to_string();
+    };
+    type Edit<'a> = &'a dyn Fn(&mut LockfileGraph);
+    type Case<'a> = (&'a str, (LocalSource, &'a str), Edit<'a>, bool, bool);
+    let cases: [Case<'_>; 9] = [
+        ("a commit", (git.clone(), of_git), &same, false, true),
+        ("an archive", archive_of("sha512-a"), &same, false, true),
+        (
+            "below a parent looked up",
+            (git.clone(), of_git),
+            &same,
+            true,
+            true,
+        ),
+        (
+            "an archive below one",
+            archive_of("sha512-a"),
+            &same,
+            true,
+            true,
+        ),
+        ("no checksum", archive_of(""), &same, false, true),
+        (
+            "nothing leads to it",
+            (git.clone(), of_git),
+            &unreached,
+            false,
+            false,
+        ),
+        (
+            "another parent",
+            (git.clone(), of_git),
+            &of_another_parent,
+            false,
+            false,
+        ),
+        (
+            "another repository",
+            (git, "github:acme/fork#main"),
+            &same,
+            true,
+            false,
+        ),
+        (
+            "another address",
+            (archive("sha512-a"), "https://example.com/child-1.0.1.tgz"),
+            &same,
+            true,
+            false,
+        ),
+    ];
+    for (case, (source, asked), edit, looked_up, passes) in cases {
+        for block_locked_exotic_subdeps in [false, true] {
+            let client = Arc::new(aube_registry::client::RegistryClient::new(
+                "http://127.0.0.1:0",
+            ));
+            let overrides = looked_up.then(|| ("other".to_string(), "1.0.0".to_string()));
+            let mut resolver = Resolver::new(client)
+                .with_overrides(overrides.into_iter().collect())
+                .with_dependency_policy(crate::DependencyPolicy {
+                    block_locked_exotic_subdeps,
+                    ..Default::default()
+                });
+            let mut parent = make_packument("parent", &["1.0.0"], "1.0.0");
+            let declared = &mut parent.versions.get_mut("1.0.0").unwrap().dependencies;
+            declared.insert("child".to_string(), asked.to_string());
+            declared.insert("other".to_string(), "^1.0.0".to_string());
+            let other = make_packument("other", &["1.0.0"], "1.0.0");
+            for packument in [parent, other] {
+                let name = RegistryPackage::configured(&packument.name);
+                resolver.cache.insert(name, packument);
+            }
+            let key = source.dep_path("child");
+            let edge = key.strip_prefix("child@").unwrap().to_string();
+            let package = |name: &str, dep_path: &str| LockedPackage {
+                name: name.to_string(),
+                version: "1.0.0".to_string(),
+                dep_path: dep_path.to_string(),
+                ..Default::default()
+            };
+            let packages = [
+                LockedPackage {
+                    dependencies: [
+                        ("child".to_string(), edge),
+                        ("other".to_string(), "1.0.0".to_string()),
+                    ]
+                    .into(),
+                    ..package("parent", "parent@1.0.0")
+                },
+                package("other", "other@1.0.0"),
+                LockedPackage {
+                    local_source: Some(source.clone()),
+                    ..package("child", &key)
+                },
+            ];
+            let row = DirectDep {
+                name: "parent".to_string(),
+                dep_path: "parent@1.0.0".to_string(),
+                dep_type: DepType::Production,
+                specifier: Some("1.0.0".to_string()),
+            };
+            let mut existing = LockfileGraph {
+                importers: [(".".to_string(), vec![row])].into(),
+                packages: packages.map(|it| (it.dep_path.clone(), it)).into(),
+                ..Default::default()
+            };
+            edit(&mut existing);
+            let mut manifest = PackageJson::default();
+            manifest
+                .dependencies
+                .insert("parent".to_string(), "1.0.0".to_string());
+
+            let resolved = resolver.resolve(&manifest, Some(&existing)).await;
+            let case = format!("{case}, {block_locked_exotic_subdeps}");
+            if passes && !block_locked_exotic_subdeps {
+                let graph = resolved.unwrap_or_else(|err| panic!("{case}: {err}"));
+                assert_eq!(
+                    graph.packages[&key].local_source,
+                    Some(source.clone()),
+                    "{case}"
+                );
+            } else {
+                let err = resolved.expect_err(&case).to_string();
+                assert!(err.contains("blockExoticSubdeps"), "{case}: {err}");
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_range_binds_to_the_registry_and_not_a_locked_url_package() {
     let client = Arc::new(aube_registry::client::RegistryClient::new(
@@ -7350,18 +7616,12 @@ async fn workspace_link_transitive_from_registry_parent_is_not_blocked_as_exotic
         ..Default::default()
     };
 
-    let mut workspace_packages = std::collections::HashMap::new();
-    workspace_packages.insert("vue".to_string(), "3.5.38".to_string());
-
+    let projects = [
+        (".".to_string(), root),
+        ("packages/vue".to_string(), vue_member),
+    ];
     let graph = resolver
-        .resolve_workspace(
-            &[
-                (".".to_string(), root),
-                ("packages/vue".to_string(), vue_member),
-            ],
-            Some(&existing),
-            &workspace_packages,
-        )
+        .resolve_workspace(&projects, Some(&existing), &Members::new(&projects, "."))
         .await
         .expect("workspace link peer must not be blocked as an exotic subdep");
 
@@ -7417,20 +7677,12 @@ async fn a_registry_packages_dependency_named_like_a_member_comes_from_the_regis
         version: Some("1.0.0".to_string()),
         ..Default::default()
     };
-    let workspace_packages = std::collections::HashMap::from([
-        ("app".to_string(), "0.0.0".to_string()),
-        ("child".to_string(), "1.0.0".to_string()),
-    ]);
-
+    let projects = [
+        ("packages/app".to_string(), app),
+        ("packages/child".to_string(), member),
+    ];
     let graph = resolver
-        .resolve_workspace(
-            &[
-                ("packages/app".to_string(), app),
-                ("packages/child".to_string(), member),
-            ],
-            None,
-            &workspace_packages,
-        )
+        .resolve_workspace(&projects, None, &Members::new(&projects, "."))
         .await
         .unwrap();
 
@@ -7450,9 +7702,7 @@ async fn a_plain_range_links_the_projects_its_setting_names() {
         let client = Arc::new(aube_registry::client::RegistryClient::new(
             "http://127.0.0.1:0",
         ));
-        let mut resolver = Resolver::new(client)
-            .with_plain_ranges(plain_ranges)
-            .with_workspace_root_name(Some(root_name.to_string()));
+        let mut resolver = Resolver::new(client).with_plain_ranges(plain_ranges);
         for name in ["top", "member"] {
             let packument = make_packument(name, &["2.0.0", "2.1.0"], "2.1.0");
             resolver
@@ -7474,13 +7724,9 @@ async fn a_plain_range_links_the_projects_its_setting_names() {
             ),
             ("packages/member", manifest("member", "member", "^2.0.0")),
         ];
-        let versions = importers
-            .iter()
-            .map(|(_, it)| (it.name.clone().unwrap(), "2.1.0".to_string()))
-            .collect();
         let manifests = importers.map(|(dir, it)| (dir.to_string(), it));
         let graph = resolver
-            .resolve_workspace(&manifests, None, &versions)
+            .resolve_workspace(&manifests, None, &Members::new(&manifests, "."))
             .await
             .unwrap();
         manifests.map(|(dir, _)| {
@@ -7535,15 +7781,9 @@ async fn a_local_packages_dependency_on_a_member_lands_on_the_member() {
         version: Some("1.0.0".to_string()),
         ..Default::default()
     };
-    let workspace_packages =
-        std::collections::HashMap::from([("lib".to_string(), "1.0.0".to_string())]);
-
+    let projects = [(".".to_string(), root), ("packages/lib".to_string(), lib)];
     let graph = resolver
-        .resolve_workspace(
-            &[(".".to_string(), root), ("packages/lib".to_string(), lib)],
-            None,
-            &workspace_packages,
-        )
+        .resolve_workspace(&projects, None, &Members::new(&projects, "."))
         .await
         .expect("the member is on disk, so the registry is never asked");
 
@@ -7620,15 +7860,9 @@ async fn workspace_member_named_by_a_top_level_directory_binds_to_the_member() {
         ..Default::default()
     };
 
-    let mut workspace_packages = std::collections::HashMap::new();
-    workspace_packages.insert("@eval/plugin".to_string(), "0.3.0".to_string());
-
+    let projects = [(".".to_string(), root), ("plugin".to_string(), member)];
     let graph = resolver
-        .resolve_workspace(
-            &[(".".to_string(), root), ("plugin".to_string(), member)],
-            None,
-            &workspace_packages,
-        )
+        .resolve_workspace(&projects, None, &Members::new(&projects, "."))
         .await
         .expect(
             "a workspace: tail naming a top-level member directory must not go to the registry",
@@ -8478,7 +8712,7 @@ async fn npm_scopes_no_override_to_the_root_project() {
             ("packages/member".to_string(), project("member")),
         ];
         let graph = resolver
-            .resolve_workspace(&manifests, None, &std::collections::HashMap::new())
+            .resolve_workspace(&manifests, None, &Members::default())
             .await
             .unwrap();
         for (importer, version) in [(".", root), ("packages/member", "7.6.0")] {
@@ -8534,7 +8768,6 @@ async fn resolve_projects(
     existing: Option<&aube_lockfile::LockfileGraph>,
 ) -> aube_lockfile::LockfileGraph {
     let mut manifests = Vec::new();
-    let mut members = std::collections::HashMap::new();
     for (name, dependencies) in projects {
         let manifest = PackageJson {
             name: Some(name.to_string()),
@@ -8545,12 +8778,11 @@ async fn resolve_projects(
         if manifests.is_empty() {
             manifests.push((".".to_string(), manifest));
         } else {
-            members.insert(name.to_string(), "1.0.0".to_string());
             manifests.push((format!("packages/{name}"), manifest));
         }
     }
     resolver
-        .resolve_workspace(&manifests, existing, &members)
+        .resolve_workspace(&manifests, existing, &Members::new(&manifests, "."))
         .await
         .unwrap()
 }
@@ -9016,6 +9248,7 @@ fn mra(minutes: u64, strict: bool, exclude: &[&str]) -> MinimumReleaseAge {
         limit: AgeLimit::Minutes(minutes),
         exclude,
         strict,
+        undated: UndatedVersions::Refused,
     }
 }
 
@@ -9102,6 +9335,30 @@ fn pick_gated<'a>(packument: &'a Packument, range: &str, strict: bool) -> PickRe
         strict,
         |_, _| false,
     )
+}
+
+/// As in pnpm, both where the limit leaves something and as its last resort.
+#[test]
+fn a_preferred_version_comes_before_any_other() {
+    let pick = |old: &[&str], fresh: &[&str], preferred: &[&str]| {
+        let packument = make_timed_packument("foo", old, fresh, "1.2.0");
+        let cutoff = Some(GATE_CUTOFF);
+        let rule = UndatedVersions::Refused;
+        let exempt = |_: &str, _: Option<&node_semver::Version>| false;
+        semver_util::pick_version(
+            &packument, "^1.0.0", preferred, false, cutoff, None, false, rule, exempt,
+        )
+        .unwrap()
+        .version
+        .clone()
+    };
+    let (old, fresh) = (&["1.0.0", "1.1.0"], &["1.2.0"]);
+    assert_eq!(pick(old, fresh, &[]), "1.1.0");
+    assert_eq!(pick(old, fresh, &["1.2.0"]), "1.1.0");
+    assert_eq!(pick(old, fresh, &["1.2.0", "1.0.0"]), "1.0.0");
+    let fresh = &["1.0.0", "1.1.0", "1.2.0"];
+    assert_eq!(pick(&[], fresh, &[]), "1.0.0");
+    assert_eq!(pick(&[], fresh, &["2.0.0", "1.1.0"]), "1.1.0");
 }
 
 /// The reported case (#681): `nubx <tool>` synthesizes a `latest` range, and a
@@ -10420,7 +10677,13 @@ fn only_pnpm_11_hoists_a_peer_named_only_in_peer_dependencies_meta() {
             packages.clone(),
             &[("app", "1.0.0"), ("color", "1.0.0"), ("tools", "1.0.0")],
         );
-        let graph = hoist_missing_peers(graph, &mut AutoInstalledPeers::new(), &options);
+        let graph = hoist_missing_peers(
+            graph,
+            &mut AutoInstalledPeers::new(),
+            &Default::default(),
+            None,
+            &options,
+        );
         let out = apply_peer_contexts(graph, &options);
         out.packages.into_keys().collect::<BTreeSet<_>>()
     };
@@ -10435,6 +10698,37 @@ fn only_pnpm_11_hoists_a_peer_named_only_in_peer_dependencies_meta() {
         pnpm10.contains("lint@1.0.0(typescript@5.9.3)"),
         "a declared optional peer is still supplied: {pnpm10:#?}"
     );
+}
+
+// npm hoisted `h` from below `x`, and at the top it finds `t@1.1.0`. The graph has it below
+// `x` alone, where `t@1.0.0` is nearer.
+#[test]
+fn what_only_a_place_in_npms_tree_finds_is_kept() {
+    let packages = vec![
+        mk_locked("x", "1.0.0", &[("h", "1.0.0"), ("t", "1.0.0")], &[]),
+        mk_locked("h", "1.0.0", &[("t", "1.1.0")], &[("t", "^1.0.0")]),
+        mk_locked("t", "1.0.0", &[], &[]),
+        mk_locked("t", "1.1.0", &[], &[]),
+        mk_locked("extraneous", "1.0.0", &[], &[]),
+    ];
+    let mut graph = root_graph(packages, &[("x", "1.0.0")]);
+    let nodes = [
+        ("x", "x@1.0.0"),
+        ("x/node_modules/t", "t@1.0.0"),
+        ("h", "h@1.0.0"),
+        ("t", "t@1.1.0"),
+        ("extraneous", "extraneous@1.0.0"),
+    ];
+    graph.npm_tree = nodes
+        .map(|(at, key)| {
+            let node = aube_lockfile::NpmNode::Package(key.to_string());
+            (format!("node_modules/{at}"), node)
+        })
+        .into();
+    let out = apply_peer_contexts(graph, &PeerContextOptions::default());
+    assert!(graph_has_package(&out, "t", "1.0.0"), "{:#?}", out.packages);
+    assert!(graph_has_package(&out, "t", "1.1.0"), "{:#?}", out.packages);
+    assert!(!graph_has_package_named(&out, "extraneous"));
 }
 
 // Mocha's own debug binds Mocha's supports-color. pnpm 9 and 10 stop there; the
@@ -10468,7 +10762,13 @@ fn pnpm_10_supplies_no_meta_only_peer_from_another_parent() {
             ..PeerContextOptions::default()
         };
         let graph = root_graph(packages.clone(), &[("debug", "4.4.3"), ("mocha", "10.2.0")]);
-        let graph = hoist_missing_peers(graph, &mut AutoInstalledPeers::new(), &options);
+        let graph = hoist_missing_peers(
+            graph,
+            &mut AutoInstalledPeers::new(),
+            &Default::default(),
+            None,
+            &options,
+        );
         let out = apply_peer_contexts(graph, &options);
         out.packages.into_keys().collect::<BTreeSet<_>>()
     };
@@ -10483,6 +10783,120 @@ fn pnpm_10_supplies_no_meta_only_peer_from_another_parent() {
         pnpm11.contains("debug@4.4.3(supports-color@8.1.1)"),
         "{pnpm11:#?}"
     );
+}
+
+// The root has `core` 2, `plugin` wants a lower one, and the project `a` has a package with
+// `plugin` as its optional peer, which only the project `b` has. pnpm doesn't take one that
+// the project's versions don't suit, but the release decides whether a peer counts that a
+// dependency of the package's own stands in for.
+#[test]
+fn a_peer_from_elsewhere_has_to_suit_what_the_project_has() {
+    let taken = |depends: bool, is_optional: bool, auto_install_peers, candidate_peers| {
+        let deps: &[_] = if depends { &[("core", "1.0.0")] } else { &[] };
+        let mut plugin = mk_locked("plugin", "1.0.0", deps, &[("core", "<2")]);
+        plugin.declared_dependencies = plugin.dependencies.clone();
+        plugin.declared_dependencies_known = true;
+        let mut host = mk_locked("host", "1.0.0", &[], &[("plugin", "*")]);
+        let optional = aube_lockfile::PeerDepMeta { optional: true };
+        if is_optional {
+            let meta = &mut plugin.peer_dependencies_meta;
+            meta.insert("core".to_string(), optional.clone());
+        }
+        let meta = &mut host.peer_dependencies_meta;
+        meta.insert("plugin".to_string(), optional);
+        let packages = vec![
+            host,
+            plugin,
+            mk_locked("user", "1.0.0", &[("plugin", "1.0.0")], &[]),
+            mk_locked("core", "1.0.0", &[], &[]),
+            mk_locked("core", "2.0.0", &[], &[]),
+        ];
+        let mut graph = root_graph(packages.clone(), &[("core", "2.0.0")]);
+        for (project, dep) in [("a", "host"), ("b", "user")] {
+            let deps = root_graph(Vec::new(), &[(dep, "1.0.0")]).importers;
+            graph
+                .importers
+                .insert(project.to_string(), deps["."].clone());
+        }
+        let options = PeerContextOptions {
+            auto_install_peers,
+            candidate_peers,
+            ..PeerContextOptions::default()
+        };
+        let mut installed = AutoInstalledPeers::new();
+        let own = crate::peer_context::take_own_peers(&mut graph, &installed, &options);
+        let graph = hoist_missing_peers(graph, &mut installed, &own, None, &options);
+        let graph = apply_hoisted_peer_contexts(graph, &installed, None, &options, None);
+        let mut deps = graph.importers["a"].iter();
+        let host = deps.find(|dep| dep.name == "host").expect("a direct one");
+        let host = &graph.packages[&host.dep_path];
+        host.dependencies.contains_key("plugin")
+    };
+    use aube_util::CandidatePeers::{Declared, Needed, Unchecked};
+    for (depends, is_optional, auto_install, expected) in [
+        (false, true, true, [true, false, false]),
+        (true, true, true, [true, true, false]),
+        (true, false, true, [true, false, false]),
+        (true, false, false, [true, true, false]),
+    ] {
+        let got = [Unchecked, Needed, Declared]
+            .map(|counted| taken(depends, is_optional, auto_install, counted));
+        assert_eq!(
+            got, expected,
+            "with a dependency of its own: {depends}, optional: {is_optional}, \
+             peers installed: {auto_install}"
+        );
+    }
+}
+
+// `lib` depends on `core` 1.0 and has it as a peer too, which the project `b` provides above
+// it. In `a` the root's 1.2 is there only for the peers of others. What the peer has replaced
+// everywhere doesn't come back for being in range.
+#[test]
+fn a_dependency_that_its_peer_replaced_stays_out_beside_a_version_out_of_range() {
+    let optional = aube_lockfile::PeerDepMeta { optional: true };
+    let mut form = mk_locked("form", "1.0.0", &[], &[("core", "^1.0.0"), ("tool", "*")]);
+    for peer in ["core", "tool"] {
+        let meta = &mut form.peer_dependencies_meta;
+        meta.insert(peer.to_string(), optional.clone());
+    }
+    let mut lib = mk_locked("lib", "1.0.0", &[("core", "1.0.0")], &[("core", "~1.0.0")]);
+    lib.declared_dependencies = lib.dependencies.clone();
+    lib.declared_dependencies_known = true;
+    let meta = &mut lib.peer_dependencies_meta;
+    meta.insert("core".to_string(), optional);
+    let packages = vec![
+        form,
+        mk_locked("tool", "1.0.0", &[("lib", "1.0.0")], &[("core", ">=1")]),
+        lib,
+        mk_locked("core", "1.0.0", &[], &[]),
+        mk_locked("core", "1.2.0", &[], &[]),
+    ];
+    let mut graph = root_graph(packages, &[("core", "1.2.0")]);
+    let of_b: &[_] = &[("core", "1.0.0"), ("tool", "1.0.0")];
+    for (project, deps) in [("a", &[("form", "1.0.0")] as &[_]), ("b", of_b)] {
+        let deps = root_graph(Vec::new(), deps).importers["."].clone();
+        graph.importers.insert(project.to_string(), deps);
+    }
+    let options = PeerContextOptions::default();
+    let mut installed = AutoInstalledPeers::new();
+    let own = crate::peer_context::take_own_peers(&mut graph, &installed, &options);
+    let graph = hoist_missing_peers(graph, &mut installed, &own, None, &options);
+    let graph = apply_hoisted_peer_contexts(graph, &installed, None, &options, None);
+    for (project, expected) in [("a", "core@1.2.0"), ("b", "core@1.0.0")] {
+        let mut deps = graph.importers[project].iter();
+        let tool = deps
+            .find(|dep| dep.name == "tool")
+            .expect("hoisted or direct");
+        let core = ["lib", "core"]
+            .iter()
+            .fold(tool.dep_path.clone(), |key, name| {
+                let package = &graph.packages[&key];
+                let edge = graph.edge_target(name, &package.dependencies[*name]);
+                edge.expect("a package of the graph")
+            });
+        assert_eq!(core, expected, "below {project}");
+    }
 }
 
 // A lockfile records debug's meta-only `supports-color` as an optional `*` peer,
@@ -10699,7 +11113,7 @@ async fn reuse_reads_meta_only_peers_from_the_manifest_a_fresh_resolve_sees() {
 }
 
 /// A registry that serves `packuments`: its URL, the paths it was asked for, and its task.
-async fn serve(
+pub(crate) async fn serve(
     packuments: &[aube_registry::Packument],
 ) -> (
     String,
@@ -10728,8 +11142,9 @@ async fn serve(
                     let n = socket.read(&mut buf).await.unwrap_or(0);
                     let request = String::from_utf8_lossy(&buf[..n]);
                     let path = request.split_whitespace().nth(1).unwrap_or("");
-                    requests.lock().unwrap().push(path.to_string());
-                    let head = match bodies.get(path) {
+                    let path = path.replace("%2f", "/").replace("%2F", "/");
+                    requests.lock().unwrap().push(path.clone());
+                    let head = match bodies.get(&path) {
                         Some(body) => format!(
                             "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
                             body.len()
@@ -10737,7 +11152,7 @@ async fn serve(
                         None => "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string(),
                     };
                     socket.write_all(head.as_bytes()).await.unwrap();
-                    if let Some(body) = bodies.get(path) {
+                    if let Some(body) = bodies.get(&path) {
                         socket.write_all(body).await.unwrap();
                     }
                 });
@@ -11351,7 +11766,7 @@ fn sparse_pick_refetches_only_when_a_dropped_version_could_outrank_it() {
     // seed picked 4.16.6.
     let seed = make_packument("lodash", &["3.10.1", "4.16.6", "4.17.21"], "4.17.21");
     let refetch = |range: &str, picked: &str| {
-        crate::semver_util::sparse_pick_needs_refetch(&seed, picked, range, false, None)
+        crate::semver_util::sparse_pick_needs_refetch(&seed, picked, range, false, &[])
     };
     assert!(refetch("<4.17.21", "4.16.6"));
     assert!(refetch("4.10.0 - 4.17.20", "4.16.6"));
@@ -11367,7 +11782,13 @@ fn sparse_pick_refetches_only_when_a_dropped_version_could_outrank_it() {
     // between them may be dropped.
     let seed = make_packument("foo", &["1.2.0", "1.2.5"], "1.2.0");
     let refetch = |range: &str, picked: &str, lowest: bool, locked: Option<&str>| {
-        crate::semver_util::sparse_pick_needs_refetch(&seed, picked, range, lowest, locked)
+        crate::semver_util::sparse_pick_needs_refetch(
+            &seed,
+            picked,
+            range,
+            lowest,
+            locked.as_slice(),
+        )
     };
     assert!(refetch("<1.2.5", "1.2.0", false, None));
     // The floor of a range, and a locked version the seed lacks, are
@@ -11383,7 +11804,7 @@ fn sparse_pick_refetches_only_when_a_dropped_version_could_outrank_it() {
     let mut seed = make_packument("baz", &["1.0.1"], "1.0.1");
     seed.versions.get_mut("1.0.1").unwrap().deprecated = Some("use 2.x".to_string());
     let refetch = |range: &str, picked: &str| {
-        crate::semver_util::sparse_pick_needs_refetch(&seed, picked, range, false, None)
+        crate::semver_util::sparse_pick_needs_refetch(&seed, picked, range, false, &[])
     };
     assert!(refetch("^1.0.0", "1.0.1"));
     assert!(!refetch("1.0.1", "1.0.1"));
@@ -11398,7 +11819,7 @@ fn sparse_pick_refetches_only_when_a_dropped_version_could_outrank_it() {
         "7.21.8",
     );
     let refetch = |range: &str, picked: &str| {
-        crate::semver_util::sparse_pick_needs_refetch(&seed, picked, range, false, None)
+        crate::semver_util::sparse_pick_needs_refetch(&seed, picked, range, false, &[])
     };
     assert!(!refetch("^7.21.0", "7.21.8"));
     assert!(!refetch("=7.21.4-esm.4", "7.21.4-esm.4"));
@@ -11410,7 +11831,7 @@ fn sparse_pick_refetches_only_when_a_dropped_version_could_outrank_it() {
     // dropped, so it refetches.
     let seed = make_packument("qux", &["1.0.0", "1.1.2-beta.3"], "1.0.0");
     let refetch = |range: &str, picked: &str| {
-        crate::semver_util::sparse_pick_needs_refetch(&seed, picked, range, false, None)
+        crate::semver_util::sparse_pick_needs_refetch(&seed, picked, range, false, &[])
     };
     assert!(refetch("1.0.0 || 1.1.1-beta.2", "1.0.0"));
 }
@@ -11751,15 +12172,12 @@ async fn an_npm_root_links_a_member_whatever_declares_it() {
             .with_project_root(project.path().to_path_buf())
             .with_npm_links(true)
             .with_section_precedence(aube_lockfile::SectionPrecedence::Npm);
+        let projects = [
+            (".".to_string(), serde_json::from_str(root).unwrap()),
+            ("packages/a".to_string(), member.clone()),
+        ];
         let graph = resolver
-            .resolve_workspace(
-                &[
-                    (".".to_string(), serde_json::from_str(root).unwrap()),
-                    ("packages/a".to_string(), member.clone()),
-                ],
-                None,
-                &std::collections::HashMap::from([("a".to_string(), "1.0.0".to_string())]),
-            )
+            .resolve_workspace(&projects, None, &Members::new(&projects, "."))
             .await
             .unwrap_or_else(|err| panic!("{root}: {err}"));
 
@@ -11793,6 +12211,66 @@ async fn an_npm_root_links_a_member_whatever_declares_it() {
             "{root} read `other`: {:?}",
             graph.packages.keys().collect::<Vec<_>>()
         );
+    }
+}
+
+/// A root that `workspaces` lists as `.` is one of those members, unless another project has
+/// its name.
+#[tokio::test]
+async fn an_npm_root_that_its_workspace_lists_links_itself() {
+    let row = |name, specifier, target: &str| {
+        let target = aube_lockfile::LocalSource::Link(target.into());
+        (name, specifier, target)
+    };
+    for (root, member, rows) in [
+        (
+            r#"{"name":"app","workspaces":["."]}"#,
+            "one",
+            vec![row("app", None, "."), row("one", None, "packages/one")],
+        ),
+        (
+            r#"{"name":"app","workspaces":["."],"devDependencies":{"app":"^9.0.0"}}"#,
+            "one",
+            vec![
+                row("app", Some("^9.0.0"), "."),
+                row("one", None, "packages/one"),
+            ],
+        ),
+        (
+            r#"{"name":"app","workspaces":["./"]}"#,
+            "one",
+            vec![row("one", None, "packages/one")],
+        ),
+        (
+            r#"{"name":"app","workspaces":["."]}"#,
+            "app",
+            vec![row("app", None, "packages/one")],
+        ),
+    ] {
+        let project = tempfile::tempdir().unwrap();
+        let member = format!(r#"{{"name":"{member}","version":"1.0.0"}}"#);
+        std::fs::create_dir_all(project.path().join("packages/one")).unwrap();
+        std::fs::write(project.path().join("package.json"), root).unwrap();
+        std::fs::write(project.path().join("packages/one/package.json"), &member).unwrap();
+        let manifests = [(".", root), ("packages/one", &*member)]
+            .map(|(path, json)| (path.to_string(), serde_json::from_str(json).unwrap()));
+        let client = aube_registry::client::RegistryClient::new("http://127.0.0.1:0");
+        let graph = Resolver::new(Arc::new(client))
+            .with_project_root(project.path().to_path_buf())
+            .with_npm_links(true)
+            .with_section_precedence(aube_lockfile::SectionPrecedence::Npm)
+            .resolve_workspace(&manifests, None, &Members::new(&manifests, "."))
+            .await
+            .unwrap_or_else(|err| panic!("{root}: {err}"));
+        let mut found: Vec<_> = graph.importers["."]
+            .iter()
+            .map(|dep| {
+                let source = graph.packages[&dep.dep_path].local_source.clone();
+                (dep.name.as_str(), dep.specifier.as_deref(), source.unwrap())
+            })
+            .collect();
+        found.sort_by_key(|row| row.0);
+        assert_eq!(found, rows, "{root} beside {member}");
     }
 }
 

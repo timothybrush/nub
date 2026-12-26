@@ -5511,13 +5511,17 @@ snapshots:
 }
 
 /// pnpm repeats a peer's whole dep path in the suffix of what it was resolved
-/// with, the patch hash included, and refuses a frozen install without it. A
-/// peer that a cycle cut down to `name@version` carries none.
+/// with, the patch hash included, and refuses a frozen install without it. The same
+/// goes for a package from an archive or a git repository. A peer that a cycle cut
+/// down to `name@version` carries none.
 #[test]
 fn pnpm_patch_hash_decorates_every_peer_reference() {
     let hash = "2751a3a2f303ad21752038085e2b8c5f98ecff61a2e4ebbd43506a941725be80";
     let dom = format!("dom@1.0.0(patch_hash={hash})(react@19.0.0)");
     let git = "git-dom@https://codeload.github.com/acme/git-dom/tar.gz/4a6d2f1b7c3e8d905162738495a6b7c8d9e0f1a2";
+    let git_dom = format!("{git}(patch_hash={hash})");
+    let clone =
+        "git+ssh://git@git.example.com/acme/repo.git#4a6d2f1b7c3e8d905162738495a6b7c8d9e0f1a2";
     let kit = format!("@acme/kit@file:packages/kit({dom})");
     let yaml = format!(
         r#"lockfileVersion: '9.0'
@@ -5529,7 +5533,13 @@ settings:
 patchedDependencies:
   dom@1.0.0:
     hash: {hash}
+  git-dom@1.0.0:
+    hash: {hash}
   loop-a@1.0.0:
+    hash: {hash}
+  pack@1.0.0:
+    hash: {hash}
+  repo@1.0.0:
     hash: {hash}
 
 importers:
@@ -5544,16 +5554,22 @@ importers:
         version: 1.0.0(patch_hash={hash})(react@19.0.0)
       form:
         specifier: 1.0.0
-        version: 1.0.0({dom})({git})
+        version: 1.0.0({dom})({git_dom})
       loop-a:
         specifier: 1.0.0
         version: 1.0.0(patch_hash={hash})(loop-b@1.0.0)
+      pack:
+        specifier: file:vendor/pack-1.0.0.tgz
+        version: file:vendor/pack-1.0.0.tgz(patch_hash={hash})
       page:
         specifier: 1.0.0
-        version: 1.0.0(form@1.0.0({dom})({git}))
+        version: 1.0.0(form@1.0.0({dom})({git_dom}))
       panel:
         specifier: 1.0.0
         version: 1.0.0({kit})
+      repo:
+        specifier: git+ssh://git@git.example.com/acme/repo.git
+        version: {clone}(patch_hash={hash})
 
 packages:
 
@@ -5588,6 +5604,10 @@ packages:
     peerDependencies:
       loop-a: '*'
 
+  pack@file:vendor/pack-1.0.0.tgz:
+    resolution: {{integrity: sha512-pack, tarball: file:vendor/pack-1.0.0.tgz}}
+    version: 1.0.0
+
   page@1.0.0:
     resolution: {{integrity: sha512-page}}
     version: 1.0.0
@@ -5603,6 +5623,10 @@ packages:
   react@19.0.0:
     resolution: {{integrity: sha512-react}}
 
+  repo@{clone}:
+    resolution: {{commit: {commit}, repo: ssh://git@git.example.com/acme/repo.git, type: git}}
+    version: 1.0.0
+
 snapshots:
 
   '{kit}':
@@ -5613,12 +5637,12 @@ snapshots:
     dependencies:
       react: 19.0.0
 
-  form@1.0.0({dom})({git}):
+  form@1.0.0({dom})({git_dom}):
     dependencies:
       dom: 1.0.0(patch_hash={hash})(react@19.0.0)
-      git-dom: {tarball}
+      git-dom: {tarball}(patch_hash={hash})
 
-  {git}: {{}}
+  {git_dom}: {{}}
 
   loop-a@1.0.0(patch_hash={hash})(loop-b@1.0.0):
     dependencies:
@@ -5628,17 +5652,22 @@ snapshots:
     dependencies:
       loop-a: 1.0.0(patch_hash={hash})(loop-b@1.0.0)
 
-  page@1.0.0(form@1.0.0({dom})({git})):
+  pack@file:vendor/pack-1.0.0.tgz(patch_hash={hash}): {{}}
+
+  page@1.0.0(form@1.0.0({dom})({git_dom})):
     dependencies:
-      form: 1.0.0({dom})({git})
+      form: 1.0.0({dom})({git_dom})
 
   panel@1.0.0({kit}):
     dependencies:
       '@acme/kit': file:packages/kit({dom})
 
   react@19.0.0: {{}}
+
+  repo@{clone}(patch_hash={hash}): {{}}
 "#,
         tarball = &git["git-dom@".len()..],
+        commit = &clone[clone.len() - 40..],
     );
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("pnpm-lock.yaml");
@@ -5651,8 +5680,10 @@ snapshots:
             ("dom", "1.0.0"),
             ("form", "1.0.0"),
             ("loop-a", "1.0.0"),
+            ("pack", "file:vendor/pack-1.0.0.tgz"),
             ("page", "1.0.0"),
             ("panel", "1.0.0"),
+            ("repo", "git+ssh://git@git.example.com/acme/repo.git"),
         ]
         .map(|(name, spec)| (name.to_string(), spec.to_string()))
         .into(),
@@ -6158,6 +6189,51 @@ snapshots:
 
     write(&path, &graph, &PackageJson::default()).unwrap();
     assert_eq!(std::fs::read_to_string(&path).unwrap(), lockfile);
+}
+
+/// pnpm 10 and 11 leave an archive's address out of its resolution where that is the one
+/// that the package has on its own registry. Its key still has it.
+#[test]
+fn an_archive_is_at_the_address_in_its_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pnpm-lock.yaml");
+    let address = "https://npm.example.com/@acme/lib/-/lib-1.0.0.tgz";
+    let lockfile = format!(
+        r"lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+importers:
+
+  .:
+    dependencies:
+      lib:
+        specifier: {address}
+        version: '@acme/lib@{address}'
+
+packages:
+
+  '@acme/lib@{address}':
+    resolution: {{integrity: sha512-lib}}
+    version: 1.0.0
+
+snapshots:
+
+  '@acme/lib@{address}': {{}}
+"
+    );
+    std::fs::write(&path, &lockfile).unwrap();
+    let graph = parse(&path).unwrap();
+    let package = graph.packages.values().next().unwrap();
+    let Some(LocalSource::RemoteTarball(archive)) = &package.local_source else {
+        panic!("{package:?}");
+    };
+    assert_eq!(
+        (&archive.url[..], &archive.integrity[..]),
+        (address, "sha512-lib")
+    );
 }
 
 #[test]
@@ -7795,6 +7871,40 @@ fn npm_to_pnpm_conversion_omits_phantom_member_links_on_empty_root() {
     );
 }
 
+/// The root's peer on a workspace is a dependency like any other to pnpm, which
+/// refuses a lockfile without it. With `autoInstallPeers` off it records none.
+#[test]
+fn a_root_records_the_workspace_it_has_as_a_peer() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = r#"{ "name": "root", "peerDependencies": { "a": "^1.0.0" } }"#;
+    let member = r#"{ "name": "a", "version": "1.0.0" }"#;
+    std::fs::create_dir_all(dir.path().join("packages/a")).unwrap();
+    std::fs::write(dir.path().join("packages/a/package.json"), member).unwrap();
+    let npm_lock = format!(
+        r#"{{ "lockfileVersion": 3, "packages": {{
+            "": {root},
+            "node_modules/a": {{ "resolved": "packages/a", "link": true }},
+            "packages/a": {member}
+        }} }}"#
+    );
+    let npm_path = dir.path().join("package-lock.json");
+    std::fs::write(&npm_path, npm_lock).unwrap();
+    let manifest = aube_manifest::parse_json(Path::new("package.json"), root.into()).unwrap();
+    let mut graph = crate::npm::parse(&npm_path, &manifest).unwrap();
+    for (auto_install_peers, expected) in
+        [(true, Some(("^1.0.0", "link:packages/a"))), (false, None)]
+    {
+        graph.settings.auto_install_peers = auto_install_peers;
+        let out = dir.path().join("pnpm-lock.yaml");
+        write(&out, &graph, &manifest).unwrap();
+        let written: yaml_serde::Value =
+            yaml_serde::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+        let a = &written["importers"]["."]["dependencies"]["a"];
+        let found = a["specifier"].as_str().zip(a["version"].as_str());
+        assert_eq!(found, expected, "{written:?}");
+    }
+}
+
 /// pnpm resolves an npm-aliased dep to the REAL package's node
 /// (`odd-alias: npm:is-odd@3.0.1` → the `is-odd@3.0.1` snapshot), so a
 /// patch declared on the registry name applies to the aliased install.
@@ -7863,12 +7973,13 @@ snapshots:
 
     // The rule every consumer keys off: the alias node resolves the patch
     // declared on the REGISTRY name, under its own `spec_key()`. This is
-    // independent of the canonical entry — `resolve_package` matches on
-    // `registry_name()` per package (`patch_groups.rs`), so dropping the
+    // independent of the canonical entry — `patch_groups.rs` matches on
+    // `registry_name()` per package, so dropping the
     // unreferenced `is-odd@3.0.1` cannot silently unpatch the install.
     let applied = crate::patch_groups::resolve_patched_by_version(
         &graph.patched_dependency_hashes,
         &graph.packages,
+        crate::patch_groups::PatchNames::Registry,
     )
     .unwrap();
     assert_eq!(
