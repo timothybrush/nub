@@ -115,6 +115,8 @@ pub struct VerbatimImport {
 #[derive(Default)]
 pub struct Bundled {
     pub files: Vec<IslandFile>,
+    /// Per bundle, one for `require` and one for `import`, the modules in its chunks.
+    pub modules: Vec<BTreeSet<String>>,
     pub imports: Vec<VerbatimImport>,
 }
 
@@ -142,9 +144,26 @@ pub fn boundary_specifiers(
     Some(found)
 }
 
+/// Whether a specifier names something in `node_modules`: not a path, a URL, a `#` import
+/// or, on the same test as a URL, a Windows drive letter.
+pub fn is_bare(specifier: &str) -> bool {
+    !specifier.is_empty()
+        && !matches!(specifier, "." | "..")
+        && !["./", "../", ".\\", "..\\", "/", "\\", "#"]
+            .iter()
+            .any(|start| specifier.starts_with(start))
+        && !specifier.contains([':', '\0'])
+}
+
+/// How many segments the name of a package has that starts like this. `.prisma/client`,
+/// the client Prisma generates into `node_modules`, has two, as a scoped package does.
+pub fn name_segments(name: &str) -> usize {
+    if name.starts_with(['@', '.']) { 2 } else { 1 }
+}
+
 /// The package a bare specifier names: `@noble/hashes/sha2` -> `@noble/hashes`.
 pub fn package_of(specifier: &str) -> &str {
-    let segments = if specifier.starts_with('@') { 2 } else { 1 };
+    let segments = name_segments(specifier);
     let mut end = 0;
     for _ in 0..segments {
         match specifier[end..].find('/') {
@@ -252,16 +271,17 @@ pub fn export_entry(at: &str, entry: &Entry) -> (String, &'static str, String) {
 /// root. Neither is where the importing module sat, so the imports are returned for
 /// the caller to check against the payload.
 ///
-/// `external` is the plugin that gives the main bundle's `--external` imports their
-/// ids. A chunk can inline modules from several packages, and sits apart from all of
+/// `shared` is what the main bundle's plugins have to do here too. One gives `--external`
+/// imports their ids: a chunk can inline modules from several packages, and sits apart from all of
 /// them when it is shared, so only the import itself can say which module made it.
-pub fn bundle(plan: &Plan, external: Option<&SharedPluginable>, shape: Shape) -> Result<Bundled> {
+pub fn bundle(plan: &Plan, shared: &[SharedPluginable], shape: Shape) -> Result<Bundled> {
     let mut bundled = Bundled::default();
     for esm in [false, true] {
         let entries: Vec<&Entry> = plan.entries.iter().filter(|e| e.esm == esm).collect();
         if !entries.is_empty() {
-            let built = build(&entries, &plan.verbatim, external, esm, shape)?;
+            let built = build(&entries, &plan.verbatim, shared, esm, shape)?;
             bundled.files.extend(built.files);
+            bundled.modules.extend(built.modules);
             bundled.imports.extend(built.imports);
         }
     }
@@ -278,7 +298,7 @@ fn failed(error: &rolldown_error::BatchedBuildDiagnostic) -> anyhow::Error {
 fn build(
     plan: &[&Entry],
     verbatim: &BTreeSet<PathBuf>,
-    external: Option<&SharedPluginable>,
+    shared: &[SharedPluginable],
     esm: bool,
     shape: Shape,
 ) -> Result<Bundled> {
@@ -287,6 +307,7 @@ fn build(
         .iter()
         .map(|entry| entry.importer.to_string_lossy().into_owned())
         .collect();
+    let written = synthetic.clone();
     let imports: Arc<Mutex<BTreeSet<(String, String, PathBuf)>>> = Arc::default();
     let recorded = Arc::clone(&imports);
     let entries = Arc::new(Entries {
@@ -372,9 +393,9 @@ fn build(
         }),
         ..Default::default()
     };
-    let plugins: Vec<SharedPluginable> = external
+    let plugins: Vec<SharedPluginable> = shared
+        .iter()
         .cloned()
-        .into_iter()
         .chain([
             entries as SharedPluginable,
             Arc::new(super::names::ReservedNames) as SharedPluginable,
@@ -412,6 +433,7 @@ fn build(
         .lock()
         .map_err(|_| anyhow!("the closure import collector was poisoned"))?;
     let mut bundled = Bundled::default();
+    let mut modules = BTreeSet::new();
     for asset in &output.assets {
         let Output::Chunk(chunk) = asset else {
             continue;
@@ -431,7 +453,16 @@ fn build(
                 });
             }
         }
+        modules.extend(
+            chunk
+                .modules
+                .keys
+                .iter()
+                .filter(|id| !written.contains(id.as_str()))
+                .map(|id| id.as_str().to_string()),
+        );
     }
+    bundled.modules.push(modules);
     Ok(bundled)
 }
 
@@ -1137,13 +1168,8 @@ fn skip_regex(bytes: &[u8], i: usize) -> usize {
 
 /// Record a specifier, refusing one whose name cannot be read off its text.
 fn take(specifier: &str, required: bool, out: &mut BTreeMap<String, Uses>) -> Option<()> {
-    // Bare specifiers only. A relative or absolute path is the package's own file
-    // and travels with it, and a `node:`/`data:`/`file:` URL — plus, on the same
-    // test, a Windows drive letter — names nothing in `node_modules`.
-    if !specifier.is_empty()
-        && !specifier.starts_with(['.', '/', '\\', '#'])
-        && !specifier.contains(':')
-    {
+    // Bare specifiers only. A path is the package's own file and travels with it.
+    if is_bare(specifier) {
         // Escapes are not decoded here, so the text of one is not the name
         // Node resolves.
         if specifier.contains('\\') {
@@ -1352,7 +1378,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        let bundled = bundle(&plan, None, Shape::default()).expect("bundle the closure");
+        let bundled = bundle(&plan, &[], Shape::default()).expect("bundle the closure");
         let chunks: String = bundled
             .files
             .iter()
@@ -1397,7 +1423,7 @@ mod tests {
                 }],
                 ..Default::default()
             };
-            bundle(&plan, None, Shape::default()).unwrap_or_else(|e| panic!("esm {esm}: {e}"));
+            bundle(&plan, &[], Shape::default()).unwrap_or_else(|e| panic!("esm {esm}: {e}"));
         }
     }
 
@@ -1416,7 +1442,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        let Err(error) = bundle(&plan, None, Shape::default()) else {
+        let Err(error) = bundle(&plan, &[], Shape::default()) else {
             panic!("a dependency that does not parse was bundled");
         };
         let error = error.to_string();

@@ -35,11 +35,14 @@
 //! tree-shaking; under-firing ships a binary that fails at runtime, so each rule is
 //! kept narrow enough to name what it saw.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 use std::path::Path;
 
+use nub_phantom_core::builtins::{is_builtin, is_host_provided};
 use serde_json::Value;
+
+use super::closure::{is_bare, package_of};
 
 /// Packages whose whole purpose is locating a native addon at runtime. Depending
 /// on one is a declaration that this package's real entry point is a `.node` file
@@ -185,6 +188,16 @@ pub enum Reason {
     /// could not reach. Found from the whole graph rather than from this package, so
     /// [`classify`] never returns it — see `NativeAddons::out_of_reach`.
     OwnInstall(String),
+    /// Bundled code uses it and so does a package that ships as files, or two such
+    /// packages do, and its files are the one copy all of them can load. Found from the
+    /// finished chunks — see `NativeAddons::loaded_twice`.
+    Shared,
+    /// Loads a file of its own by a path the bundler can't follow. Found in the modules
+    /// that shipped — see [`super::own_files`].
+    OwnFile { code: String, file: String },
+    /// An optional peer of this bundled package, which loads it by a name it is given.
+    /// Found from the finished chunks — see `NativeAddons::picked_by_name`.
+    PickedByName(String),
     /// Named by the user, not by any rule.
     ///
     /// No detector reaches every package — a pure-JS package handing a worker a
@@ -211,6 +224,16 @@ impl Reason {
             ),
             Reason::OwnInstall(dep) => {
                 format!("it needs its own copy of `{dep}`, which bundled code cannot reach")
+            }
+            Reason::Shared => {
+                "a package that is unbundled uses it too, and both must load the same copy"
+                    .to_string()
+            }
+            Reason::OwnFile { code, file } => {
+                format!("`{code}` looks for `{file}` in its own package when it runs")
+            }
+            Reason::PickedByName(package) => {
+                format!("`{package}` picks it by name when it runs")
             }
             Reason::Forced => "you asked for it with --unbundled".to_string(),
         }
@@ -461,6 +484,13 @@ pub fn subpath_reads_an_asset(root: &Path, subpath: &str) -> bool {
     asset_read(root, &entries, &subpath).is_some()
 }
 
+/// A file `root` ships that is not code, for code that builds a path to read.
+pub fn first_asset(root: &Path) -> Option<String> {
+    let mut asset = None;
+    collect(root, root, 0, &mut 0, &mut Vec::new(), &mut asset)?;
+    asset
+}
+
 /// The first file behind `entries` that builds a path, in a package with an asset for it
 /// to read. `fallback` is what an import gets when none of them names a file.
 fn asset_read(root: &Path, entries: &[&str], fallback: &str) -> Option<Reason> {
@@ -627,6 +657,74 @@ pub fn loadable_code(root: &Path) -> Option<Vec<String>> {
     Some(code)
 }
 
+/// The packages that an `import`, a `require` or a `require.resolve` names in the code
+/// that an import of the package at `root`, or of one of its `subpaths`, loads.
+///
+/// Of those only the ones `wanted` says yes to, which is asked before a file is parsed
+/// because most name nothing new.
+pub fn named_packages(
+    root: &Path,
+    manifest: &Value,
+    subpaths: &BTreeSet<String>,
+    wanted: impl Fn(&str) -> bool,
+) -> BTreeSet<String> {
+    let Some(code) = loadable_code(root) else {
+        return BTreeSet::new();
+    };
+    let mut files: BTreeSet<String> = reached(root, &published(manifest), ".", &code)
+        .unwrap_or(code)
+        .into_iter()
+        .collect();
+    for subpath in subpaths {
+        files.extend(code_behind(root, subpath).unwrap_or_default());
+    }
+    let mut asked: BTreeMap<String, bool> = BTreeMap::new();
+    let mut named = BTreeSet::new();
+    for file in files {
+        let Some(text) = read_code(root, &file) else {
+            continue;
+        };
+        let new: BTreeSet<&str> = loaded_packages(&text)
+            .filter(|name| {
+                !named.contains(*name)
+                    && *asked
+                        .entry(name.to_string())
+                        .or_insert_with(|| wanted(name))
+            })
+            .collect();
+        if !new.is_empty() {
+            named.extend(
+                nub_phantom_core::extract::extract(&file, &text)
+                    .iter()
+                    .map(|found| package_of(&found.spec))
+                    .filter(|name| new.contains(name))
+                    .map(str::to_string),
+            );
+        }
+    }
+    named
+}
+
+/// The package named by each quoted string that follows `require(`, `resolve(`, `import(`,
+/// `import` or `from`.
+fn loaded_packages(text: &str) -> impl Iterator<Item = &str> {
+    text.match_indices(['"', '\'', '`'])
+        .filter_map(|(at, quote)| {
+            let before = text[..at].trim_end();
+            let (before, words) = match before.strip_suffix('(') {
+                Some(before) => (before.trim_end(), &["require", "resolve", "import"][..]),
+                None => (before, &["import", "from"][..]),
+            };
+            if !words.iter().any(|word| before.ends_with(word)) {
+                return None;
+            }
+            let rest = &text[at + 1..];
+            let specifier = &rest[..rest.find(quote)?];
+            (is_bare(specifier) && !is_builtin(specifier) && !is_host_provided(specifier))
+                .then(|| package_of(specifier))
+        })
+}
+
 /// The code an import of `subpath` loads that [`loadable_code`] leaves out: the file
 /// itself, which can have no extension, and its neighbours in a directory a dependent
 /// does not usually enter, such as `bin/`. An empty `subpath` is the package's own entry.
@@ -750,7 +848,7 @@ fn extension(name: &str) -> Option<&str> {
     name.rsplit_once('.').map(|(_, ext)| ext)
 }
 
-fn is_code(name: &str) -> bool {
+pub fn is_code(name: &str) -> bool {
     extension(name).is_some_and(|ext| CODE_EXTENSIONS.iter().any(|c| ext.eq_ignore_ascii_case(c)))
 }
 
@@ -775,7 +873,7 @@ fn is_asset(name: &str) -> bool {
 /// Two forms, both measured against the corpus: the base expression sits inside a
 /// path builder's argument list, or it is concatenated with a leading separator
 /// (`__dirname + "/data"`, `` `${__dirname}/data` ``).
-fn builds_a_path(text: &str) -> bool {
+pub fn builds_a_path(text: &str) -> bool {
     let bytes = text.as_bytes();
     for base in BASES {
         let mut from = 0;
@@ -1341,6 +1439,39 @@ mod tests {
                 "{label}: {body}"
             );
         }
+    }
+
+    /// What only looks like a load, or stands in a file an import never reaches, names
+    /// nothing. `electron` is the program that would run the code, not a package it loads.
+    #[test]
+    fn a_package_counts_as_named_by_the_code_an_import_loads() {
+        let root = tree(
+            "named",
+            &[
+                (
+                    "index.js",
+                    "// require('comment')\n\
+                     require('plain/deep'); const at = require.resolve('@scope/resolved');\n\
+                     try { require('./lib/optional') } catch {}\n\
+                     (function (require) { require('parameter') })(load);\n\
+                     require('fs'); require('electron'); load('string');\n",
+                ),
+                (
+                    "lib/optional.js",
+                    "module.exports = import('.generated/client/default');\n",
+                ),
+                ("scripts/build.js", "require('build-tool');\n"),
+            ],
+        );
+        let manifest = json!({ "main": "index.js" });
+        let named = |wanted: &dyn Fn(&str) -> bool| {
+            Vec::from_iter(named_packages(&root, &manifest, &BTreeSet::new(), wanted))
+        };
+        assert_eq!(
+            named(&|_| true),
+            [".generated/client", "@scope/resolved", "plain"]
+        );
+        assert_eq!(named(&|name| name == "plain"), ["plain"]);
     }
 
     /// Paperwork is not payload.

@@ -66,6 +66,10 @@ A stub answers an importer with what Node would give it. An ES module that impor
 
 Where two closures share a helper, it moves into a shared chunk at the payload root, and there the file **extension is the only thing that says how to read it**. It must therefore be `.cjs` or `.mjs`, never `.js`: `.js` is the one extension that does not decide, so Node resolves it against the nearest `package.json` — and the payload has none, so the answer comes from whatever directory happens to sit above the extraction cache. Point the cache inside a `"type": "module"` project and every shared chunk is read as ESM, so the first `require` in it throws and the binary dies after a build that reported success.
 
+A file is loaded from one place. Node loads each file once, and programs rely on it: an error class has to be the same class where it is thrown and where it is caught, and a setting made in one package has to be there when another reads it. The bundle, each closure's chunks and the shipped files are separate places, each with its own copy of whatever it holds. So once everything is bundled, Nub looks for [[crates/nub-cli/src/compile/native.rs#NativeAddons#loaded_twice|an installed package that would load from two of them]], and ships that package as files for everyone. In a Nest application whose `@nestjs/core` ships unbundled, `@nestjs/common` does too, and an exception the application throws is one the framework knows.
+
+The question is asked of the modules that shipped, not of the manifests, because two packages can use different files of a third. A package with one file for `import` and another for `require` still has two copies when it is loaded both ways, as it does under Node.
+
 An application using express, helmet, morgan, winston, axios, lodash, uuid, ws, jsonwebtoken and bcryptjs installs 122 packages and compiles to **six files, with nothing ejected** — about 330 KB more than a program that only parses a schema. Dependency count is not what a compiled artifact pays for.
 
 Nothing is relocated, flattened, or rewritten for a package that stays. That is the point. A package left in place keeps everything its author relied on:
@@ -75,6 +79,15 @@ Nothing is relocated, flattened, or rewritten for a package that stays. That is 
 - An addon it locates by building a path at run time is at the end of that path.
 
 Node's ordinary resolution does the rest.
+
+### What travels with a package that ships as files
+
+Its code looks for other packages when it runs, by the names it holds, so whatever it can load has to be in the binary too. [[crates/nub-cli/src/compile/native.rs#NativeAddons#walk_closure|The walk]] takes a package along when it is installed and one of these names it:
+
+- The manifest, in `dependencies`, `optionalDependencies`, `peerDependencies` or `peerDependenciesMeta`. knex and sequelize list their database drivers only in the last one.
+- The code an import can reach, in an `import`, a `require` or a `require.resolve` with a literal name. `@prisma/client` loads the client it generated into `node_modules/.prisma/client` that way, and no manifest mentions it.
+
+A bundled package needs neither, because the bundler follows its imports. The exception is one that is told which package to load: sequelize calls `require(moduleName)` with the driver of the chosen database. When its own code holds the name of an optional peer that is installed and nowhere in the binary, [[crates/nub-cli/src/compile/native.rs#NativeAddons#picked_by_name|the peer ships as files]]. The list alone doesn't count: typeorm lists `ts-node`, which a project installs for its build, and never loads it. Ordinary dependencies are not counted there: one that no code names is mostly one the package stopped using, and Express, which also has such a `require`, would lose its single-file executable over it.
 
 ### Two install shapes, one of which cannot be copied verbatim
 
@@ -86,7 +99,7 @@ A payload cannot reproduce that. It carries files, not symlinks — the launcher
 
 So a dependency is placed where its dependent can actually reach it. A flat install already satisfies that and its packages keep the exact paths they occupy on disk. Under an isolated install a dependency nests directly under the package that declared it, which resolves from wherever that package lands.
 
-Something two packages both depend on is placed once, not under each of them. That needs the walk to go breadth-first — a shallower placement is on more dependents' lookup paths, so putting it down first is what lets the deeper one be dropped — and it needs packages identified by their real directory, since a store reaches one package through several symlinks. For sharp this is 18 MB of libvips that no longer lands on disk twice.
+Something two packages both depend on is placed once, not under each of them. That needs the walk to go breadth-first — a shallower placement is on more dependents' lookup paths, so putting it down first is what lets the deeper one be dropped — and it needs packages identified by their real directory, since a store reaches one package through several symlinks. For sharp this is 18 MB of libvips that no longer lands on disk twice. Two dependents deep in separate branches share no such path below the top, so a package the program has a single install of goes to the top `node_modules` when nesting would copy it.
 
 The distinction is easy to miss because a flat tree hides it: npm hoists transitive dependencies to the top level, which is exactly where a lookup through the symlink would search. A resolver reading the wrong path therefore works on every npm-installed fixture and ships a package with none of its dependencies from an isolated one — a binary that builds clean and fails at run time with `Cannot find module`.
 
@@ -142,32 +155,28 @@ The list matches exact names. A prefix or substring match would quietly unbundle
 
 ### Files a package reads beside its own source
 
-A package that ships a data file next to its source — a lookup table, a WebAssembly module, a font — declares nothing unusual, so it is bundled. Whether that works depends on how it names the file, not on what the file is:
+A package can look for a file it ships: a lookup table, a stylesheet it serves, the script of a worker it starts. It declares none of that. Whether it can be bundled depends on how it names the file, not on what the file is:
 
 | in the package's source | outcome |
 | --- | --- |
 | `new URL('./table.txt', import.meta.url)` | the file is emitted into the payload and the reference rewritten |
-| `path.join(__dirname, 'table.txt')` | bundled, and `__dirname` is now the payload root — the read fails |
+| `path.join(__dirname, 'table.txt')`, and there is a `table.txt` | the package ships as files |
+| `path.join(__dirname, name)` | the package ships as files when it has a file that is not code |
 
-The first form is a static reference the bundler resolves; the second is a path computed at run time, the same thing that defeats detection for native addons. Verified with the identical text file in both forms, and a WebAssembly module through the first.
+The first form is a static reference the bundler resolves. The others are paths the package puts together when it runs, from where its module is. In a bundle that is the bundle's own folder, and the file isn't there. Shipped as files, the package keeps its installed layout and the path leads where its author expected.
 
-The failure is at run time, on a clean build:
+[[crates/nub-cli/src/compile/own_files.rs#looks|The second rule]] works the path out from the source, through `join`, `resolve`, `dirname`, `fileURLToPath`, `new URL` and the variables that hold a part of it. A file or folder has to be there, in the package and outside any `node_modules`, because a path that leads nowhere is mostly a file the package writes. When the source tells only the start of the path, as in `path.join(__dirname, 'locales', name)`, something has to be there that starts the same. What kind of file it is makes no difference. shelljs starts `exec-child.js` from such a path, and `swagger-ui-dist` tells the application which folder to serve. Two paths don't count:
 
-```
-Error: ENOENT: no such file or directory, open '.../compile-app/64119dd9/table.txt'
-```
+- One that is only the module's own folder, or a folder around it, unless the package lists what is in there. It is mostly there to be printed or compared.
+- The package's own `package.json`, read inside a `try`. That is a version number the package can do without.
 
-Bun has the same limitation and fails less usefully: its `__dirname` still points at the build machine's `node_modules`, so the artifact works where it was built and fails everywhere else.
-
-`--unbundled` is the remedy — the package ships in its installed layout with its files beside it, and `__dirname` points where its author expected.
-
-This form IS detected, and it is the one case where reading the package tree earns its cost. The rule convicts on two facts together: the package builds a path at run time, AND it ships a file that is not code. Either alone is ordinary — plenty of packages mention `__dirname` without reading anything, and every package ships a README — so neither is a signal by itself.
+[[crates/nub-cli/src/compile/unbundlable.rs#computed_asset_read|The third rule]] has no file to check, so it needs two facts together: the package builds a path at run time, AND it ships a file that is not code. Either alone is ordinary — plenty of packages mention `__dirname` without reading anything, and every package ships a README — so neither is a signal by itself.
 
 Only files an import of the package can load count as evidence. [[crates/nub-cli/src/compile/unbundlable.rs#reached|The reach]] starts at the manifest's entry points and follows every relative specifier the package writes, so a release script, an unpublished-source copy or an integration test under the package root convicts nobody. A computed specifier reaches everything it could name, and where the entry points cannot be read every file stays in.
 
 A package without `exports` has more ways in than its manifest names: a dependent can import any file it ships. When an unbundled package does that, [[crates/nub-cli/src/compile/unbundlable.rs#subpath_reads_an_asset|the reach starts again]] at the file it names, and a read behind it ships the whole closure as files.
 
-Requiring both to meet is what keeps it precise. Measured: `openai` (2710 files, 1210 of them not code) and `rxjs` (2277 / 1022) are bundled untouched, and a three-way control confirms the discrimination — a package that only mentions `__dirname` is left alone, a package that only ships a data file is left alone, and only the one doing both is ejected.
+Requiring both facts to meet is what keeps the third rule precise. Measured: `openai` (2710 files, 1210 of them not code) and `rxjs` (2277 / 1022) are bundled untouched, and a three-way control confirms the discrimination — a package that only mentions `__dirname` is left alone, a package that only ships a data file is left alone, and only the one doing both is ejected.
 
 It costs nothing when it is not needed. The manifest rules run first because they are free; the tree is read only for a package no declaration has already settled. The diagnostic names both halves, so a wrong verdict says what convinced it: ``index.js`` builds a path at run time and it ships ``table.dat``, which is not code.
 
@@ -181,7 +190,20 @@ The one false positive was `fontkit`, and closing it is what the scan's reachabi
 
 Three narrowings each removed a package that works fine, and all three are load-bearing. The base expression must be handed to something that BUILDS a path, or `ejs` ejects on the `__filename` token it concatenates into template source it is compiling. A dependency's own `bin/` and `scripts/` are skipped, or `ejs` and `mathjs` eject on a CLI reading its `usage.txt` — which an importing application never loads. And license and notice files are not payload, or one `ThirdPartyNotices.txt` ejects a package that reads nothing.
 
-What it still cannot see is the other half of the list: a package that names a module by a string it computes. `keyv` picking a backend from a connection string, `config` requiring a dependency it never declares, `thread-stream` starting a worker from a path it is handed — none reads a shipped file, so no amount of asset detection reaches them. Those stay curated.
+What it still cannot see is the other half of the list: a package that names another module by a string it computes. `keyv` picking a backend from a connection string, `config` requiring a dependency it never declares, `thread-stream` starting a worker from a path it is handed — none reads a shipped file, so no amount of asset detection reaches them. Those stay curated.
+
+### Modules a package loads by a name it builds
+
+`require("./rules/" + name)` looks beside the module that asks, where a bundle has nothing. A name whose folder is fixed is settled at build time: every file it can load is bundled, and the call becomes a lookup among them (see [[commands/compile-architecture]]).
+
+What is left ships the package as files. That is a name with too little fixed text to tell which files it means, such as `require("./" + name)`, and `require.resolve("./loader")`, which asks for a path rather than for the module. [[crates/nub-cli/src/compile/own_files.rs#looks|The rule]] needs both of these:
+
+- The name starts with `./` or `../`, in the call itself or in the variable the call uses.
+- It leads to something the package ships, outside any `node_modules`.
+
+A name that starts any other way says nothing about whose file it is. Express calls `require(mod)` with the extension of a view, to find an engine the application chose, and nearly every program that uses Express never gets there. The build stays silent about such a call, because a line about it would appear for programs that work.
+
+The question is asked of the modules that reached the output. A command-line tool that a package ships and the program never imports doesn't count.
 
 ### A dynamic import carrying import attributes
 

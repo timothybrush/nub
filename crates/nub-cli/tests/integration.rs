@@ -2143,6 +2143,8 @@ fn a_compiled_closure_loads_the_installs_its_packages_resolve() {
     };
     let uses_foo_transport = "const pino = require(\"pino\");\n\
          module.exports = () => pino({ transport: { target: \"foo\" } }, __filename);\n";
+    let one_object = "module.exports = {};\n";
+    let gives_shared = "module.exports = () => require(\"shared\");\n";
     let calls_foo = "module.exports = () => require(\"foo\")();\n";
     let calls_peer = "module.exports = () => require(\"peer\")();\n";
     let calls_mid = "module.exports = () => require(\"mid\")();\n";
@@ -2749,6 +2751,92 @@ fn a_compiled_closure_loads_the_installs_its_packages_resolve() {
             &[],
             Ok("pino-pretty 2.0.0 a 9.0.0 pino-pretty 1.0.0"),
         ),
+        // One instance per file, as in Node: the object `shared` exports is the same one
+        // wherever it is loaded from.
+        (
+            "a package the program and an unbundled one both use, hoisted",
+            [
+                pkg("node_modules/r", "1.0.0", &["shared"], gives_shared),
+                pkg("node_modules/shared", "1.0.0", &[], one_object),
+            ]
+            .concat(),
+            vec![],
+            "import r from \"r\";\nimport shared from \"shared\";\nconsole.log(r() === shared);\n",
+            &["--unbundled", "r"],
+            Ok("true"),
+        ),
+        (
+            "a package the program and two unbundled ones use, isolated",
+            [
+                pkg(&store("1.0.0", "r"), "1.0.0", &["shared"], gives_shared),
+                pkg(&store("1.0.0", "s"), "1.0.0", &["shared"], gives_shared),
+                pkg(&store("1.0.0", "shared"), "1.0.0", &[], one_object),
+            ]
+            .concat(),
+            [
+                ("node_modules/r", ".store/r@1.0.0/node_modules/r"),
+                ("node_modules/s", ".store/s@1.0.0/node_modules/s"),
+                (
+                    "node_modules/shared",
+                    ".store/shared@1.0.0/node_modules/shared",
+                ),
+                (
+                    "node_modules/.store/r@1.0.0/node_modules/shared",
+                    "../../shared@1.0.0/node_modules/shared",
+                ),
+                (
+                    "node_modules/.store/s@1.0.0/node_modules/shared",
+                    "../../shared@1.0.0/node_modules/shared",
+                ),
+            ]
+            .map(|(at, to)| (at.to_string(), to.to_string()))
+            .to_vec(),
+            "import r from \"r\";\nimport s from \"s\";\nimport shared from \"shared\";\n\
+             console.log(r() === shared, s() === shared);\n",
+            &["--unbundled", "r", "--unbundled", "s"],
+            Ok("true true"),
+        ),
+        (
+            "a package two unbundled ones use, by require and by import",
+            [
+                pkg("node_modules/r", "1.0.0", &["shared"], gives_shared),
+                vec![
+                    (
+                        "node_modules/m/package.json".to_string(),
+                        r#"{"name":"m","type":"module","main":"index.js","dependencies":{"shared":"*"}}"#
+                            .to_string(),
+                    ),
+                    (
+                        "node_modules/m/index.js".to_string(),
+                        "import shared from \"shared\";\nexport default () => shared;\n".to_string(),
+                    ),
+                ],
+                pkg("node_modules/shared", "1.0.0", &[], one_object),
+            ]
+            .concat(),
+            vec![],
+            "import r from \"r\";\nimport m from \"m\";\nconsole.log(r() === m());\n",
+            &["--unbundled", "r", "--unbundled", "m"],
+            Ok("true"),
+        ),
+        // Unbundled by a rule, which goes by the package's name alone: the subpath is
+        // bundled at first, and brings the package's main file with it.
+        (
+            "a subpath of a package that a rule unbundles",
+            [
+                pkg("node_modules/pino-pretty", "1.0.0", &[], one_object),
+                vec![(
+                    "node_modules/pino-pretty/sub.js".to_string(),
+                    "module.exports = () => require(\"./index.js\");\n".to_string(),
+                )],
+            ]
+            .concat(),
+            vec![],
+            "import whole from \"pino-pretty\";\nimport sub from \"pino-pretty/sub.js\";\n\
+             console.log(sub() === whole);\n",
+            &[],
+            Ok("true"),
+        ),
         // The author said to keep it bundled, so nothing can serve both.
         (
             "a package kept bundled by --bundled",
@@ -2887,7 +2975,7 @@ fn assert_compiled_prints_what_node_prints(
     entry: &str,
     flags: &[&str],
     expected: &str,
-) {
+) -> String {
     let runtime = compile_test_runtime();
     let work = unique_test_cache();
     for (path, text) in files {
@@ -2923,7 +3011,7 @@ fn assert_compiled_prints_what_node_prints(
         "{case}: compile failed: {}",
         String::from_utf8_lossy(&compiled.stderr)
     );
-    std::fs::remove_dir_all(work.join("node_modules")).unwrap();
+    let _ = std::fs::remove_dir_all(work.join("node_modules"));
     let mut run = scratch::command(&artifact);
     run.current_dir(&work)
         .env("XDG_CACHE_HOME", work.join("run-cache"));
@@ -2935,6 +3023,7 @@ fn assert_compiled_prints_what_node_prints(
         String::from_utf8_lossy(&ran.stderr)
     );
     let _ = std::fs::remove_dir_all(&work);
+    String::from_utf8_lossy(&compiled.stderr).into_owned()
 }
 
 /// `both` exports a function from `main` and an object holding it from `module`, so the
@@ -3007,6 +3096,242 @@ fn a_compiled_program_loads_the_file_main_names() {
             flags,
             "function <a> function main <b>",
         );
+    }
+}
+
+/// `langs` looks its files up by a name it builds, so the bundler can't follow it and the
+/// package has to ship as files. `views` builds a name that says nothing about whose file it
+/// is, and stays in the bundle.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_package_loads_its_own_files_by_a_name_it_builds() {
+    let langs = "exports.load = (name) => {\n  const file = './lang-' + name;\n  \
+         delete require.cache[require.resolve(file)];\n  return require(file);\n};\n";
+    let files = [
+        (
+            "node_modules/langs/package.json",
+            r#"{"name":"langs","version":"1.0.0","main":"index.js"}"#,
+        ),
+        ("node_modules/langs/index.js", langs),
+        (
+            "node_modules/langs/lang-en.js",
+            "module.exports = 'hello';\n",
+        ),
+        (
+            "node_modules/views/package.json",
+            r#"{"name":"views","version":"1.0.0","main":"index.js"}"#,
+        ),
+        (
+            "node_modules/views/index.js",
+            "module.exports = (engine) => engine ? require(engine) : 'no engine';\n",
+        ),
+        (
+            "node_modules/host/package.json",
+            r#"{"name":"host","version":"1.0.0","main":"index.js","dependencies":{"langs":"*"}}"#,
+        ),
+        (
+            "node_modules/host/index.js",
+            "module.exports = () => require('langs').load('en');\n",
+        ),
+        (
+            "bundled.mjs",
+            "import langs from 'langs';\nimport views from 'views';\n\
+             console.log(langs.load('en'), views());\n",
+        ),
+        (
+            "closure.mjs",
+            "import host from 'host';\nconsole.log(host());\n",
+        ),
+    ];
+    for (entry, flags, expected) in [
+        ("bundled.mjs", &[][..], "hello no engine"),
+        ("closure.mjs", &["--unbundled", "host"], "hello"),
+    ] {
+        assert_compiled_prints_what_node_prints(entry, &files, entry, flags, expected);
+    }
+}
+
+/// One file that can't be bundled, among those a `require` could load, keeps all of them out.
+/// In a package that ships as files instead, and the program's own table is not lost over it.
+/// In the program itself the build says so, and `--include` puts them where the call looks.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_program_is_told_which_files_its_require_will_not_find() {
+    let files = [
+        (
+            "node_modules/dep/package.json",
+            r#"{"name":"dep","version":"1.0.0"}"#,
+        ),
+        (
+            "node_modules/dep/index.js",
+            "module.exports = (name) => require('./parts/' + name);\n",
+        ),
+        ("node_modules/dep/parts/a.js", "module.exports = 'part';\n"),
+        ("node_modules/dep/parts/bad.js", "module.exports = ;\n"),
+        (
+            "src/routes.cjs",
+            "module.exports = (name) => require('./routes/' + name);\n",
+        ),
+        ("src/routes/home.js", "module.exports = 'home';\n"),
+        (
+            "src/core/load.cjs",
+            "\nmodule.exports = (name) => require('../plugins/' + name);\n",
+        ),
+        ("src/plugins/ok.js", "module.exports = 'ok';\n"),
+        (
+            "src/plugins/bad.js",
+            "module.exports = require('not-installed');\n",
+        ),
+        (
+            "src/beside.mjs",
+            "import dep from 'dep';\nimport route from './routes.cjs';\n\
+             console.log(dep('a'), route('home'));\n",
+        ),
+        (
+            "src/unasked.mjs",
+            "import load from './core/load.cjs';\nconsole.log(typeof load);\n",
+        ),
+        (
+            "src/asked.mjs",
+            "import load from './core/load.cjs';\nconsole.log(load('ok'));\n",
+        ),
+    ];
+    let warning = "src/core/load.cjs:2 ";
+    for (entry, flags, expected, warns) in [
+        ("src/beside.mjs", &[][..], "part home", false),
+        ("src/unasked.mjs", &[], "function", true),
+        ("src/asked.mjs", &["--include", "src/plugins"], "ok", false),
+    ] {
+        let said = assert_compiled_prints_what_node_prints(entry, &files, entry, flags, expected);
+        assert_eq!(said.contains(warning), warns, "{entry}: {said}");
+        assert_eq!(said.contains("not-installed"), warns, "{entry}: {said}");
+    }
+}
+
+/// `words` reads a file it ships, and which kind of file that is makes no difference.
+/// `site` tells where it is, for the program to serve its files from.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_package_finds_the_files_it_ships() {
+    let files = [
+        (
+            "node_modules/words/package.json",
+            r#"{"name":"words","version":"1.0.0","main":"index.js"}"#,
+        ),
+        (
+            "node_modules/words/index.js",
+            "const { readFileSync } = require('fs');\nconst { join } = require('path');\n\
+             module.exports = () => JSON.parse(readFileSync(join(__dirname, 'words.json')))[0];\n",
+        ),
+        ("node_modules/words/words.json", r#"["hello"]"#),
+        (
+            "node_modules/site/package.json",
+            r#"{"name":"site","version":"1.0.0","main":"index.js"}"#,
+        ),
+        ("node_modules/site/index.js", "module.exports = 'site';\n"),
+        (
+            "node_modules/site/location.js",
+            "module.exports = require('path').resolve(__dirname);\n",
+        ),
+        ("node_modules/site/style.css", "p {}\n"),
+        (
+            "node_modules/host/package.json",
+            r#"{"name":"host","version":"1.0.0","main":"index.js","dependencies":{"words":"*"}}"#,
+        ),
+        (
+            "node_modules/host/index.js",
+            "module.exports = () => require('words')();\n",
+        ),
+        (
+            "reads.mjs",
+            "import words from 'words';\nconsole.log(words());\n",
+        ),
+        (
+            "tells.mjs",
+            "import { readFileSync } from 'node:fs';\nimport site from 'site/location.js';\n\
+             console.log(readFileSync(`${site}/style.css`, 'utf8').trim());\n",
+        ),
+        (
+            "closure.mjs",
+            "import host from 'host';\nconsole.log(host());\n",
+        ),
+    ];
+    for (entry, flags, expected) in [
+        ("reads.mjs", &[][..], "hello"),
+        ("tells.mjs", &[], "p {}"),
+        ("closure.mjs", &["--unbundled", "host"], "hello"),
+    ] {
+        assert_compiled_prints_what_node_prints(entry, &files, entry, flags, expected);
+    }
+}
+
+/// `host` ships unbundled. It lists `driver` only as an optional peer, and doesn't list the
+/// client that was generated for it at all. `orm` is bundled, in the program or for `host`,
+/// and is told which driver to load, so nothing in the source leads to it.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_program_holds_what_its_packages_load_without_a_dependency_on_it() {
+    let files = [
+        (
+            "node_modules/host/package.json",
+            r#"{"name":"host","version":"1.0.0","main":"index.js","dependencies":{"orm":"*"},"peerDependenciesMeta":{"driver":{"optional":true}}}"#,
+        ),
+        (
+            "node_modules/host/index.js",
+            "exports.load = () => require('driver');\n\
+             exports.client = () => require('.host/client/default');\n\
+             exports.orm = () => require('orm')('default');\n",
+        ),
+        (
+            "node_modules/.host/client/package.json",
+            r#"{"name":".host/client","main":"default.js"}"#,
+        ),
+        (
+            "node_modules/.host/client/default.js",
+            "module.exports = 'generated';\n",
+        ),
+        (
+            "node_modules/orm/package.json",
+            r#"{"name":"orm","version":"1.0.0","main":"index.js","peerDependenciesMeta":{"driver":{"optional":true}}}"#,
+        ),
+        (
+            "node_modules/orm/index.js",
+            "const drivers = { default: 'driver' };\n\
+             module.exports = (name) => require(drivers[name]);\n",
+        ),
+        (
+            "node_modules/driver/package.json",
+            r#"{"name":"driver","version":"1.0.0","main":"index.js"}"#,
+        ),
+        (
+            "node_modules/driver/index.js",
+            "module.exports = 'driver';\n",
+        ),
+        (
+            "peer.mjs",
+            "import host from 'host';\nconsole.log(host.load());\n",
+        ),
+        (
+            "generated.mjs",
+            "import host from 'host';\nconsole.log(host.client());\n",
+        ),
+        (
+            "picked.mjs",
+            "import orm from 'orm';\nconsole.log(orm('default'));\n",
+        ),
+        (
+            "picked-for-host.mjs",
+            "import host from 'host';\nconsole.log(host.orm());\n",
+        ),
+    ];
+    let host = &["--unbundled", "host"][..];
+    for (entry, flags, expected) in [
+        ("peer.mjs", host, "driver"),
+        ("generated.mjs", host, "generated"),
+        ("picked.mjs", &[][..], "driver"),
+        ("picked-for-host.mjs", host, "driver"),
+    ] {
+        assert_compiled_prints_what_node_prints(entry, &files, entry, flags, expected);
     }
 }
 
