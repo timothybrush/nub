@@ -239,7 +239,7 @@ Neither is `--external`, which leaves a package out of the binary entirely, to b
 Building for another platform is bounded by one fact: **an installed dependency tree holds the build machine's binaries.**
 
 - A package shipping prebuilt addons for several platforms contributes the one matching the target; the rest are dropped from the artifact.
-- A package with no addon for the target fails the build, naming the platform found, the platform wanted, and the `supportedArchitectures` settings that install a foreign tree.
+- A package with no addon for the target fails the build, naming the platform found, the platform wanted, and the install that puts the target's package beside this machine's.
 
 Both halves matter. Rejecting every foreign addon fails ordinary packages, since a package carrying a Windows prebuild beside a macOS one is perfectly healthy. Skipping every foreign addon ships a package with nothing loadable and defers the failure to the user's machine.
 
@@ -247,11 +247,13 @@ The rule is about the whole dependency closure, not one package. Where `better-s
 
 A sidecar that rules the target out is dropped whole rather than merely stripped of its addon, because most of one is the shared library beside the addon. `os`, `cpu` and `libc` are the same fields npm and pnpm read to decide whether to install an optional dependency, so the package states the answer itself: `@img/sharp-darwin-arm64` declares `os: ["darwin"]`, and the musl build adds `libc: ["musl"]`. Absent fields mean it runs anywhere. For sharp this is the difference between 52 MB and 38 MB.
 
-Where pnpm or yarn is the incumbent, its `supportedArchitectures` setting installs a foreign dependency tree. Other projects can select the target for one install:
+Where pnpm or yarn is the incumbent, its `supportedArchitectures` setting installs a foreign dependency tree. Other projects can name the platforms for one install:
 
 ```bash
-nub install --os linux --cpu arm64 --libc musl
+nub install --os current,linux --cpu current,arm64 --libc current,musl
 ```
+
+`current` keeps this machine's own packages. An install removes the platforms it isn't told of, and the next build for this machine would then be the one that fails.
 
 If no prebuilt exists for the target, install on that platform, usually in a container.
 
@@ -428,7 +430,7 @@ Anyone who genuinely needs the answer already has it, and the correct form is an
 const standalone = process.env.__NUB_COMPILED_EXEC_PATH === process.execPath;
 ```
 
-Presence alone is wrong because the variable is inherited: a `child_process.fork` child sees the parent's value while its own `execPath` is the extracted Node, so it would claim to be a standalone executable. Comparing the two is `true` only in the binary's own process. The variable stays underscore-prefixed and undocumented on purpose — it is the launcher's private identity channel, carrying semantics beyond a boolean (an empty string means explicitly-not-compiled, and a `Worker` recovers it from cloned state instead), and publishing it would freeze all of that as a compatibility contract to serve a need nobody has yet reported.
+Presence alone is wrong because the variable is inherited: a `child_process.fork` child of a launcher artifact sees the parent's value while its own `execPath` is the extracted Node, so it would claim to be a standalone executable. Comparing the two is `true` only in a process that runs from the binary's own file. A child of a single executable is one, whatever script it runs. The variable stays underscore-prefixed and undocumented on purpose — it is the launcher's private identity channel, carrying semantics beyond a boolean (an empty string means explicitly-not-compiled, and a `Worker` recovers it from cloned state instead), and publishing it would freeze all of that as a compatibility contract to serve a need nobody has yet reported.
 
 ### Strict compilation
 
@@ -459,20 +461,26 @@ That overhead is close to fixed, so hello-world is the worst case for it. The 12
 
 ### Build time
 
-Compressing the embedded Node dominates a build — around twenty seconds for a ~113 MB Node. The input does not change for a given Node version and target, so the first build pays it and later ones do not.
+Compressing the embedded Node dominates a build. It is done in parts, side by side, and takes about eight seconds for a ~113 MB Node on eight CPUs. Only the first build for a Node version and target pays it.
 
 The compressed bytes are cached under the hash already computed for them, and a cached build produces a byte-identical artifact.
 
 Lowering the compression level is the obvious alternative and is not taken. It would compress several times faster for about a tenth more artifact, and decompression is level-independent so it would cost nothing at run time — but artifact size is what this design is best at, and caching wins the build time without spending any of it.
 
+No cache helps with the program's own files, which change from build to build. They get zstd 18, or Brotli 9 when a `--smol` program runs from memory. zstd 19 takes up to a third longer and makes an executable at most 0.6% smaller. zstd 17 makes a `--smol` one with large addons or data files 2% to 14% larger. Brotli 11 makes one at most 1.5% smaller and takes 15 times as long, which for a program with a few large packages was most of the build.
+
+Preparing the Node costs over a second more: it is hashed, stripped, and started to see that it still works. The result is the same each time, so [[crates/nub-cli/src/compile/kept_node.rs#dir|a build keeps it for the next one]], under a name that covers the version, the target, the kept languages, the installed Node, the strip tool, and the version of Nub. A build checks its hash before using it, and prepares the Node again if it doesn't match.
+
+A package that has to ship as files is sometimes found only once the bundler knows which modules the program uses, and then the bundle is made again without it. [[crates/nub-cli/src/compile/native.rs#Early|That question is asked]] before the bundler minifies its output, so the first bundle is never finished. When the answer is that nothing has to leave, the packages beside the bundle are placed while the bundler minifies it.
+
 ### The first run is the expensive one
 
-Those figures are warm — the cache is already populated. The first run of an **embed** artifact also decompresses its Node, writes it to disk, and then executes that freshly written file for the first time.
+Those figures are warm — the cache is already populated. The first run of an **embed** artifact also decompresses its Node and then executes that freshly written file for the first time.
 
-On Linux the whole first run costs a few hundred milliseconds; on macOS it is closer to a second, because the system validates a newly written executable before running it. `--smol` carries no Node, so its first run is close to its warm one.
+On Linux the whole first run costs between one and three hundred milliseconds, depending on the number of CPUs; on macOS it is closer to a second, because the system validates a newly written executable before running it. `--smol` carries no Node, so its first run is close to its warm one.
 
 That matters wherever the cache is not reused. A developer pays it once; continuous integration, containers and short-lived serverless instances start from an empty cache every time and pay it on every run. `--smol` is the shape for those, provided a compatible Node is present or can be provisioned.
 
-Decompressing and writing the Node accounts for about 150 ms of it. The rest is the first execution of that file, which is paid by whichever code runs it first — so moving work around inside the launcher does not reduce it.
+Decompressing the Node takes between 60 and 200 ms of it, because [[compile-architecture#Runtime path#Unpacking Node|up to four CPUs share the work]]. No start [[compile-architecture#Runtime path#Files that never reached the disk|waits for the disk]]. The rest is the first execution of that file, which is paid by whichever code runs it first — so moving work around inside the launcher does not reduce it.
 
 V8 startup snapshots do not help. An empty snapshot measured slower than no snapshot, because Node already applies its own built-in snapshot and the extra blob is another large file to read.

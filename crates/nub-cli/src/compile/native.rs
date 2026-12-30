@@ -42,16 +42,17 @@ use anyhow::{Result, bail};
 use nub_core::compile::{TargetArch, TargetOs, TargetPlatform};
 use rolldown::plugin::__inner::SharedPluginable;
 use rolldown::plugin::{
-    HookLoadArgs, HookLoadOutput, HookLoadReturn, HookResolveIdArgs, HookResolveIdOutput,
-    HookResolveIdReturn, HookTransformArgs, HookTransformOutput, HookTransformOutputMap,
-    HookTransformReturn, HookUsage, Plugin, PluginContext, SharedLoadPluginContext,
-    SharedTransformPluginContext,
+    HookLoadArgs, HookLoadOutput, HookLoadReturn, HookRenderChunkArgs, HookRenderChunkReturn,
+    HookResolveIdArgs, HookResolveIdOutput, HookResolveIdReturn, HookTransformArgs,
+    HookTransformOutput, HookTransformOutputMap, HookTransformReturn, HookUsage, Plugin,
+    PluginContext, SharedLoadPluginContext, SharedTransformPluginContext,
 };
 use rolldown_common::ModuleType;
 use rolldown_common::ResolvedExternal;
 use rolldown_common::side_effects::HookSideEffects;
 use rolldown_utils::url::clean_url;
 
+use super::bundle::canonicalize;
 use super::native_layout::{DroppedEdge, IslandFile, Seed};
 use super::own_files::OwnFiles;
 use super::unbundlable::Reason;
@@ -716,11 +717,10 @@ impl NativeAddons {
                 // ship nothing loadable.
                 anyhow::bail!(
                     "no native addon here can be loaded on {}: {}\n\
-                     \x20 Its platform packages are all for another C library. Install this \
-                     dependency\n\x20 for the target and compile again, or drop --platform to \
-                     build for this machine.",
+                     \x20 Its platform packages are all for another C library.\n{}",
                     self.target.triple(),
-                    addon.display()
+                    addon.display(),
+                    install_advice(&self.target)
                 );
             }
         }
@@ -755,6 +755,9 @@ impl NativeAddons {
         // buried under a sibling.
         let mut queue: VecDeque<(PathBuf, String, Option<String>)> =
             VecDeque::from([(root.to_path_buf(), seed_at.to_string(), None)]);
+        // Dependencies are found from a package's real path, so the install they are in has
+        // to be one too.
+        let anchor = canonicalize(anchor).unwrap_or_else(|_| anchor.to_path_buf());
         let mut seen: BTreeMap<String, PathBuf> = BTreeMap::new();
         // A different package reaching a placement already taken in this walk.
         let mut shadowed: Vec<(String, PathBuf, String)> = Vec::new();
@@ -780,7 +783,7 @@ impl NativeAddons {
             // Keyed on the REAL directory: an isolated store reaches one package
             // through several symlinks, so the paths differ while the package does
             // not, and keying on the link left every copy looking distinct.
-            let identity = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+            let identity = canonicalize(&dir).unwrap_or_else(|_| dir.clone());
             // Already placed where this dependent can reach it: nothing to copy.
             if let (Some(ats), Some(from)) = (placed.get(&identity), dependent.as_deref()) {
                 if ats.iter().any(|at| reachable_from(from, at)) {
@@ -903,9 +906,9 @@ impl NativeAddons {
                 let Some(next) = resolve_package_root(&identity.join("x"), name) else {
                     continue;
                 };
-                let real_rel = next.strip_prefix(anchor).ok().map(payload_path);
+                let real_rel = next.strip_prefix(&anchor).ok().map(payload_path);
                 let hoisted = self.hoisted.lock().is_ok_and(|hoisted| {
-                    std::fs::canonicalize(&next).is_ok_and(|real| hoisted.contains(&real))
+                    canonicalize(&next).is_ok_and(|real| hoisted.contains(&real))
                 });
                 let at = if hoisted {
                     format!("node_modules/{name}")
@@ -1014,7 +1017,7 @@ impl NativeAddons {
         // Placement -> (real directory, the path it was found at, who named it).
         let mut wanted: BTreeMap<String, (PathBuf, PathBuf, String)> = BTreeMap::new();
         let mut want = |at: String, root: PathBuf, caller: String| -> Result<()> {
-            let real = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+            let real = canonicalize(&root).unwrap_or_else(|_| root.clone());
             if let Some((other, _, first)) = wanted.get(&at) {
                 if !same_instance(other, &real) {
                     bail!(
@@ -1055,7 +1058,7 @@ impl NativeAddons {
             .map(|members| members.clone())
             .unwrap_or_default();
         for (rel, dir) in verbatim {
-            let real = std::fs::canonicalize(&dir).unwrap_or(dir);
+            let real = canonicalize(&dir).unwrap_or(dir);
             for file in super::unbundlable::loadable_code(&real).unwrap_or_default() {
                 let Ok(text) = std::fs::read_to_string(real.join(&file)) else {
                     continue;
@@ -1071,7 +1074,7 @@ impl NativeAddons {
                     let Some(root) = resolve_package_root(&real.join(&file), name) else {
                         continue;
                     };
-                    if std::fs::canonicalize(&root).is_ok_and(|target| target == real) {
+                    if canonicalize(&root).is_ok_and(|target| target == real) {
                         continue;
                     }
                     let real_rel = install_tree_root(&root)
@@ -1134,10 +1137,10 @@ impl NativeAddons {
         let mut shipped: BTreeSet<PathBuf> = selected
             .roots
             .keys()
-            .map(|root| std::fs::canonicalize(root).unwrap_or_else(|_| root.clone()))
+            .map(|root| canonicalize(root).unwrap_or_else(|_| root.clone()))
             .collect();
         for (root, summary) in self.unreached_forced_roots(entry) {
-            if !shipped.insert(std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone())) {
+            if !shipped.insert(canonicalize(&root).unwrap_or_else(|_| root.clone())) {
                 continue;
             }
             if let Ok(mut unbundled) = self.unbundled.lock() {
@@ -1161,25 +1164,15 @@ impl NativeAddons {
         Ok((payload, bundled))
     }
 
-    /// Plan only islands whose fixed-width seed token survived into emitted
-    /// JavaScript. Replacing it with the equal-length content digest does not
-    /// move generated lines or columns, so source-map geometry stays valid.
-    ///
-    /// `in_bundle` is every module those chunks hold.
-    pub fn plan_survivors(
+    /// Place every package that ships beside the bundle, or say which ones have to leave
+    /// the bundle first. `in_bundle` is every module the bundle holds.
+    fn place(
         &self,
-        chunks: &mut [super::bundle::BundledFile],
         in_bundle: &BTreeSet<&str>,
         entry: &Path,
         external: Option<&SharedPluginable>,
         shape: super::closure::Shape,
-    ) -> Result<Planned> {
-        let seeds = self
-            .seeds
-            .lock()
-            .map_err(|_| anyhow::anyhow!("the native-addon seed collector was poisoned"))?
-            .clone();
-        let mut summaries = BTreeSet::new();
+    ) -> Result<Placed> {
         let peers = self.picked_by_name(in_bundle.iter().copied());
         if let Ok(mut unbundled) = self.unbundled.lock() {
             let held: Vec<PathBuf> = unbundled.keys().map(|root| real_path(root)).collect();
@@ -1201,14 +1194,10 @@ impl NativeAddons {
                 .map(|seen| seen.clone())
                 .unwrap_or_default(),
         };
-        let look = self.look_beside(in_bundle.iter().copied());
-        if !look.is_empty() {
-            return Ok(Planned::Move(look));
-        }
         // Again from the top each time a bundled package turns out to need shipping as
         // files, since that moves whatever it depends on. Each round adds a package,
         // and a closure with none left to add has no chunks to get wrong.
-        let (mut payload, closure_files) = loop {
+        loop {
             let (payload, bundled) = self.plan_closures(&selected, entry, external, shape)?;
             let stranded = payload.stranded_by(&bundled.imports);
             let in_closures = || bundled.modules.iter().flatten().map(String::as_str);
@@ -1221,7 +1210,7 @@ impl NativeAddons {
                 .map(|(package, _)| (package.clone(), Reason::Shared))
                 .collect();
             if !shared.is_empty() {
-                return Ok(Planned::Move(shared));
+                return Ok(Placed::Move(shared));
             }
             let (Ok(mut known), Ok(mut hoisted)) = (self.stranded.lock(), self.hoisted.lock())
             else {
@@ -1245,10 +1234,29 @@ impl NativeAddons {
                     );
                 }
                 payload.reject_shadowed_imports()?;
-                break (payload, bundled.files);
+                return Ok(Placed::Ready(payload, bundled.files));
             }
-        };
+        }
+    }
 
+    /// Plan only islands whose fixed-width seed token survived into emitted
+    /// JavaScript. Replacing it with the equal-length content digest does not
+    /// move generated lines or columns, so source-map geometry stays valid.
+    pub fn plan_survivors(
+        &self,
+        chunks: &mut [super::bundle::BundledFile],
+        placed: Placed,
+    ) -> Result<Planned> {
+        let (mut payload, closure_files) = match placed {
+            Placed::Ready(payload, files) => (payload, files),
+            Placed::Move(packages) => return Ok(Planned::Move(packages)),
+        };
+        let seeds = self
+            .seeds
+            .lock()
+            .map_err(|_| anyhow::anyhow!("the native-addon seed collector was poisoned"))?
+            .clone();
+        let mut summaries = BTreeSet::new();
         let mut dropped = Vec::new();
         for seed in seeds.values() {
             let token = seed.token.as_bytes();
@@ -1330,7 +1338,7 @@ impl NativeAddons {
         let forced_bundled = super::bundle::flagged(&self.forced_bundled, specifier).is_some();
         if !self.moved.is_empty() && !forced_bundled && super::closure::is_code(specifier) {
             let moved = resolve_package_root(Path::new(importer), package).and_then(|root| {
-                let real = std::fs::canonicalize(&root).ok()?;
+                let real = canonicalize(&root).ok()?;
                 let reason = self.moved.get(&real)?;
                 Some((root, reason))
             });
@@ -1387,7 +1395,7 @@ impl NativeAddons {
             specifier[package.len()..].strip_prefix('/'),
             self.reached_subpaths.lock(),
         ) {
-            let real = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+            let real = canonicalize(&root).unwrap_or_else(|_| root.clone());
             reached.entry(real).or_default().insert(subpath.to_string());
         }
         if let Ok(mut roots) = self.unbundled.lock() {
@@ -1412,7 +1420,7 @@ impl NativeAddons {
     /// A package that is not an installed one, such as a workspace member shipping
     /// source, cannot move. It stays, and both installs then claim the one directory,
     /// which fails the build naming them.
-    pub fn out_of_reach(&self, entry: &Path) -> BTreeMap<PathBuf, Reason> {
+    fn out_of_reach(&self, entry: &Path) -> BTreeMap<PathBuf, Reason> {
         let edges = self
             .external_edges
             .lock()
@@ -1430,7 +1438,7 @@ impl NativeAddons {
             let Some(owner) = owning_package(Path::new(importer)) else {
                 continue;
             };
-            let Ok(real) = std::fs::canonicalize(&owner) else {
+            let Ok(real) = canonicalize(&owner) else {
                 continue;
             };
             if real
@@ -1486,7 +1494,7 @@ impl NativeAddons {
             };
             let Some(real) = installed
                 .entry(root)
-                .or_insert_with_key(|root| std::fs::canonicalize(root).ok())
+                .or_insert_with_key(|root| canonicalize(root).ok())
             else {
                 continue;
             };
@@ -1596,9 +1604,11 @@ impl NativeAddons {
         if super::bundle::flagged(&self.forced_bundled, name).is_some() {
             return false;
         }
-        if self.stranded.lock().is_ok_and(|stranded| {
-            std::fs::canonicalize(dir).is_ok_and(|real| stranded.contains(&real))
-        }) {
+        if self
+            .stranded
+            .lock()
+            .is_ok_and(|stranded| canonicalize(dir).is_ok_and(|real| stranded.contains(&real)))
+        {
             return true;
         }
         // Node reads no `exports` for a name that starts with a dot, so no stub can stand
@@ -1646,6 +1656,107 @@ impl NativeAddons {
 
     fn claims(&self, id: &str) -> bool {
         !self.user_mapped && Path::new(id).extension().is_some_and(|e| e == "node")
+    }
+}
+
+/// The packages that ship beside a bundle.
+pub enum Placed {
+    Ready(Payload, Vec<IslandFile>),
+    /// As [`Planned::Move`].
+    Move(BTreeMap<PathBuf, Reason>),
+}
+
+/// Asks what the packages in a bundle need as soon as its modules are known. The bundler
+/// has only half of its work done then, since it minifies last. So a bundle that has to be
+/// made again without some package stops there, and the packages beside one that goes on are
+/// placed in the meantime.
+pub struct Early {
+    addons: Arc<NativeAddons>,
+    entry: PathBuf,
+    external: Option<SharedPluginable>,
+    shape: super::closure::Shape,
+    found: Mutex<Option<Found>>,
+}
+
+pub enum Found {
+    /// The bundler was stopped: these have to leave the bundle.
+    Move(BTreeMap<PathBuf, Reason>),
+    Placing(std::thread::JoinHandle<Result<Placed>>),
+}
+
+impl std::fmt::Debug for Early {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Early")
+    }
+}
+
+impl Early {
+    pub fn new(
+        addons: Arc<NativeAddons>,
+        entry: &Path,
+        external: Option<SharedPluginable>,
+        shape: super::closure::Shape,
+    ) -> Self {
+        Self {
+            addons,
+            entry: entry.to_path_buf(),
+            external,
+            shape,
+            found: Mutex::default(),
+        }
+    }
+
+    /// What was found, once the bundler is done.
+    pub fn take(&self) -> Option<Found> {
+        self.found.lock().ok()?.take()
+    }
+
+    fn ask(&self, modules: BTreeSet<String>) -> Result<Found> {
+        let mut leave = self.addons.look_beside(modules.iter().map(String::as_str));
+        leave.extend(self.addons.out_of_reach(&self.entry));
+        if !leave.is_empty() {
+            return Ok(Found::Move(leave));
+        }
+        let addons = Arc::clone(&self.addons);
+        let entry = self.entry.clone();
+        let external = self.external.clone();
+        let shape = self.shape;
+        // The bundler runs on this thread too, so it gets as much stack as a main thread.
+        let thread = std::thread::Builder::new().stack_size(8 << 20);
+        let placing = thread.spawn(move || {
+            let modules = modules.iter().map(String::as_str).collect();
+            addons.place(&modules, &entry, external.as_ref(), shape)
+        })?;
+        Ok(Found::Placing(placing))
+    }
+}
+
+impl Plugin for Early {
+    fn name(&self) -> Cow<'static, str> {
+        Cow::Borrowed("nub:early")
+    }
+
+    fn register_hook_usage(&self) -> HookUsage {
+        HookUsage::RenderChunk
+    }
+
+    async fn render_chunk(
+        &self,
+        _ctx: &PluginContext,
+        args: &HookRenderChunkArgs<'_>,
+    ) -> HookRenderChunkReturn {
+        let Ok(mut found) = self.found.lock() else {
+            return Ok(None);
+        };
+        // Called for each chunk, with every chunk.
+        if found.is_none() {
+            let modules = args.chunks.values().flat_map(|chunk| &chunk.modules.keys);
+            *found = Some(self.ask(modules.map(ToString::to_string).collect())?);
+        }
+        if let Some(Found::Move(_)) = &*found {
+            bail!("the bundle is made again");
+        }
+        Ok(None)
     }
 }
 
@@ -1743,7 +1854,7 @@ struct Selected {
 
 /// `path` with its links resolved, or as it is when it can't be read.
 fn real_path(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 fn read_package_json(package: &Path) -> Option<serde_json::Value> {
@@ -1826,7 +1937,7 @@ struct Holder {
 /// without such a pair reads none.
 fn same_instance(a: &Path, b: &Path) -> bool {
     fn compare(a: &Path, b: &Path, seen: &mut BTreeSet<(PathBuf, PathBuf)>) -> bool {
-        let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.into());
+        let real = |path: &Path| canonicalize(path).unwrap_or_else(|_| path.into());
         let (a, b) = (real(a), real(b));
         // A pair already being compared is a dependency cycle, and answers true so
         // that the rest of the walk decides.
@@ -1881,7 +1992,7 @@ fn same_files(a: &Path, b: &Path) -> bool {
 /// closure stub of it. Never the other way round — a stub answers only the
 /// subpaths the scan saw, where the package's own files answer every one.
 #[derive(Default)]
-struct Payload {
+pub struct Payload {
     files: BTreeMap<String, (Vec<u8>, bool)>,
     holders: BTreeMap<String, Holder>,
     /// Each package a verbatim one names: where it lands, the name, and the install
@@ -2111,7 +2222,7 @@ fn plan_closure(
         // builtin, a devDependency named in a test file) is left alone, as is a package
         // outside the closure.
         let Some(wanted) = resolve_package_root(&from.real.join("x"), package)
-            .and_then(|root| std::fs::canonicalize(root).ok())
+            .and_then(|root| canonicalize(&root).ok())
         else {
             continue;
         };
@@ -2773,18 +2884,7 @@ enum Classification {
 /// the platform defines make resolution pick the TARGET's platform package
 /// whenever one is installed, so a mismatch means it genuinely is not there.
 fn check_target(bytes: &[u8], path: &Path, target: &TargetPlatform) -> Result<()> {
-    // Names only Nub's own `--os` / `--cpu` / `--libc` install flags, which work
-    // in every project. The persistent `supportedArchitectures` setting is not
-    // offered: the engine reads it only from an incumbent pnpm or yarn's config,
-    // so for a nub, npm or bun project it is advice that cannot be followed.
-    let advice = "\x20\x20A native addon is machine code for one platform, and a compiled binary \
-                  loads it\n\x20\x20from a real file at run time — there is no later step that \
-                  could translate it. The\n\x20\x20install has to put the target's own platform \
-                  package on disk before you compile.\n\
-                  \n\x20\x20Select it with nub install --os <os> --cpu <cpu> --libc <libc>, then \
-                  compile again.\n\x20\x20If no prebuilt exists for the target, install on the \
-                  target platform itself — a\n\x20\x20container is the usual way — or drop \
-                  --platform to build for this machine.";
+    let advice = install_advice(target);
     let found = match classify(bytes) {
         Some(Classification::Object(found)) => found,
         Some(Classification::UnsupportedMachine { os }) => bail!(
@@ -2817,6 +2917,34 @@ fn check_target(bytes: &[u8], path: &Path, target: &TargetPlatform) -> Result<()
         );
     }
     Ok(())
+}
+
+/// How to put the target's own platform package on disk. The install keeps this machine's
+/// too, since each one removes the platforms it isn't told of and the next build for this
+/// machine would need them.
+///
+/// The `supportedArchitectures` setting is not offered: the engine reads it only from a pnpm
+/// or yarn project's config.
+pub(super) fn install_advice(target: &TargetPlatform) -> String {
+    let install = if target.is_host() {
+        "nub install".to_string()
+    } else {
+        let triple = target.triple();
+        let mut parts = triple.split('-');
+        let (os, cpu) = (parts.next().unwrap(), parts.next().unwrap());
+        let libc = match target.os {
+            TargetOs::Linux => format!(" --libc current,{}", parts.next().unwrap_or("glibc")),
+            _ => String::new(),
+        };
+        format!("nub install --os current,{os} --cpu current,{cpu}{libc}")
+    };
+    format!(
+        "\x20\x20A native addon is machine code for one platform, so the target's own package has \
+         to be\n\x20\x20installed before you compile:\n\
+         \n\x20\x20\x20\x20{install}\n\
+         \n\x20\x20If none is published for the target, install on that platform, in a container for \
+         example."
+    )
 }
 
 fn os_name(os: TargetOs) -> &'static str {
@@ -3316,6 +3444,10 @@ mod tests {
             "must name what was targeted: {msg}"
         );
         assert!(msg.contains("x.node"), "must name the file: {msg}");
+        if TargetPlatform::host() != Some(target("linux-x64")) {
+            let install = "nub install --os current,linux --cpu current,x64 --libc current,glibc";
+            assert!(msg.contains(install), "must keep this machine's: {msg}");
+        }
 
         // Right OS, wrong arch is the same class of unloadable.
         assert!(

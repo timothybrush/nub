@@ -31,6 +31,30 @@ fn unique_test_cache() -> PathBuf {
     scratch::dir().join(N.fetch_add(1, Ordering::Relaxed).to_string())
 }
 
+/// A link to a directory, as an isolated install makes one: a symlink whose `target` starts
+/// from the link's own folder, or on Windows a junction, which needs no privilege and holds
+/// a full path.
+#[cfg(feature = "compile")]
+fn link_dir(target: &str, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).expect("make a symlink");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let full = |path: &Path| std::path::absolute(path).unwrap().display().to_string();
+        let target = full(&link.parent().unwrap().join(target));
+        let made = scratch::command("cmd")
+            .raw_arg(format!("/c mklink /J \"{}\" \"{target}\"", full(link)))
+            .output()
+            .expect("spawn cmd");
+        assert!(
+            made.status.success(),
+            "mklink: {}",
+            String::from_utf8_lossy(&made.stderr)
+        );
+    }
+}
+
 fn run_nub_with_env(fixture: &str, file: &str, env: &[(&str, &str)]) -> (String, String, i32) {
     let fixture_path = fixtures_dir().join(fixture);
     let mut cmd = scratch::nub();
@@ -454,175 +478,201 @@ fn sea_container_is_available(target: &str) -> bool {
     version >= (24, 7, 0) || (version >= (22, 20, 0) && major < 23)
 }
 
-/// The single-executable container refuses `child_process.fork`, because a fork
-/// there would re-run the whole application rather than the named module.
-///
-/// The container is chosen by reading the emitted chunks for what they RESOLVE,
-/// and a payload that reaches `child_process` keeps the launcher, which has a real
-/// Node to hand a fork. That scan is syntactic and so a heuristic: the fixture
-/// below stores the require on an object and calls it through a property, which it
-/// cannot follow, and the artifact really is a single-executable as a result.
-///
-/// So this pins what happens when the scan is WRONG. Without the guard the child
-/// re-runs the application and forks again — unbounded. The fixture stops itself at
-/// generation three, and the shared runner kills the process tree at ten seconds,
-/// so a regression fails here rather than running away.
+/// A program that starts child processes is one file that unpacks nothing. Node ignores the
+/// script a single executable is started with, so without the loader's part in it each child
+/// would be the program again.
 #[cfg(feature = "compile")]
 #[test]
-fn a_single_executable_refuses_a_fork_the_container_scan_could_not_see() {
+fn a_single_executable_starts_child_processes() {
     let runtime = compile_test_runtime();
     let work = unique_test_cache();
-    let cache = work.join("cache");
-    let entry = work.join("app.js");
-    let artifact = work.join(format!("fork-guard{}", std::env::consts::EXE_SUFFIX));
+    let artifact = work.join(format!("children{}", std::env::consts::EXE_SUFFIX));
     std::fs::create_dir_all(&work).expect("create the work dir");
-    // CommonJS, because `require` is what the scan follows and this has to reach it
-    // by a route the scan cannot. No `"type": "module"` for the same reason.
-    std::fs::write(
-        work.join("package.json"),
-        "{ \"name\": \"fork-guard\", \"version\": \"1.0.0\", \"private\": true }\n",
-    )
-    .expect("write the fixture manifest");
-    std::fs::write(
-        &entry,
-        r#"const GEN = Number(process.env.GEN || "0");
-if (GEN > 2) { console.log("gen", GEN, "STOPPING"); process.exit(9); }
-globalThis.__holder = { r: require };
-const cp = globalThis.__holder.r("node:child_process");
-const cluster = globalThis.__holder.r("node:cluster");
-try {
-  cp.fork(__filename, [], { env: { ...process.env, GEN: String(GEN + 1) } });
-  console.log("FORKED");
-} catch (error) {
-  console.log("REFUSED:", error.message);
-}
-try {
-  cluster.fork({ GEN: String(GEN + 1) });
-  console.log("CLUSTER-FORKED");
-} catch (error) {
-  console.log("CLUSTER-REFUSED:", error.message);
-}
-"#,
-    )
-    .expect("write entry");
-    // A PASSIVE preload: it loads the module and does nothing else. That is enough,
-    // because loading is what hands `internal/cluster/primary` its own `fork`.
-    let preload = work.join("preload.cjs");
-    std::fs::write(
-        &preload,
-        "require(\"node:cluster\");\nconsole.log(\"PRELOADED-CLUSTER\");\n",
-    )
-    .expect("write the preload");
+    let entry = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/compile-augmentation/fixtures/a-child-process.mjs");
 
     let compiled = scratch::nub()
         .args(["compile", "--target", &runtime.node_target, "--out"])
         .arg(&artifact)
         .arg(&entry)
         .current_dir(&work)
-        .env("XDG_CACHE_HOME", &cache)
         .env("__NUB_LAUNCHER_TEMPLATE", &runtime.launcher)
         .output()
         .expect("spawn nub compile");
-    assert!(
-        compiled.status.success(),
-        "compile failed: {}",
-        String::from_utf8_lossy(&compiled.stderr)
-    );
-
-    // BOTH streams: which one carries the summary is the renderer's business, and
-    // reading stdout alone reported the premise broken while the build really was
-    // producing a single-executable artifact.
     let summary = format!(
         "{}{}",
         String::from_utf8_lossy(&compiled.stdout),
         String::from_utf8_lossy(&compiled.stderr)
     );
-    if !summary.contains("a single-executable application") {
-        // Two very different reasons land here, and only one of them is this
-        // test's business.
-        //
-        // A target Node below the bands the container needs gets no
-        // single-executable at all, whatever the payload looks like. That is the
-        // host, not the code, so it returns rather than failing — otherwise the
-        // test is red for everyone on an older Node.
-        //
-        // Anything else means the payload DECLINED, which is the premise breaking,
-        // and a silent pass there is the trap this test exists to avoid: the scan
-        // learning to follow the holder shape is a fix, but the guard is still
-        // needed for the flows it has not learned, and a test that quietly stops
-        // exercising it reads as coverage while covering nothing. So it fails, and
-        // whoever taught the scan this shape has to find one it still misses.
-        assert!(
-            !sea_container_is_available(&runtime.node_target),
-            "the payload declined the single-executable container, so this test stopped \
-             exercising the fork guard. The scan has learned this fixture's shape — replace it \
-             with one the scan still misses rather than deleting the case, because the guard \
-             still covers every flow the scan has not learned. Compile summary:\n{summary}"
+    assert!(compiled.status.success(), "compile failed: {summary}");
+    // Below a certain Node no program is a single executable.
+    assert_eq!(
+        summary.contains("a single-executable application"),
+        sea_container_is_available(&runtime.node_target),
+        "{summary}"
+    );
+
+    let mut command = scratch::command(&artifact);
+    command.current_dir(&work);
+    // As a shell starts what it finds on `PATH`. This name finds nothing here.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::arg0(&mut command, "children");
+    let ran =
+        run_compiled_artifact_command_with_timeout(command, std::time::Duration::from_secs(20));
+    assert_eq!(
+        String::from_utf8_lossy(&ran.stdout).trim(),
+        "script=script(a b) function true, 42, script(last) undefined false:0 \
+         | program=program(c d):0 | worker=worker():0 | source=function | named=7",
+        "stderr: {}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+
+    // The mark that a script run as Node hands on. By its own name the program is itself.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let artifact = artifact.canonicalize().expect("resolve the artifact");
+        let mut command = scratch::command(&artifact);
+        command
+            .arg0("children")
+            .arg("build.js")
+            .env("MARK", "1")
+            .env("__NUB_COMPILED_NODE", "1")
+            .env("__NUB_COMPILED_EXEC_PATH", &artifact);
+        let ran =
+            run_compiled_artifact_command_with_timeout(command, std::time::Duration::from_secs(20));
+        assert_eq!(
+            String::from_utf8_lossy(&ran.stdout).trim(),
+            "program(build.js)",
+            "stderr: {}",
+            String::from_utf8_lossy(&ran.stderr)
         );
+    }
+}
+
+/// Node writes its code cache when a program ends by itself, and a server is stopped by a
+/// signal. Two files are expected: the entry's, which holds the functions the start ran, and
+/// the one Node keeps for the module beside it.
+#[cfg(feature = "compile")]
+#[test]
+fn a_program_that_never_ends_by_itself_saves_its_code_cache() {
+    fn files(directory: &Path) -> Vec<String> {
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(directory).into_iter().flatten().flatten() {
+            if entry.path().is_dir() {
+                found.extend(files(&entry.path()));
+            } else {
+                found.push(entry.file_name().to_string_lossy().into_owned());
+            }
+        }
+        found
+    }
+
+    let runtime = compile_test_runtime();
+    if !sea_container_is_available(&runtime.node_target) {
+        return;
+    }
+    let work = unique_test_cache();
+    let cache = work.join("cache");
+    let artifact = work.join(format!("server{}", std::env::consts::EXE_SUFFIX));
+    std::fs::create_dir_all(&cache).expect("create the work dir");
+    // Only a large entry gets a cache of its own.
+    let page = "a page ".repeat(50_000);
+    let source = format!(
+        "const page = {page:?};\nsetInterval(() => console.log(page), 1e8);\n\
+         globalThis.setTimeout = () => 1;\n"
+    );
+    std::fs::write(work.join("server.mjs"), source).expect("write the program");
+    let compiled = scratch::nub()
+        .args(["compile", "--target", &runtime.node_target, "--out"])
+        .arg(&artifact)
+        .arg("server.mjs")
+        .current_dir(&work)
+        .env("__NUB_LAUNCHER_TEMPLATE", &runtime.launcher)
+        .output()
+        .expect("spawn nub compile");
+    assert!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+
+    let mut server = scratch::command(&artifact)
+        .env("XDG_CACHE_HOME", &cache)
+        .spawn()
+        .expect("start the program");
+    let since = std::time::Instant::now();
+    let is_done = |name: &str| !name.contains('.');
+    let (mut own, mut nodes) = (false, false);
+    while !(own && nodes) && since.elapsed() < std::time::Duration::from_secs(20) {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let found = files(&cache);
+        own = found
+            .iter()
+            .any(|name| name.starts_with("nub-") && is_done(name));
+        nodes = found
+            .iter()
+            .any(|name| !name.starts_with("nub-") && is_done(name));
+    }
+    // A program that fails writes them too, on its way out.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let running = server.try_wait().expect("ask for the program").is_none();
+    let _ = server.kill();
+    let _ = server.wait();
+    assert!(running, "the program ended by itself");
+    assert!(own && nodes, "found only {:?}", files(&cache));
+}
+
+/// Left to itself, Node would pick a folder under the temporary directory.
+#[cfg(feature = "compile")]
+#[test]
+fn a_program_started_without_a_home_keeps_no_code_cache() {
+    let runtime = compile_test_runtime();
+    let work = unique_test_cache();
+    let temporary = work.join("tmp");
+    let artifact = work.join(format!("homeless{}", std::env::consts::EXE_SUFFIX));
+    std::fs::create_dir_all(&temporary).expect("create the work dir");
+    let source = "const { getCompileCacheDir } = process.getBuiltinModule('node:module');\n\
+                  console.log('cache:', getCompileCacheDir());\n";
+    std::fs::write(work.join("app.mjs"), source).expect("write the program");
+    let compiled = scratch::nub()
+        .args(["compile", "--target", &runtime.node_target, "--out"])
+        .arg(&artifact)
+        .arg("app.mjs")
+        .current_dir(&work)
+        .env("__NUB_LAUNCHER_TEMPLATE", &runtime.launcher)
+        .output()
+        .expect("spawn nub compile");
+    assert!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    if !sea_container_is_available(&runtime.node_target) {
         return;
     }
 
-    // Twice, because the two refusals are reached by different mechanisms and only
-    // the second needs a preload to bring it about.
-    //
-    // Plain: the application loads cluster itself, AFTER the loader has replaced
-    // `child_process.fork`, so `internal/cluster/primary` captures the replacement
-    // and both calls end in it.
-    //
-    // Preloaded: a `NODE_OPTIONS` preload loads cluster BEFORE the blob's main, so
-    // that same const holds the ORIGINAL and nothing can reach it. Only the
-    // loader's separate patch of `cluster.fork` refuses the second call, which is
-    // the branch this half exists to exercise — without it the case passes on the
-    // first half alone.
-    for preloaded in [false, true] {
+    let run = |cache: Option<&Path>| {
         let mut command = scratch::command(&artifact);
-        command.current_dir(&work);
-        if preloaded {
-            command.env("NODE_OPTIONS", format!("--require={}", preload.display()));
+        for home in [
+            "HOME",
+            "USERPROFILE",
+            "XDG_CACHE_HOME",
+            "NODE_COMPILE_CACHE",
+        ] {
+            command.env_remove(home);
         }
-        let ran =
-            run_compiled_artifact_command_with_timeout(command, std::time::Duration::from_secs(20));
-        let stdout = String::from_utf8_lossy(&ran.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&ran.stderr).into_owned();
-        let case = if preloaded {
-            "preloaded cluster"
-        } else {
-            "plain"
-        };
-
-        // Restored from the script this replaced: without it a run can refuse the
-        // fork, die on something else, and still satisfy every assertion below.
-        assert!(
-            ran.status.success(),
-            "{case}: the artifact exited {:?}\nstdout: {stdout}\nstderr: {stderr}",
-            ran.status.code()
-        );
-        if preloaded {
-            // The premise of this half. A preload that silently failed to run would
-            // leave the branch untested while the case still passed.
-            assert!(
-                stdout.contains("PRELOADED-CLUSTER"),
-                "{case}: the preload did not run, so cluster was not loaded before the \
-                 main and this half tested nothing\nstdout: {stdout}\nstderr: {stderr}"
-            );
+        for name in ["TMPDIR", "TEMP", "TMP"] {
+            command.env(name, &temporary);
         }
-        assert!(
-            stdout.contains("REFUSED:"),
-            "{case}: the artifact did not refuse child_process.fork; it printed {stdout:?}"
-        );
-        assert!(
-            stdout.contains("CLUSTER-REFUSED:"),
-            "{case}: the artifact did not refuse cluster.fork; it printed {stdout:?}"
-        );
-        assert!(
-            !stdout.contains("FORKED\n") && !stdout.contains("CLUSTER-FORKED"),
-            "{case}: a fork succeeded, so the child re-ran the application: {stdout:?}"
-        );
-        assert!(
-            !stdout.contains("gen 1"),
-            "{case}: a second generation started, which is the re-entry this guards: {stdout:?}"
-        );
-    }
+        command.envs(cache.map(|cache| ("XDG_CACHE_HOME", cache)));
+        let ran = command.output().expect("start the program");
+        String::from_utf8_lossy(&ran.stdout).trim().to_string()
+    };
+    assert_eq!(run(None), "cache: undefined");
+    let cache = work.join("cache");
+    let used = run(Some(&cache));
+    assert!(used.contains(&*cache.to_string_lossy()), "{used}");
 }
 
 /// A statically traced `new Worker(...)` runs inside the single-executable
@@ -1068,8 +1118,9 @@ fn a_single_executable_reports_an_uncaught_error_where_it_was_thrown() {
         );
     }
     assert_no_machine_path("the executable", &text);
+    let in_store = format!("{store_name}/v1/");
     assert!(
-        !regions.iter().any(|id| id.contains(&store_name)),
+        !regions.iter().any(|id| id.contains(&in_store)),
         "a region reaches the store by a relative path: {regions:?}"
     );
     let marker = b"sourceMappingURL=data:application/json;charset=utf-8;base64,";
@@ -1207,7 +1258,7 @@ fn compile_resolves_commonjs_requires_of_esm() {
 /// package is a symlink into `.store/`, and its dependencies are reachable only
 /// from its real directory. A CommonJS host and an ESM host, because each format
 /// is a separate bundle.
-#[cfg(all(feature = "compile", unix))]
+#[cfg(feature = "compile")]
 #[test]
 fn an_unbundled_packages_dependencies_are_bundled_with_their_exports_intact() {
     let runtime = compile_test_runtime();
@@ -1261,18 +1312,16 @@ fn an_unbundled_packages_dependencies_are_bundled_with_their_exports_intact() {
         if isolated {
             for (host, dep) in [("cjs-host", "tree"), ("esm-host", "hooks")] {
                 let store = format!(".store/{host}@1.0.0/node_modules");
-                std::os::unix::fs::symlink(format!("{store}/{host}"), modules.join(host)).unwrap();
-                std::os::unix::fs::symlink(
-                    format!("../../{dep}@1.0.0/node_modules/{dep}"),
-                    modules.join(format!("{store}/{dep}")),
-                )
-                .unwrap();
+                link_dir(&format!("{store}/{host}"), &modules.join(host));
+                link_dir(
+                    &format!("../../{dep}@1.0.0/node_modules/{dep}"),
+                    &modules.join(format!("{store}/{dep}")),
+                );
             }
-            std::os::unix::fs::symlink(
+            link_dir(
                 "../../leaf@1.0.0/node_modules/leaf",
-                modules.join(".store/tree@1.0.0/node_modules/leaf"),
-            )
-            .unwrap();
+                &modules.join(".store/tree@1.0.0/node_modules/leaf"),
+            );
         }
         let entry = work.join("app.mjs");
         std::fs::write(
@@ -1316,7 +1365,7 @@ fn an_unbundled_packages_dependencies_are_bundled_with_their_exports_intact() {
                 if path.is_dir() {
                     dirs.push(path);
                 } else {
-                    shipped.push(path.to_string_lossy().into_owned());
+                    shipped.push(path.to_string_lossy().replace('\\', "/"));
                 }
             }
         }
@@ -1418,6 +1467,101 @@ fn two_unbundled_packages_share_a_stub_of_their_dependency() {
         String::from_utf8_lossy(&ran.stdout),
         String::from_utf8_lossy(&ran.stderr)
     );
+}
+
+/// A file name can hold any bytes, so `./app *` hands a program arguments that aren't UTF-8.
+#[cfg(all(feature = "compile", unix))]
+#[test]
+fn a_compiled_program_takes_an_argument_that_is_not_utf8() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let runtime = compile_test_runtime();
+    let work = unique_test_cache();
+    std::fs::create_dir_all(&work).unwrap();
+    let entry = work.join("app.mjs");
+    std::fs::write(
+        &entry,
+        "console.log(JSON.stringify(process.argv.slice(2)));\n",
+    )
+    .unwrap();
+    let artifact = work.join("app");
+    let compiled = compile_smol_artifact(&runtime, &work, &work.join("cache"), &entry, &artifact);
+    assert!(
+        compiled.status.success(),
+        "compile failed: {}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let printed = |mut command: Command| {
+        command
+            .arg(std::ffi::OsStr::from_bytes(b"x\xff"))
+            .current_dir(&work)
+            .env("XDG_CACHE_HOME", work.join("run-cache"));
+        let ran =
+            run_compiled_artifact_command_with_timeout(command, std::time::Duration::from_secs(10));
+        assert!(ran.status.success(), "{ran:?}");
+        String::from_utf8(ran.stdout).unwrap()
+    };
+    let mut node = scratch::command("node");
+    node.arg(&entry);
+    assert_eq!(printed(scratch::command(&artifact)), printed(node));
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// One executable under several names asks `process.argv0` which of them it is.
+#[cfg(all(unix, feature = "compile"))]
+#[test]
+fn a_compiled_program_knows_the_name_it_was_called_by() {
+    let runtime = compile_test_runtime();
+    let work = unique_test_cache();
+    std::fs::create_dir_all(&work).unwrap();
+    let entry = work.join("app.mjs");
+    std::fs::write(&entry, "console.log(process.argv0, process.title);\n").unwrap();
+    let artifact = work.join("app");
+    let compiled = compile_smol_artifact(&runtime, &work, &work.join("cache"), &entry, &artifact);
+    assert!(
+        compiled.status.success(),
+        "compile failed: {}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    std::os::unix::fs::symlink("app", work.join("other")).unwrap();
+    let mut command = scratch::command("./other");
+    command
+        .current_dir(&work)
+        .env("XDG_CACHE_HOME", work.join("run-cache"));
+    let ran =
+        run_compiled_artifact_command_with_timeout(command, std::time::Duration::from_secs(10));
+    assert_eq!(
+        String::from_utf8_lossy(&ran.stdout),
+        "./other ./other\n",
+        "{ran:?}"
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// Packagers strip what they ship, and GNU `strip` writes the program headers anew.
+#[cfg(all(target_os = "linux", feature = "compile"))]
+#[test]
+fn a_compiled_program_runs_after_strip() {
+    let runtime = compile_test_runtime();
+    let work = unique_test_cache();
+    std::fs::create_dir_all(&work).unwrap();
+    let entry = work.join("app.mjs");
+    std::fs::write(&entry, "console.log('ran');\n").unwrap();
+    let artifact = work.join("app");
+    let compiled = compile_smol_artifact(&runtime, &work, &work.join("cache"), &entry, &artifact);
+    assert!(
+        compiled.status.success(),
+        "compile failed: {}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let stripped = scratch::command("strip").arg(&artifact).output().unwrap();
+    assert!(stripped.status.success(), "{stripped:?}");
+    let mut command = scratch::command(&artifact);
+    command.env("XDG_CACHE_HOME", work.join("run-cache"));
+    let ran =
+        run_compiled_artifact_command_with_timeout(command, std::time::Duration::from_secs(10));
+    assert_eq!(String::from_utf8_lossy(&ran.stdout), "ran\n", "{ran:?}");
+    let _ = std::fs::remove_dir_all(&work);
 }
 
 /// What `app.mjs` prints under Node, and what it prints compiled with each package in
@@ -1582,10 +1726,10 @@ fn an_unbundled_flag_covers_the_subpaths_of_its_package() {
 
 /// The files of one installed package. A dependency spelled `peer:<name>` goes in
 /// `peerDependencies`, and an empty body returns the package's name and version.
-#[cfg(all(feature = "compile", unix))]
+#[cfg(feature = "compile")]
 type FixtureTree = Vec<(String, String)>;
 
-#[cfg(all(feature = "compile", unix))]
+#[cfg(feature = "compile")]
 fn fixture_package(at: &str, version: &str, deps: &[&str], body: &str) -> FixtureTree {
     let name = at.rsplit_once("node_modules/").map_or(at, |(_, name)| name);
     let field = |peer: bool| {
@@ -1613,7 +1757,7 @@ fn fixture_package(at: &str, version: &str, deps: &[&str], body: &str) -> Fixtur
         (format!("{at}/index.js"), body),
     ]
 }
-#[cfg(all(feature = "compile", unix))]
+#[cfg(feature = "compile")]
 fn fixture_store(version: &str, name: &str) -> String {
     format!("node_modules/.store/{name}@{version}/node_modules/{name}")
 }
@@ -1622,7 +1766,7 @@ fn fixture_store(version: &str, name: &str) -> String {
 /// deployment tree with the source tree gone, and each plugin says which copy it is.
 /// A copy installed at build time must not travel: it is the one the program would
 /// silently run instead of the deployment's.
-#[cfg(all(feature = "compile", unix))]
+#[cfg(feature = "compile")]
 #[test]
 fn an_external_answers_from_the_launch_tree_wherever_its_importer_ships() {
     let pkg = fixture_package;
@@ -2010,7 +2154,7 @@ fn an_external_answers_from_the_launch_tree_wherever_its_importer_ships() {
         for (path, target) in links {
             let path = source.join(path);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::os::unix::fs::symlink(target, path).unwrap();
+            link_dir(target, &path);
         }
         let entry_path = source.join(cwd).join(entry_at);
         std::fs::create_dir_all(entry_path.parent().unwrap()).unwrap();
@@ -2064,7 +2208,7 @@ fn an_external_answers_from_the_launch_tree_wherever_its_importer_ships() {
                 let text = std::fs::read(&path).unwrap_or_default();
                 let text = String::from_utf8_lossy(&text);
                 assert!(
-                    !path.to_string_lossy().contains("/plugin/")
+                    !path.iter().any(|part| part == "plugin")
                         && !text.contains("plugin from build time"),
                     "{case}: a copy of the plugin shipped at {}",
                     path.display()
@@ -2075,13 +2219,15 @@ fn an_external_answers_from_the_launch_tree_wherever_its_importer_ships() {
                     .file_name()
                     .is_some_and(|name| name == "__nub_external.mjs")
                 {
-                    let machine = scratch::dir().to_string_lossy().into_owned();
+                    // By the name of its last folder, which no spelling of the path changes.
+                    let machine = scratch::dir();
+                    let machine = machine.file_name().unwrap().to_string_lossy();
                     assert!(
-                        !text.contains(&machine),
+                        !text.contains(&*machine),
                         "{case}: the hook names {machine}, a path on the building machine"
                     );
                     assert!(
-                        !text.contains("store/v1"),
+                        !text.replace(r"\\", "/").contains("store/v1"),
                         "{case}: the hook names a store outside the project"
                     );
                 }
@@ -2123,7 +2269,7 @@ fn an_external_answers_from_the_launch_tree_wherever_its_importer_ships() {
 /// Node confirms the expected line before the compiler gets a say. The refusals are
 /// layouts that cannot serve both callers, where the alternative is a binary that loads
 /// the wrong one without a word.
-#[cfg(all(feature = "compile", unix))]
+#[cfg(feature = "compile")]
 #[test]
 fn a_compiled_closure_loads_the_installs_its_packages_resolve() {
     let (pkg, store) = (fixture_package, fixture_store);
@@ -2902,7 +3048,7 @@ fn a_compiled_closure_loads_the_installs_its_packages_resolve() {
         for (path, target) in links {
             let path = work.join(path);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::os::unix::fs::symlink(target, path).unwrap();
+            link_dir(&target, &path);
         }
         let source = work.join("app.mjs");
         std::fs::write(&source, entry).unwrap();
@@ -2976,8 +3122,20 @@ fn assert_compiled_prints_what_node_prints(
     flags: &[&str],
     expected: &str,
 ) -> String {
+    assert_compiled_in(&unique_test_cache(), case, files, entry, flags, expected)
+}
+
+/// [`assert_compiled_prints_what_node_prints`], in a folder of the caller's.
+#[cfg(feature = "compile")]
+fn assert_compiled_in(
+    work: &Path,
+    case: &str,
+    files: &[(&str, &str)],
+    entry: &str,
+    flags: &[&str],
+    expected: &str,
+) -> String {
     let runtime = compile_test_runtime();
-    let work = unique_test_cache();
     for (path, text) in files {
         let path = work.join(path);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -2985,7 +3143,7 @@ fn assert_compiled_prints_what_node_prints(
     }
     let node = scratch::command("node")
         .arg(entry)
-        .current_dir(&work)
+        .current_dir(work)
         .output()
         .expect("spawn node");
     assert_eq!(
@@ -3001,7 +3159,7 @@ fn assert_compiled_prints_what_node_prints(
         .arg("--out")
         .arg(&artifact)
         .arg(entry)
-        .current_dir(&work)
+        .current_dir(work)
         .env("XDG_CACHE_HOME", work.join("cache"))
         .env("__NUB_LAUNCHER_TEMPLATE", &runtime.launcher)
         .output()
@@ -3013,7 +3171,7 @@ fn assert_compiled_prints_what_node_prints(
     );
     let _ = std::fs::remove_dir_all(work.join("node_modules"));
     let mut run = scratch::command(&artifact);
-    run.current_dir(&work)
+    run.current_dir(work)
         .env("XDG_CACHE_HOME", work.join("run-cache"));
     let ran = run_compiled_artifact_command_with_timeout(run, std::time::Duration::from_secs(10));
     assert_eq!(
@@ -3022,8 +3180,47 @@ fn assert_compiled_prints_what_node_prints(
         "{case}\nstderr: {}",
         String::from_utf8_lossy(&ran.stderr)
     );
-    let _ = std::fs::remove_dir_all(&work);
+    let _ = std::fs::remove_dir_all(work);
     String::from_utf8_lossy(&compiled.stderr).into_owned()
+}
+
+/// A shell can stand in a folder by another spelling than the folder's own, and an install
+/// made there puts that spelling into its links. `state` is reached both through the link
+/// to `lib` and beside it, and must be one module, as it is for Node.
+#[cfg(all(windows, feature = "compile"))]
+#[test]
+fn a_project_is_one_program_however_its_folder_is_spelled() {
+    let work = PathBuf::from(unique_test_cache().to_str().unwrap().to_lowercase());
+    std::fs::create_dir_all(work.join("node_modules")).unwrap();
+    link_dir("../packages/lib", &work.join("node_modules/lib"));
+    assert_compiled_in(
+        &work,
+        "a workspace entered in lower case",
+        &[
+            (
+                "node_modules/state/package.json",
+                r#"{"name":"state","version":"1.0.0","main":"index.js"}"#,
+            ),
+            ("node_modules/state/index.js", "module.exports = {};\n"),
+            (
+                "packages/lib/package.json",
+                r#"{"name":"lib","version":"1.0.0","type":"module","exports":{".":"./index.js","./setup":"./setup.js"},"sideEffects":["./setup.js"]}"#,
+            ),
+            (
+                "packages/lib/index.js",
+                "import state from \"state\";\nexport default state;\n",
+            ),
+            ("packages/lib/setup.js", "globalThis.ready = true;\n"),
+            (
+                "app.mjs",
+                "import \"lib/setup\";\nimport lib from \"lib\";\nimport state from \"state\";\n\
+                 console.log(lib === state, globalThis.ready);\n",
+            ),
+        ],
+        "app.mjs",
+        &[],
+        "true true",
+    );
 }
 
 /// `both` exports a function from `main` and an object holding it from `module`, so the
@@ -3209,7 +3406,8 @@ fn a_compiled_program_is_told_which_files_its_require_will_not_find() {
 }
 
 /// `words` reads a file it ships, and which kind of file that is makes no difference.
-/// `site` tells where it is, for the program to serve its files from.
+/// `site` tells where it is, for the program to serve its files from. `rules` also imports
+/// what it is told to, which a bundle can't hold, and a package that ships as files can.
 #[cfg(feature = "compile")]
 #[test]
 fn a_compiled_package_finds_the_files_it_ships() {
@@ -3243,6 +3441,22 @@ fn a_compiled_package_finds_the_files_it_ships() {
             "module.exports = () => require('words')();\n",
         ),
         (
+            "node_modules/rules/package.json",
+            r#"{"name":"rules","version":"1.0.0"}"#,
+        ),
+        (
+            "node_modules/rules/index.js",
+            "const { join } = require('path');\nexports.load = (name) =>\n  \
+             import(name.replace('own:', 'data:text/javascript,'));\n\
+             exports.all = () => require('fs').readdirSync(join(__dirname, 'all')).join();\n",
+        ),
+        ("node_modules/rules/all/semi.js", "module.exports = 1;\n"),
+        (
+            "imports.mjs",
+            "import rules from 'rules';\nconst own = await rules.load('own:export default 1');\n\
+             console.log(rules.all(), own.default);\n",
+        ),
+        (
             "reads.mjs",
             "import words from 'words';\nconsole.log(words());\n",
         ),
@@ -3259,10 +3473,100 @@ fn a_compiled_package_finds_the_files_it_ships() {
     for (entry, flags, expected) in [
         ("reads.mjs", &[][..], "hello"),
         ("tells.mjs", &[], "p {}"),
+        ("imports.mjs", &[], "semi.js 1"),
         ("closure.mjs", &["--unbundled", "host"], "hello"),
     ] {
         assert_compiled_prints_what_node_prints(entry, &files, entry, flags, expected);
     }
+}
+
+/// `parts` and `src/load.cjs` each lead to a file that can't be bundled, so the bundle is made
+/// three times, and a failure after the last is no reason to speak. `words` looks for a file of
+/// its own too, but ships with it.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compile_names_the_programs_own_search_once_and_only_when_it_builds() {
+    let files = [
+        (
+            "node_modules/parts/package.json",
+            r#"{"name":"parts","version":"1.0.0"}"#,
+        ),
+        (
+            "node_modules/parts/index.js",
+            "module.exports = (name) => require('./parts/' + name);\n",
+        ),
+        (
+            "node_modules/parts/parts/a.js",
+            "module.exports = 'part';\n",
+        ),
+        ("node_modules/parts/parts/bad.js", "module.exports = ;\n"),
+        (
+            "node_modules/words/package.json",
+            r#"{"name":"words","version":"1.0.0"}"#,
+        ),
+        (
+            "node_modules/words/index.js",
+            "const { join } = require('path');\nmodule.exports = (name) =>\n  \
+             require('fs').readFileSync(join(__dirname, 'lists', name), 'utf8').trim();\n",
+        ),
+        ("node_modules/words/lists/en.txt", "hello\n"),
+        (
+            "src/load.cjs",
+            "module.exports = (name) => require('./plugins/' + name);\n",
+        ),
+        (
+            "src/plugins/bad.js",
+            "module.exports = require('not-installed');\n",
+        ),
+        (
+            "src/find.cjs",
+            "const { join } = require('path');\nmodule.exports = (name) =>\n  \
+             require('fs').existsSync(join(__dirname, 'pages', name));\n",
+        ),
+        ("src/pages/home.html", "home\n"),
+        (
+            "src/app.mjs",
+            "import parts from 'parts';\nimport words from 'words';\nimport load from './load.cjs';\n\
+             import find from './find.cjs';\n\
+             console.log(parts('a'), words('en.txt'), typeof load, find('gone'));\n",
+        ),
+    ];
+    let expected = "part hello function false";
+    let said =
+        assert_compiled_prints_what_node_prints("note", &files, "src/app.mjs", &[], expected);
+    let note = "finds a file from its own folder";
+    assert_eq!(said.matches(note).count(), 1, "{said}");
+    assert!(said.contains(&format!("src/find.cjs:3 {note}")), "{said}");
+    assert_eq!(
+        said.matches("src/load.cjs:1 loads files").count(),
+        1,
+        "{said}"
+    );
+
+    let work = unique_test_cache();
+    for (path, text) in files {
+        let path = work.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let runtime = compile_test_runtime();
+    let refused = scratch::nub()
+        .args(["compile", "--smol", "--target", &runtime.node_target])
+        .args(["--unbundled", "nowhere", "--out", "app", "src/app.mjs"])
+        .current_dir(&work)
+        .env("__NUB_LAUNCHER_TEMPLATE", &runtime.launcher)
+        .output()
+        .expect("spawn nub compile");
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        !refused.status.success() && said.contains("nowhere"),
+        "{said}"
+    );
+    assert!(
+        !said.contains(note) && !said.contains("loads files"),
+        "{said}"
+    );
+    let _ = std::fs::remove_dir_all(&work);
 }
 
 /// `host` ships unbundled. It lists `driver` only as an optional peer, and doesn't list the
@@ -3694,16 +3998,14 @@ fn assert_compiled_bootstrap_first_once(args: &[String], bootstrap: &str, contex
 }
 
 #[cfg(feature = "compile")]
-fn assert_native_node_identity(value: &str, context: &str) {
-    let basename = value
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(value)
-        .to_ascii_lowercase();
-    assert!(
-        basename == "node" || basename == "node.exe",
-        "{context} must retain native Node identity, got {value:?}"
-    );
+fn assert_called_by_name(value: &str, artifact: &str, context: &str) {
+    // Windows has no channel for a name, so the value is the path of the Node.
+    if cfg!(windows) {
+        let name = value.rsplit(['/', '\\']).next().unwrap_or(value);
+        assert!(name.eq_ignore_ascii_case("node.exe"), "{context}: {value}");
+    } else {
+        assert_compile_path_eq(value, artifact, context);
+    }
 }
 
 #[cfg(feature = "compile")]
@@ -4433,18 +4735,16 @@ if (process.env.COMPILE_SELF_CHILD === "1") {
             identity["argv1"].as_str(),
             Some(expected_artifact_path.as_str())
         );
-        assert_native_node_identity(
-            identity["argvOriginal"]
-                .as_str()
-                .expect("process.argv0 must be a string"),
-            &format!("{context} process.argv0"),
-        );
-        assert_native_node_identity(
-            identity["title"]
-                .as_str()
-                .expect("process.title must be a string"),
-            &format!("{context} process.title"),
-        );
+        for (key, name) in [
+            ("argvOriginal", "process.argv0"),
+            ("title", "process.title"),
+        ] {
+            assert_called_by_name(
+                identity[key].as_str().expect("a string"),
+                &expected_artifact_path,
+                &format!("{context} {name}"),
+            );
+        }
         let args = compiled_json_string_array(&identity["execArgv"]);
         assert_eq!(args, root_args, "{context} must retain honest Node flags");
     }
@@ -15329,6 +15629,77 @@ fn yaml_alias_reuse_within_the_budget_still_loads() {
         }),
         "every alias must expand to its anchored value; stderr: {stderr}"
     );
+}
+
+/// The launcher given here is this machine's, so it can't make the second platform's
+/// executable: a failure that needs no network and no second Node.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compile_for_several_platforms_stops_at_the_first_failure_and_keeps_what_is_finished() {
+    let runtime = compile_test_runtime();
+    let dir = unique_test_cache();
+    let cache = dir.join("cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    std::fs::write(dir.join("app.ts"), "console.log(process.platform);\n").unwrap();
+    let host = nub_core::compile::TargetPlatform::host().unwrap();
+    let (host, exe) = (host.triple(), host.exe_suffix());
+    let other = if cfg!(target_os = "linux") {
+        "darwin-arm64"
+    } else {
+        "linux-x64"
+    };
+    let compile = |platforms: &[&str]| {
+        let output = scratch::nub()
+            .args(["compile", "app.ts", "--smol", "--metafile", "meta.json"])
+            .args(["--target", &runtime.node_target])
+            .args(platforms.iter().flat_map(|name| ["--platform", *name]))
+            .current_dir(&dir)
+            .env("XDG_CACHE_HOME", &cache)
+            .env("__NUB_LAUNCHER_TEMPLATE", &runtime.launcher)
+            .env("NO_COLOR", "1")
+            .output()
+            .expect("spawn nub compile");
+        let mut files: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|file| file.unwrap().file_name().into_string().unwrap())
+            .filter(|name| !matches!(name.as_str(), "app.ts" | "cache"))
+            .collect();
+        files.sort();
+        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        (output.status.code(), files, stderr)
+    };
+
+    let (code, files, stderr) = compile(&[&host, other, "sunos-sparc"]);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(
+        files.is_empty(),
+        "built before every name was checked: {files:?}"
+    );
+
+    let (code, files, stderr) = compile(&[&host, &host, other, "win32-arm64"]);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert_eq!(
+        files,
+        [format!("app-{host}{exe}"), format!("meta-{host}.json"),],
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("for 3 platforms") && stderr.contains(&format!("stopped at app-{other}")),
+        "{stderr}"
+    );
+    let ran = scratch::command(dir.join(format!("app-{host}{exe}")))
+        .env("XDG_CACHE_HOME", &cache)
+        .output()
+        .expect("run the finished executable");
+    assert!(
+        String::from_utf8_lossy(&ran.stdout).trim() == host.split('-').next().unwrap(),
+        "{ran:?}"
+    );
+
+    let (code, files, stderr) = compile(&[&host, &host]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(files.contains(&format!("app{exe}")), "{files:?}");
+    assert!(files.contains(&"meta.json".to_string()), "{files:?}");
 }
 
 /// A failed compile reports itself, and does not also reach `Termination`.

@@ -229,9 +229,7 @@ fn flip_fuse(image: &mut [u8]) -> Result<()> {
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
+    memchr::memmem::find(haystack, needle)
 }
 
 /// The ELF note postject reads: `n_name` is the resource name itself and the
@@ -422,6 +420,8 @@ pub fn payload(
     let Some(bootstrap) = bootstrap else {
         bail!("the compiled payload carries no bootstrap, so it cannot become a single executable")
     };
+    // The loader replaces `fork` and its kind itself, the first time a program asks for one.
+    let bootstrap = bundle::strip_unused_bootstrap_regions(&bootstrap, false, true, true);
     let bootstrap =
         std::str::from_utf8(&bootstrap).context("the compile bootstrap is not utf-8")?;
     let bootstrap = neutralize_preload_arg(bootstrap)?;
@@ -756,12 +756,6 @@ pub fn verify_artifact(
     super::verify_windows_dressing(&image, version_info, hide_console)?;
 
     if !target.is_host() {
-        super::note(&format!(
-            "note: cross-compiled for {} — blob verified statically; the run-it \
-             self-check needs a {} host",
-            target.triple(),
-            target.triple()
-        ));
         return Ok(());
     }
 

@@ -401,6 +401,10 @@ fn build(
             Arc::new(super::names::ReservedNames) as SharedPluginable,
             Arc::new(super::main_file::MainFile::default()) as SharedPluginable,
         ])
+        .chain(
+            cfg!(windows)
+                .then(|| Arc::new(super::one_spelling::OneSpelling::default()) as SharedPluginable),
+        )
         .collect();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -476,7 +480,7 @@ fn verbatim_install(
         return None;
     }
     let root = super::native::resolve_package_root(Path::new(importer), package_of(specifier))?;
-    let real = std::fs::canonicalize(root).ok()?;
+    let real = super::bundle::canonicalize(&root).ok()?;
     verbatim.contains(&real).then_some(real)
 }
 

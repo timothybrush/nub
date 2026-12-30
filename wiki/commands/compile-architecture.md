@@ -44,7 +44,7 @@ Nothing is extracted and no second process is created. The artifact's `process.e
 
 Nub writes that blob and that container itself rather than calling `node --experimental-sea-config`, which would require a host Node of the target's exact version for every cross-build. The format is Node's, and two of its fields move between releases: the header's `mainFormat` byte arrives in 25.7, and blob `execArgv` landed as three separate backports whose bands leave the whole 23.x line without it.
 
-`execArgv` is what decides the container. Nub's runtime flags reach a compiled artifact through that field, and an artifact that could not carry them would diverge from `nub <file>` on the first program that uses one — so a target Node below the backport bands keeps the launcher, as does any payload that needs real filesystem paths (`--external` packages, a retained computed `import()`, `--include`d files, native addons, a linked source map). A payload that re-enters its own executable keeps it too: `node:cluster` re-runs the entry, and `child_process.fork` names a module that Node discards for a single-executable, so both need the real Node a launcher extracts. Which payloads those are is read off the emitted chunks as resolved module specifiers rather than as text, because `cluster` and `child_process` are both ordinary enough words to appear in a message or an unrelated export name. `--smol` is never a single-executable application: one *is* a Node, and the sub-1 MB shape embeds none.
+`execArgv` is what decides the container. Nub's runtime flags reach a compiled artifact through that field, and an artifact that could not carry them would diverge from `nub <file>` on the first program that uses one — so a target Node below the backport bands keeps the launcher, as does any payload that needs real filesystem paths (`--external` packages, a retained computed `import()`, `--include`d files, native addons, a linked source map). A module that opens its own file or directory keeps it too, as `fs.watch(__filename)` or a child started with `{ cwd: __dirname }` does, because neither exists where nothing is unpacked. So does a `--node-options` value that a single executable can't keep: it ignores `--import`, and it reads an env file without setting the variables. The start that checks a build would also stop at an option whose file only the program's own folder has, or wait for a debugger. A program that starts child processes needs no launcher: [[compile-architecture#Forks and workers]] says how a child of it reaches Node. `--smol` is never a single-executable application: one *is* a Node, and the sub-1 MB shape embeds none.
 
 Two consequences follow the shape. An artifact's Node flags are fixed at build time, where the launcher recomputed them per run — `NODE_OPTIONS` still reaches the process, since the blob's `execArgvExtension` is Node's own `env` default, but a `--no-…` in it no longer subtracts a flag Nub injects, because argv beats the environment. And `--icu` no longer changes the size on disk: the trim rewrites ICU's package in place without shortening it, and the compression pass that used to turn that into a smaller artifact is gone. It still pays on the wire, where the zero-filled remainder compresses away.
 
@@ -54,11 +54,11 @@ Two consequences follow the shape. An artifact's Node flags are fixed at build t
 
 An official Node is built `--with-intl=full-icu`, so one linked-in package covering ~700 locales accounts for 31.6 MiB of the ~102 MiB stripped binary. The rewrite zero-fills what it vacates, and that padding survives zstd at under a kilobyte.
 
-Where the saving lands depends on the shape, because the rewrite frees bytes without shortening the file. A `--smol` artifact embeds no Node and is unaffected. An embedding artifact is the Node, so its size on disk does not move at all — measured on Node 26 for darwin-arm64, a hello-world artifact is 107.8 MB either way — while compressing it for distribution falls from 28.8 MB to 24.2 MB at zstd-19, and from 39.2 MB to 33.0 MB at gzip -9.
+Where the saving lands depends on the shape, because the rewrite frees bytes without shortening the file. A `--smol` build embeds no Node and refuses the option. An artifact that extracts its Node carries it compressed, so it gets smaller: 28.5 MB instead of 32.9 MB on linux-x64 with English alone. A single-executable artifact is the Node, so its size on disk does not move at all — measured on Node 26 for darwin-arm64, a hello-world artifact is 107.8 MB either way — while compressing it for distribution falls from 28.8 MB to 24.2 MB at zstd-19, and from 39.2 MB to 33.0 MB at gzip -9.
 
 Three properties make the rewrite safe to do after linking. ICU reaches the package through a bare pointer and navigates it by its own table of contents, so nothing records the length a smaller package would contradict. The package announces itself with a magic and a `CmnD` format tag that occur exactly once per binary in all three container formats, so locating it needs no symbol table — which matters because `strip` removes the ELF symbol that would otherwise name it. And only locale-shaped resources are dropped, so the charset converters, break iterators, normalization tables and supplemental resources all remain: no API changes behavior, and a dropped language falls back through ICU's normal chain to `root`.
 
-That fallback is silent, which is why the default keeps every locale and why the trim is never inferred. Two consequences follow the artifact. A trimmed payload never dedups against an official Node in Nub's store — the dedup assumes the embedded and provisioned binaries run identically, and a trim falsifies exactly that — and a trimmed macOS Node must be re-signed, so `--icu` requires `codesign` rather than degrading to an unsigned binary. Because a broken ICU package still answers `--version` before aborting at the first format call, a host-target trim is verified by formatting a date and segmenting a string, not by launching.
+That fallback is silent, which is why the default keeps every locale and why the trim is never inferred. A language the package has no data for is refused, and one that takes its text from another's files keeps those too: `nb` keeps `no`, `iw` keeps `he`. Two consequences follow the artifact. A trimmed payload never dedups against an official Node in Nub's store — the dedup assumes the embedded and provisioned binaries run identically, and a trim falsifies exactly that — and a trimmed macOS Node must be re-signed, so `--icu` requires `codesign` rather than degrading to an unsigned binary. Because a broken ICU package still answers `--version` before aborting at the first format call, a host-target trim is verified by formatting a date and segmenting a string, not by launching.
 
 The `--smol` launcher downloads through curl or wget, verifies the selected archive against `SHASUMS256.txt`, and extracts it through Nub core's capped archive reader. Unix hosts use the published `.tar.xz`; Windows hosts use the published `.zip`. The verified tree is staged and atomically published under the ordinary Node store before discovery can return it.
 
@@ -83,8 +83,8 @@ Payload V3 carries the app files, the length each one extracts to, and — for a
 Injection is format-specific. The blob's segment, section, note and resource names are not Nub's to choose: Node's runtime has them compiled in, and reads itself with them.
 
 - **Mach-O** uses a new section and is ad-hoc-signed by the pure-Rust injector. The signature supplies neither a Developer ID identity nor notarization. It is also not a fixed cost: the CodeDirectory holds one SHA-256 per 4 KiB page, so it scales with the image at roughly 0.78% of it — 8 KB on a `--smol` artifact and 835 KB on a 108 MB embed one. A launcher template's own signature is discarded, since the whole image is signed again after injection; a Node template's is kept, because dropping it first makes the re-sign fail strict validation.
-- **ELF** uses `.note.sui` plus `.sui.phdrs` for a payload, a `NODE_SEA_BLOB` note for a blob, and remains unsigned. The payload's segment sits above the last mapped address and keeps the first segment's offset-to-address distance, which some loaders rely on to find the program headers. A template's segment alignment therefore turns into padding in the file, so the x64 launchers use 4 KiB. The arm64 launchers use 64 KiB, the largest page an arm64 kernel maps.
-- **PE** uses a resource and remains unsigned. Authenticode signing is the distributor's responsibility.
+- **ELF** uses a `SUI` note for a payload, a `NODE_SEA_BLOB` note for a blob, and remains unsigned. The last loaded segment grows over the note, and the note segment the linker wrote moves to it with a copy of the notes it had. No program header is added, so their table stays at the front of the file, where every loader finds it and `strip` leaves it. A section covers the notes, because `strip` keeps only what a section covers. A template therefore needs a note segment, which every official Node has and the launchers get from a build ID.
+- **PE** uses a resource and remains unsigned. The official Node is signed, so its signature and the certificate table entry that names it are taken out, and a signing tool finds a file that was never signed. Authenticode signing is the distributor's responsibility.
 
 A single-executable artifact also keeps the manifest of the Node it is built from. The injector rebuilds the PE resource directory rather than editing it, so whatever the input carried has to be handed back deliberately — and for a launcher template there is nothing to hand back, since it carries no resource directory at all. For Node there is, and it is load-bearing: Windows reports version 6.2 to any image that declares no `<supportedOS>` GUID, `IsWindows10OrGreater` is the first call in Node's `wmain`, and Node exits 216 when it returns false. Root-table entries are emitted in insertion order and the resource loader binary-searches them, which fixes the order: `RT_ICON` 3, `RT_RCDATA` 10, `RT_GROUP_ICON` 14, `RT_VERSION` 16, `RT_MANIFEST` 24.
 
@@ -98,7 +98,7 @@ Five stages, in order. The ordering is load-bearing at two points: the target is
 
 The target decides which polyfills are stripped. A foreign target has no host launcher to fall back to.
 
-1. **Resolve the target.** The `--target` flag selects the Node version; otherwise the compiler uses the project's pin chain and refuses when it finds no pin. The `--platform` flag selects the target triple.
+1. **Resolve the target.** The `--target` flag selects the Node version; otherwise the compiler uses the project's pin chain and refuses when it finds no pin. The `--platform` flag selects the target triple. Repeated, it builds one executable for each: the names, the Node version of every platform, the included files and the output paths are checked before the first build, and the rest of the pipeline then runs once per platform, in order, up to the first failure. Each platform gets its own bundle, because `process.platform`, `process.arch` and the native packages are settled while bundling. The triple goes into the name of every file such a build writes, the `--metafile` report and detached source maps included. `--icon`, `--metadata` and `--hide-console` apply to the Windows executables among them.
 2. **Bundle.** Rolldown runs in-process as a Rust library. The plugins and their ordering are defined in `compile/bundle.rs`.
 3. **Collect assets.** Include globs, loader-claimed files, literal `new URL(..., import.meta.url)` references, worker roots, and native addons feed one `Assets` collector. The payload stores identical physical bytes once while retaining each logical name.
 4. **Acquire the launcher, when the artifact needs one.** Normal lookup checks beside the running `nub`, then the local cache, then the immutable release for this exact Nub version. Downloaded launchers and their `.sha256` sidecars are verified before the launcher is cached. A foreign target has no host-template fallback; an offline build needs the exact target launcher already cached, and an unpublished version cannot fetch a release asset that does not exist. A build that could produce a single-executable artifact skips the lookup entirely and repeats it only if the payload turns out to need real paths, because the alternative is fetching a template nothing opens — and failing an otherwise valid build on a platform for which this release published no launcher.
@@ -117,11 +117,50 @@ The remaining steps describe a launcher artifact. The cache is chosen before any
 1. The launcher decodes its payload. No argument spelling is reserved at any argument count; the embedded Node notice is reached only through the private `__NUB_COMPILED_LAUNCHER_MODE=licenses` channel with no application arguments (release CI's gate), which prints it before cache resolution or Node startup.
 2. A `--smol` launcher first proves whether a usable external Node exists. This determines whether the selected cache will hold app data only or must supply Node.
 3. `cache::resolve()` selects one cache root and threads it through the run. Normal candidates are the XDG cache, the home cache, and a per-user temporary directory. A cold cache must be writable; it must permit execution only when it will supply Node. A proven external `--smol` Node makes a `noexec` app cache valid.
-4. `acquire_node` extracts or provisions Node when no external `--smol` Node was found. `ensure_app` extracts the bundled entry and assets. The staged app tree is flushed and validated against the payload's names, recorded lengths and executable bits before atomic publication. A warm run checks the private app directory and its parent, the completion marker, and the entry and bootstrap files without enumerating the tree. Missing markers, entries or bootstraps trigger re-extraction; changes to other files within a completed cache do not. Removing the marker or the extraction directory requests repair. The embedded Node retains its executable and length checks.
-5. `compute_inject_flags` selects flags for the Node version. The launcher prepends the absolute compile bootstrap as a `--require` preload, or hands over its path in the environment for a payload whose preamble bootstraps itself, appends the extracted entry and application arguments, and inherits `NODE_OPTIONS` unchanged. A payload whose module graph is sealed — no `--external` packages, no retained computed `import()`, and no verbatim payload file — additionally skips the V8 syntax flags, both the argv-only rows and the runtime rows the preload turns on inside the process: those enable in-progress syntax in files Node parses at runtime, which a sealed bundle does not have, and a V8 flag that is non-default at startup makes Node reject its embedded builtin code cache for every internal module compiled afterwards.
+4. `acquire_node` extracts or provisions Node when no external `--smol` Node was found. `ensure_app` extracts the bundled entry and assets. The staged app tree is validated against the payload's names, recorded lengths and executable bits before atomic publication. Starts that need the same files at the same time take turns, so one unpacks and the others use what it unpacked. A warm run checks the private app directory and its parent, the completion marker, and each file as [[compile-architecture#Runtime path#What a warm start checks]] describes. The embedded Node has to be executable and have its recorded length.
+5. `compute_inject_flags` selects flags for the Node version. The launcher prepends the absolute compile bootstrap as a `--require` preload, or hands over its path in the environment for a payload whose preamble bootstraps itself, appends the extracted entry and application arguments, and inherits `NODE_OPTIONS` unchanged. A payload that runs from memory has no file to preload, so Node gets the bootstrap and loader as `-e`, without their comments: on Windows a whole command line, the program's own arguments included, has 32,767 characters. A payload whose module graph is sealed — no `--external` packages, no retained computed `import()`, and no verbatim payload file — additionally skips the V8 syntax flags, both the argv-only rows and the runtime rows the preload turns on inside the process: those enable in-progress syntax in files Node parses at runtime, which a sealed bundle does not have, and a V8 flag that is non-default at startup makes Node reject its embedded builtin code cache for every internal module compiled afterwards.
 6. On Unix the launcher replaces its own process image with Node via `exec`, so the artifact and Node are one process: the terminal delivers signals directly, the exit status is Node's own, and no per-run child process is created or torn down. Windows has no `exec`, so the launcher there starts Node as a child in its own process group, forwards signals and the exit status, and hands an interactive terminal to it.
 
 Cache selection validates the properties it relies on before using extracted files, including ownership or access control. It checks for an executable mount where supported only when Node will run from that cache. This protects the launcher's cache handoff from other principals; it is not a sandbox, and code running as the same user can modify user-owned files.
+
+### Unpacking Node
+
+Node is about 120 MB, so its unpacking decides how long a first start takes. The payload holds it as parts of 8 MiB, each a zstd frame of its own, and [[crates/nub-launcher/src/main.rs#unpack_frames]] unpacks up to four at a time.
+
+One thread needs about 200 ms for all of Node, two on two CPUs 105, and four 60. More threads gain nothing, because the parts are written to the file one after the other: Windows fills the space before a part that comes too early with zeros, and Linux lets one thread at a time write to a file. Each thread holds one part in memory. Smaller parts would need less of it and compress worse, and at this size the executable is 1 MB larger than with Node in one piece.
+
+The manifest records the length of each frame, so that the launcher doesn't have to read through the payload to find them.
+
+### What a warm start checks
+
+A cache directory loses files one by one when a tool cleans up old ones, and the program must not run from what is left. [[crates/nub-launcher/src/main.rs#app_cache_is_ready]] looks at every unpacked file on each start, and one that doesn't fit is unpacked again.
+
+- **Code**, meaning `.js`, `.cjs`, `.mjs`, `.node`, `.wasm` and anything executable, must have the length recorded in the payload.
+- **Any other file** only has to be there, because a program may write to a data file it ships, such as a database, or empty it.
+
+The check reads no file, so a change that keeps the length goes unnoticed.
+
+[[crates/nub-launcher/src/main.rs#restore_app_files]] writes only the files that don't fit, each under a temporary name first. Everything else in the directory stays, because what the program saved there has no other copy. A restored file fits the ones around it, since the directory's name is a hash of the payload. The whole directory is replaced only where it can't be trusted or was never complete: without its marker, with a mode that lets others write to it, or with a link in the place of a directory.
+
+Windows doesn't let go of a `.node` or `.exe` file while a program has it loaded. If such a file is damaged and another copy of the program runs from it, the start ends with an error that asks to close that copy.
+
+### Files that never reached the disk
+
+A first start doesn't wait for the disk, and a power cut soon after it can leave files empty or full of zeros. The launcher finds out at the first start after the computer was restarted.
+
+The system writes new files out by itself within a minute. Asking for it and waiting takes several times as long as unpacking, and much longer when many programs start at once. So [[crates/nub-launcher/src/on_disk.rs]] puts a note next to an unpacked directory that names the current boot of the computer.
+
+- **In the same boot** the files are whole, whether they are still in memory or already on the disk.
+- **In another boot** one start reads every file and compares it with the payload. Files that differ are unpacked again as above, and then the note goes, so that no later start reads them. A data file that was changed after the unpacking is the program's own and isn't compared.
+- **In a copy**, such as a layer of a container image, the note is another file than the one it describes. Making the copy read all the files, so they count as whole.
+
+Three cases wait for the disk before the program starts:
+
+- **Without a name for the boot**, as in a container that has no `/proc`, there is nothing to note.
+- **With a memory limit below 256 MiB**, what was written could fill the memory before it is on the disk, and Linux would end the program. Each part of Node is then written out before the next one.
+- **A restored file** can't be covered by a note, whose new date would also cover what the program wrote before. The same goes for a Node that is put into Nub's own store, where others start from it that know nothing of the note.
+
+The boot is named by `/proc/sys/kernel/random/boot_id` on Linux, by `kern.bootsessionuuid` on macOS, and on Windows by the time at which the computer started. The note is next to the directory because launchers of earlier versions refuse a Node with another file beside it.
 
 ## Build-time code cache
 
@@ -132,6 +171,24 @@ The [[crates/nub-cli/src/compile/code_cache.rs#attach|cache builder]] runs the t
 The cache requires the same Node version, architecture, and V8 flags. Disabled, portable, or read-only caches, an unwritable cache directory, and missing or incompatible data skip packaged-cache installation. Node retains its normal source-loading fallback. SEA, inline, `--smol`, and cross-target artifacts do not use this optimization.
 
 The pack remains compressed in the extracted tree and is decompressed only when seeding a new cache. Builds include it when ESM sources total at least 256 KiB. Bytecode increases the executable and cache sizes in exchange for avoiding repeated compilation; application code is never evaluated during the build.
+
+## Code cache written after a start
+
+A program compiles its code on its first start and keeps the result for the later ones, in Node's own compile cache. It writes 100 ms after the start, or when it ends if that is sooner.
+
+Node alone writes only at the end of a program, and a server that is stopped by a signal has no such end. So the preamble asks Node to write early, once. The 100 ms begin when the program has nothing left to do at once, which is after a server has started to listen. What a program compiles later is written when it ends.
+
+For a large entry that isn't enough. Node takes a module's code cache right after compiling it, before the module has run, so the cache holds what V8 compiled while parsing. Each function that a start calls is compiled again on every start. V8 can give the cache of a `vm.Script` at any time, so [[crates/nub-cli/src/compile/entry_script.rs#split|the build moves the entry's body into one]]:
+
+- The module keeps the chunk's name, its static imports, its exports and its `import.meta`. It passes them to the script, which is one function around the chunk's own text. Lines keep their numbers, and a stack frame names the same URL.
+- An imported binding is read from the module's namespace object at each use, so it stays live and a called function gets no `this`.
+- An `import()` in the script goes through the module, so relative specifiers resolve against the entry and reach the single-executable hooks.
+
+A single-executable artifact keeps all of this under `$XDG_CACHE_HOME/nub`, else `~/.cache/nub`. Started without a home, as some services are, it keeps nothing, where Node by itself would use a folder under the temporary directory.
+
+The build never runs the program, so a cross-compiled artifact gains the same as a native one. The script's cache is one more file in Node's directory, whose name carries the Node version, the V8 flags, the architecture and the user. It ends in a checksum, because V8 trusts the bytes it is given and a power loss can leave a file without its content; one that fails the check is ignored and written again. Turning Node's compile cache off, or running under `NODE_V8_COVERAGE`, turns this off too.
+
+A chunk ships as the plain module when the script cannot mean the same thing: it reassigns an export, re-exports another module, calls `eval` directly, reads `arguments` outside a function, or is imported back by a chunk it statically imports. So do entries under 256 KiB, builds with source maps, `--smol` artifacts that carry no files, and targets below Node 22.3. An artifact with a build-time cache keeps that one, because its first start is faster with it.
 
 ## Process identity
 
@@ -144,32 +201,49 @@ For a launcher artifact that process is the launcher's own after `exec` on Unix,
 | `process.execPath` | outer compiled executable | the artifact, natively |
 | `process.argv[0]` | outer compiled executable | the artifact, natively |
 | `process.argv[1]` | extracted bundled entry | the artifact |
-| `process.argv0` | underlying Node argv0 | the artifact as invoked |
-| initial `process.title` | underlying Node process title | the artifact as invoked |
+| `process.argv0` | the artifact as invoked | the artifact as invoked |
+| initial `process.title` | the artifact as invoked | the artifact as invoked |
 | `process.execArgv` | actual underlying Node CLI flags | the blob's `execArgv` |
 
 A module that asks whether it is the program compares its own location with `process.argv[1]`, and bundling would answer wrongly in both containers: a chunk of a single-executable artifact is at a virtual path, and an extracted entry's chunk holds other modules too. So where a module can make that comparison, the entry reports the program's path as its `import.meta.url`, `import.meta.filename` or `__filename`, and another module in the program's own chunk reports a file of its own name beside it. An `import.meta.url` that a file is resolved against, `import.meta.dirname` and `__dirname` keep the chunk's place. `require.main === module` and `import.meta.main` are answered at build time. A CommonJS entry is also `process.mainModule`, with the `id` and `filename` Node gives it, for a program or a dependency that reads `require.main`.
 
-In a launcher artifact the compile preamble rewrites `process.execPath` and `process.argv[0]`, while `process.argv0` and the initial process title retain Node's native values. A single-executable artifact needs no rewrite of those: Node's native values already name the artifact, because it is the Node. Node leaves `process.argv[1]` as the command was typed, so the loader makes it the artifact's path.
+In a launcher artifact the compile preamble rewrites `process.execPath` and `process.argv[0]`. No script can set `process.argv0`, so the launcher starts Node by the name it was itself started by, which `ps` shows too. A program installed under several names tells them apart by it. Two cases keep another name: Windows, where a process can't be given one and both values are the path of `node.exe`, and a version manager's shim that a `--smol` artifact found on `PATH`. The shim reads its name to know which tool to run, so it gets `node`. A single-executable artifact needs no rewrite of those: Node's native values already name the artifact, because it is the Node. Node leaves `process.argv[1]` as the command was typed, so the loader makes it the artifact's path.
 
-Code written for Node starts `process.execPath` to run Node. Rollup asks it for a report with `-p` on Windows, and `update-notifier` starts its check script in the background a day after the first run. The program in Node's place would repeat the call in its own copy, and that one in the next, without end. `child_process.spawn`, `spawnSync`, `execFile` and `execFileSync` therefore read the arguments when a program names its own executable:
+Code written for Node starts `process.execPath` to run Node. Rollup asks it for a report with `-p` on Windows, and `update-notifier` starts its check script in the background a day after the first run. The program in Node's place would repeat the call in its own copy, and that one in the next, without end. `child_process.spawn`, `spawnSync`, `execFile` and `execFileSync` therefore read the arguments when a program names its own executable, with `process.execPath` or `process.argv0`:
 
 | Arguments | What starts |
 | --- | --- |
 | `-e` or `-p` with source that calls something or reads `process.`, or `--v8-options` | the underlying Node |
-| the absolute path of a `.js`, `.cjs` or `.mjs` file, or of a file with a Node shebang | the underlying Node |
+| a JavaScript or TypeScript file, by its ending | the underlying Node |
+| a path to a file with a Node shebang, or to `name` where `name.js` is there | the underlying Node |
 | the program's own path from `process.argv[1]`, then any arguments | the program, with those arguments |
 | anything else | the program, with every argument |
 
-Node's own options may come first in the first three. A bare `-p 3000`, a relative path and an option Node does not have stay the program's, because a program may take them itself. A command line that goes through a shell is not read. A limit on how often a program can start itself was not used: it would refuse a daemon that restarts itself, after months, on a start like any other.
+Node's own options may come first in the first four, with their values. A path is absolute or starts with `./` or `../`, and `options.cwd` is where a relative one begins. A bare `-p 3000`, a word like `build` and an option Node does not have stay the program's, because a program may take them itself, and a file with that name changes nothing. `--input-type` makes any source after `-e` Node's.
+
+Such a call gets the program's path in place of `process.argv0`, which is the name as it was typed and finds nothing from another folder. That name can be `node`, so a call whose arguments are the program's own is left as it is.
+
+The path of a script alone means Node, also when the program was given that path as an argument, and a program starts itself with `process.argv[1]` first, as it does under Node.
+
+With `shell: true` the arguments still come as a list and are read in the same way, and the paths put in are quoted if they need it. A command line in one string, as `exec` takes it, is not read. A limit on how often a program can start itself was not used: it would refuse a daemon that restarts itself, after months, on a start like any other.
 
 The `process.execArgv` array truthfully exposes the flags passed to the underlying Node, including the version-dependent flags and, when it is preloaded, the private bootstrap. It is runtime plumbing rather than a stable API. Combining the outer `process.execPath` with those underlying Node flags alone is not a plain-Node re-execution recipe.
 
 ## Forks and workers
 
-The compiled preamble patches both CommonJS and named ESM access to `child_process.fork()`. When `options.execPath` is omitted or falsy, the fork uses the captured underlying Node. A truthy explicit `execPath` remains authoritative.
+A child process of a compiled program is Node, although `process.execPath` names the program. `fork` is replaced for that, and so are the functions that start an executable by its path. How the child gets its Node depends on the container.
 
-Each fork prepends the canonical private bootstrap exactly once. Missing or falsy `execArgv` otherwise inherits the parent's actual Node flags; an explicit `execArgv` array retains its authored relative order after the bootstrap. The requested module must still exist at a runtime path because bundling does not preserve its source-tree path.
+**A launcher artifact** has the underlying Node as a file. A fork uses it when `options.execPath` is omitted, falsy or the program's own path. Any other `execPath` remains authoritative.
+
+**A `--smol` program that runs from memory** has that file too, but no entry to give it. When a program forks `process.argv[1]`, as `cluster` does, the child gets the `-e` script this process was started with.
+
+**A single executable** is its own Node, and Node gives it no way to run anything else: it drops the script from the command line and reads no flags there. So the program starts its own file again, with a note in the environment that says what the child is. The child's loader takes the note out before anything else runs. Then it runs the script, evaluates the source, or starts the program. Node's flags travel in `NODE_OPTIONS`, and V8's, which `NODE_OPTIONS` refuses, are set by the loader. `process.argv`, `process.execArgv` and `NODE_OPTIONS` read as they do under Node.
+
+A script that runs this way can start `process.execPath` through a shell, which carries no note. That child finds only a mark it inherited, and reads its arguments by the rule for [[compile-architecture#Process identity]]. It does so if the command is the program's path. A command by the program's name is the program.
+
+In a single executable the functions are replaced when the program first asks for `child_process` or `cluster`, because loading them costs almost two milliseconds. Three things stay different there. `--import` in front of `-e` is not run. An option that Node takes only on its command line, like `--test`, has no effect in a child. A preload from `NODE_OPTIONS` that loads `cluster` before the program does leaves it with Node's own `fork`.
+
+In a launcher artifact each fork prepends the canonical private bootstrap exactly once. Missing or falsy `execArgv` otherwise inherits the parent's actual Node flags; an explicit `execArgv` array retains its authored relative order after the bootstrap. The requested module must still exist at a runtime path because bundling does not preserve its source-tree path.
 
 For native `node:worker_threads.Worker`, an explicit `execArgv` retains Node's replacement semantics. A compiled static worker uses a generated wrapper that installs the bootstrap independently, so replacing native worker flags does not remove compiled initialization. The global `Worker` compatibility API merges explicit flags after inherited flags and normalizes the bootstrap to one leading copy.
 
@@ -185,19 +259,29 @@ A launcher that embeds a Node stores it under `compile-node/<version>-<hash>`, k
 
 The extracted app mirrors the source tree, rooted at the deepest directory holding the entry and every `--include`d path. A bundled module under that root that reads `__dirname` or `import.meta.dirname` gets the directory it had in the source, whenever the payload carries a file beside the chunks: an `--include`, an imported asset, or an unbundled package. A directory that holds only code is named in the manifest and created empty, because a path like `__dirname + "/../data"` resolves only through a directory that exists. A payload with no such file gives every module the entry's directory instead, which lets it run without being extracted. A dependency bundled into the entry's own chunk always gets the entry's directory.
 
+A program can find a file from its own folder by a name it computes, such as `` readFile(join(import.meta.dirname, "pages", `${name}.html`)) ``. The build can't tell which files those are, so it ships none of them and prints one note with the first place that does it. The note is limited to what can be missing:
+
+- The path starts from the module's own location, and a value follows the fixed part of it.
+- The folder that the fixed part leads to exists on the build machine.
+- The code is the program's own. A dependency that reads its files this way ships unbundled, with the files.
+- The command has no `--include`.
+
+[[crates/nub-cli/src/compile/own_folder.rs#Scan]] follows the module's location through its variables.
+
 A single-executable artifact extracts nothing, and still writes Node's compile cache — exactly as `node app.js` does.
 
 ## When unpacked files are removed
 
 Content-keyed directories pile up: every rebuild unpacks under a new key. An unpacked directory is removed once no program has started from it for 30 days and no running program holds it.
 
-[[crates/nub-core/src/unpacked.rs#clean_compiled]] applies the rule each time a launcher artifact starts and each time `nub compile` runs. The extracted runtime of each Nub version follows the same rule, applied when another version starts.
+[[crates/nub-core/src/unpacked.rs#clean_compiled]] applies the rule each time a launcher artifact starts and each time `nub compile` runs. The Node that [[compiled-executables#Startup#Build time|a build keeps for the next one]] and the extracted runtime of each Nub version follow the same rule, the latter when another version starts.
 
 The last start is the directory's own modification time, renewed at most once a day. The hold is a shared lock on the directory itself, which the system drops when the process ends, however it ends. Neither is enough alone: the date would remove the files of a server that has been up for over 30 days, and the lock would remove those of a program that isn't running right now.
 
 - **At a start** the launcher takes the lock first and checks the files after, so a removal that was already under way is noticed and the files are unpacked again. On Unix the lock's file descriptor stays open in the Node the launcher turns into. Node marks inherited descriptors close-on-exec, so the program's own children don't get it.
 - **What is held** is the extracted app and the extracted Node. `child_process.fork()` starts that Node directly, long after the launcher has gone. The hold ends with the program itself. What outlives it on Linux or macOS, like a daemon that a script started or a detached child, holds nothing and has only the date.
 - **A removal** needs the exclusive lock, renames the directory in one step, and deletes it under its new name. A directory whose lock can't be taken for any reason, including a file system without locks, stays. The same failure at a start is ignored.
+- **What an interrupted start left behind** goes as well. The launcher holds the directory it unpacks into, so one that nobody holds belongs to a start that was stopped. It is removed when it is ten minutes old, and after a day on a file system without locks.
 - **On Windows** a directory can't be locked. The start keeps a handle open instead, and a removal opens the directory exclusively and renames it through that handle. It also skips a directory with a running executable or loaded library in it: Windows allows the rename and then stops deleting part-way.
 - **Node's compile cache** has its own date and no lock, because Node starts without it too. A single-executable artifact has only this directory and doesn't renew its date.
 
@@ -206,6 +290,8 @@ A lock is visible on one machine only. When several machines, or a virtual machi
 ## Build-time and runtime resolution
 
 Build time settles TypeScript and JSX transformation, definitions, platform and architecture branches, tree-shaking, chunk layout, asset names, and static worker roots.
+
+An `--alias` target that starts with `./` or `../` is resolved against the directory the command runs in, the anchor `--include` uses, so one alias names one file whichever module imports it. A package target resolves from the importing module, and an absolute target is used as written. A key matches itself and its subpaths, or any specifier that fits its `*`; a key that ends in `/` matches only that exact spelling.
 
 Chunk layout is Rolldown's own: a payload with no static worker and no dynamic import is one chunk, and every extra file costs a start. CommonJS and authored ESM therefore share a chunk, and the chunk's scope declares no `require`: each CommonJS module's wrapper binds the chunk's loader as its own `require`, so a builtin or external `require()` left in a wrapped module resolves while an ESM module's `typeof require` stays `undefined`, as on plain Node. A file's module kind is Node's, not Rolldown's: the extension, then the package's `"type"`, then the file's own syntax, which makes a file an ES module when it holds an `import` or `export` that survives type erasure, `import.meta`, a top-level `await`, or a top-level `const` that takes one of the CommonJS wrapper's names. `nub <file>` asks the same function (`module_syntax` in `nub-phantom-core`). A `.ts` file whose tsconfig says `"module": "commonjs"` is CommonJS whatever statements it holds, as under `nub <file>`, unless it needs `import.meta` or a top-level `await`; one with an `export` stays unwrapped, so its `__dirname`, `__filename` and `require.main === module` are written in. Rolldown decides by `export`, then by any `module` or `exports` reference, then by extension and package, so wherever the two would differ the compiler appends the statement that settles it: an empty export, or a `module` reference that makes Rolldown wrap the file.
 
@@ -219,6 +305,8 @@ Runtime resolution is limited to deliberate exceptions. Packages named by `--ext
 
 A dependency's import of a package that is not installed is settled at build time when the dependency marks it optional: it sits in a `try` with a `catch`, it is an `import()` with a catch handler, or the dependency's manifest lists the package as optional. The import becomes a generated module that throws the error Node gives it, with the same code, when the import is reached. `require.resolve` and `import.meta.resolve` of that package get the same answer, and nothing is looked up on the machine the program runs on. The build prints what it left out. These stay refused: an import in the project's own files, one whose name is computed, one of a package that is installed and does not resolve, and a static import reached before the program starts. [[crates/nub-cli/src/compile/absent.rs#AbsentImports]] makes the generated modules.
 
+A missing file of a package's own, such as a `require("./dev")` for a file that was never published, stops the bundler even when the program never gets to that line. Nub can't tell whether it does, so the build is refused. The refusal names the package and `--unbundled`, which leaves the package's own `require` calls to Node.
+
 A specifier with a value in it is still settled at build time when it fixes the folder and the extension, as `` import(`./locales/${lang}.js`) `` does. Every file it can name is bundled, and the call becomes a lookup among them; a name with no file rejects with Node's `ERR_MODULE_NOT_FOUND`. `require` of the same shape works the same way in CommonJS, and falls back to the ordinary `require` for a name that is not in the table. [[crates/nub-cli/src/compile/known_imports.rs#Pattern]] holds the limits:
 
 - It starts with `./` or `../` and names a folder, or the start of a file name, before the first value. `` `./${name}.js` `` would take in every script beside the module.
@@ -227,6 +315,8 @@ A specifier with a value in it is still settled at build time when it fixes the 
 - A value that follows a `/` can contain a `/`, so files in subfolders match. Any other value stays within one name. `node_modules`, names starting with a dot, linked directories and `.d.ts` files never match.
 
 A fixed name called through `createRequire(import.meta.url)`, directly or through a variable, is resolved as a plain `require` of it is. When every use of the function was such a call, the call to `createRequire` and its import are taken out as well, because a module that still names it counts as one that can load anything by name, and that rules out the single-executable shape. One that resolves to nothing stays refused, and so does a relative call through any other local function named `require`. The native-addon transform separately removes the narrow generated-loader rebinding it can prove safe to remove.
+
+A function that does nothing but `import()` its one parameter, as in `const load = (name) => import(name)`, is written to keep a bundler for browsers away from what it loads. When the function stays inside its module and every use of it is a call with a fixed name, each call becomes the `import()` it stands for. A use that passes it a value, exports it or hands it on leaves it refused as computed, and so does a name that leads nowhere. [[crates/nub-cli/src/compile/known_imports.rs#Wrapper]] is the shape.
 
 A variable that only ever holds the `require` of a CommonJS module counts as that `require`.
 

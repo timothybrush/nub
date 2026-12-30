@@ -15,6 +15,7 @@
 //! native one in exactly two places, and both degrade to a weaker check rather
 //! than an error — see [`verify_artifact`] and [`prepare_node_bytes`].
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -39,11 +40,13 @@ mod assets;
 pub mod bundle;
 mod closure;
 mod code_cache;
+mod entry_script;
 mod external;
 mod http_import;
 mod icu;
 mod inject;
 mod inline;
+mod kept_node;
 mod known_imports;
 mod launcher;
 mod loaders;
@@ -52,7 +55,9 @@ mod metafile;
 mod names;
 mod native;
 mod native_layout;
+mod one_spelling;
 mod own_files;
+mod own_folder;
 mod program_path;
 mod sea;
 mod unbundlable;
@@ -72,7 +77,8 @@ pub struct CompileOptions {
     pub smol: bool,
     /// Explicit `--target`; `None` → infer from the project's pin chain.
     pub target: Option<String>,
-    pub platform: Option<String>,
+    /// `--platform`: one executable each, in this order. Empty is the host.
+    pub platform: Vec<String>,
     /// `--include`: paths embedded verbatim, never bundled or transformed.
     pub include: Vec<String>,
     /// `--exclude`: paths pruned from what `--include` selected.
@@ -93,7 +99,7 @@ pub struct CompileOptions {
     /// `--icu=<locales>`: the languages to keep in the embedded Node's ICU data.
     /// `None` — no flag, or a bare `--icu`, or `--icu=full` — keeps all ~700, which
     /// is the only setting that formats identically to the user's own `node`.
-    /// Ignored under `--smol`, which embeds no Node to trim.
+    /// Refused under `--smol`, which embeds no Node to trim.
     pub icu: Option<Vec<String>>,
     /// `--icon`: a Windows `.ico` to show on the executable. Windows-only because
     /// it is the only target whose format carries the icon in the file itself —
@@ -125,7 +131,7 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
     // closing success line reports the wait the user actually sat through rather
     // than the part of it this function happens to bracket.
     let started = std::time::Instant::now();
-    let target = resolve_platform(opts.platform.as_deref())?;
+    let targets = resolve_platforms(&opts.platform)?;
 
     // A typo'd entry costs one stat, so it is checked before anything that can
     // touch the network — a foreign target's launcher fetch would otherwise
@@ -134,6 +140,7 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
     if !entry_path.is_file() {
         bail!("entry file not found: {}", opts.entry);
     }
+    let node_flags = node_flags(&opts)?;
 
     // Refused rather than ignored, matching `--icon` and `--metadata`: `--smol`
     // embeds no Node, so there is no ICU data to trim and the artifact would run on
@@ -152,88 +159,259 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
     let from_files = read_define_files(&opts.define_file)?;
     opts.bundle.define.extend(from_files);
 
-    let entry_abs =
-        fs::canonicalize(entry_path).with_context(|| format!("resolving entry {}", opts.entry))?;
+    let entry_abs = bundle::canonicalize(entry_path)
+        .with_context(|| format!("resolving entry {}", opts.entry))?;
     let stem = entry_abs
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "app".into());
-    let out_path = opts
-        .out
-        .clone()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| default_output_path(&stem, &target));
-    reject_entry_output_alias(&entry_abs, &out_path)?;
-    reject_missing_output_parent(&out_path)?;
-    reject_directory_output(&out_path)?;
     // Read before the expensive work, so a bad path or a mislabelled file fails in
     // the first second rather than after a ~100 MB Node download.
-    let icon = load_icon(opts.icon.as_deref(), &target)?;
-    let version_info = load_version_info(
-        &opts.metadata,
-        entry_abs.parent().unwrap_or(Path::new(".")),
-        &out_path,
-        &target,
-    )?;
-    reject_non_windows_hide_console(opts.hide_console, &target)?;
+    reject_windows_options(&opts, &targets)?;
+    let icon = load_icon(opts.icon.as_deref())?;
+    let entry_dir = entry_abs.parent().unwrap_or(Path::new("."));
+    if let Some(out) = &opts.out {
+        reject_directory_output(Path::new(out))?;
+    }
+    let several = targets.len() > 1;
+    let outputs = targets
+        .iter()
+        .map(|target| {
+            let output = Output::plan(&opts, &stem, target, several);
+            reject_entry_output_alias(&entry_abs, &output.path)?;
+            reject_missing_output_parent(&output.path)?;
+            reject_directory_output(&output.path)?;
+            let version_info = load_version_info(&opts.metadata, entry_dir, &output.path, target)?;
+            Ok((output, version_info))
+        })
+        .collect::<Result<Vec<_>>>()?;
 
     // Printed here — after the cheap rejections, before the first step that can
     // take a visible amount of time. Everything above fails in the first second,
     // so an intro above them would announce a build that never started.
-    eprintln!(
-        "{}",
-        intro_line(
-            &opts.entry,
-            &out_path,
-            crate::cli::color_enabled(std::io::IsTerminal::is_terminal(&std::io::stderr()))
-        )
-    );
+    let color = crate::cli::color_enabled(std::io::IsTerminal::is_terminal(&std::io::stderr()));
+    if several {
+        eprintln!(
+            "{}\n",
+            several_intro_line(&opts.entry, targets.len(), color)
+        );
+        say_each_note_once();
+    } else {
+        eprintln!("{}", intro_line(&opts.entry, &outputs[0].0.path, color));
+    }
 
-    // 1. Resolve `--include`/`--exclude` BEFORE bundling: a typo'd include is a
-    //    sub-second failure, and paying for a full bundle first would hide that
-    //    behind the slowest step in the pipeline.
-    let entry_dir = entry_abs.parent().unwrap_or(Path::new("."));
+    // Resolve `--include`/`--exclude` BEFORE bundling: a typo'd include is a
+    // sub-second failure, and paying for a full bundle first would hide that
+    // behind the slowest step in the pipeline.
     let cwd = std::env::current_dir().context("resolving the current directory")?;
     let layout = assets::plan(entry_dir, &cwd, &opts.include, &opts.exclude)?;
+
+    // The exact target Node must be known BEFORE bundling: it decides which
+    // polyfills the preamble carries, and a static import cannot be tree-shaken
+    // away after the fact. Every platform's is resolved before the first build,
+    // because one of them may have no release of it.
+    let cache_root = discovery::cache_dir()
+        .context("no writable cache dir for compile-time Node provisioning")?;
+    // Every rebuild unpacks under a new key when it runs, and a single-executable
+    // program cleans up nothing itself.
+    nub_core::unpacked::clean_compiled(&cache_root, &[]);
+    let pin = determine_target(opts.target.as_deref(), entry_dir)?;
+    let gates = targets
+        .iter()
+        .map(|target| {
+            let (os, arch, musl) = dist_platform(target);
+            // Smol gates on the FLOOR, the oldest runtime it will accept, so a polyfill is
+            // dropped only when every Node the artifact can run on already has the global.
+            if opts.smol {
+                version_management::resolve_pin_floor_for_platform(
+                    &pin.0,
+                    os,
+                    arch,
+                    musl,
+                    &cache_root,
+                )
+            } else {
+                version_management::resolve_pin_for_platform(&pin.0, os, arch, musl, &cache_root)
+            }
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let shared = Shared {
+        entry_abs: &entry_abs,
+        cwd: &cwd,
+        layout: &layout,
+        cache_root: &cache_root,
+        pin: &pin,
+        icon: icon.as_deref(),
+        node_flags: &node_flags,
+    };
+    let width = outputs
+        .iter()
+        .map(|(output, _)| cells(&output.path.display().to_string()))
+        .max()
+        .unwrap_or(0);
+    let mut built = Vec::with_capacity(targets.len());
+    for (index, ((target, gate), (output, version_info))) in
+        targets.iter().zip(gates).zip(outputs).enumerate()
+    {
+        let (since, position) = if several {
+            let position = format!("{} of {}", index + 1, targets.len());
+            (
+                std::time::Instant::now(),
+                Some(format!("{position}, {}", target.triple())),
+            )
+        } else {
+            (started, None)
+        };
+        let live = LiveLine::start(position.as_deref());
+        let result = build(
+            &mut opts,
+            &shared,
+            *target,
+            gate,
+            &output,
+            version_info.as_deref(),
+            since,
+        );
+        // Cleared before anything below prints, on a failure too: the spinner would
+        // otherwise still be repainting over the rows it hands off to.
+        drop(live);
+        let (facts, runtime) = result.inspect_err(|_| {
+            if several {
+                eprintln!("{}", stopped_line(&output.path, color));
+            }
+        })?;
+        if let Some((headline, body)) = target_requirement(&facts.node_version, target) {
+            warn(
+                &headline,
+                &body.iter().map(String::as_str).collect::<Vec<_>>(),
+            );
+        }
+        if several {
+            eprintln!("{}", built_line(&output.path, width, &facts, color));
+        } else {
+            report_cross_compiled(target, facts.app_delivery);
+            report_resolved_build(&output.path, &facts, &runtime, target);
+        }
+        built.push((output, facts, runtime, *target));
+    }
+    if several {
+        report_several(&built);
+    }
+    Ok(0)
+}
+
+/// What every platform of one compile has in common, worked out once.
+struct Shared<'a> {
+    entry_abs: &'a Path,
+    cwd: &'a Path,
+    layout: &'a assets::Layout,
+    cache_root: &'a Path,
+    /// The Node version asked for: the parsed pin, its spelling, and where it came from.
+    pin: &'a (VersionPin, String, String),
+    icon: Option<&'a [u8]>,
+    /// `--node-options`, one flag each.
+    node_flags: &'a [String],
+}
+
+/// The files one platform's build writes.
+struct Output {
+    path: PathBuf,
+    metafile: Option<PathBuf>,
+    /// Goes into the name of every file, once more than one platform is built.
+    suffix: Option<String>,
+}
+
+impl Output {
+    fn plan(opts: &CompileOptions, stem: &str, target: &TargetPlatform, several: bool) -> Self {
+        let suffix = several.then(|| target.triple());
+        let path = match (&opts.out, &suffix) {
+            (Some(out), None) => PathBuf::from(out),
+            (None, None) => default_output_path(stem, target),
+            (out, Some(suffix)) => {
+                let out = Path::new(out.as_deref().unwrap_or(stem));
+                let name = out.file_name().unwrap_or_default().to_string_lossy();
+                // One `--out` names every platform's file, so the `.exe` a Windows
+                // build is asked for by name is not part of what they share.
+                let name = match name
+                    .len()
+                    .checked_sub(4)
+                    .and_then(|at| name.split_at_checked(at))
+                {
+                    Some((stem, end)) if end.eq_ignore_ascii_case(".exe") => stem,
+                    _ => &name,
+                };
+                out.with_file_name(format!("{name}-{suffix}{}", target.exe_suffix()))
+            }
+        };
+        let mut output = Self {
+            path,
+            metafile: None,
+            suffix,
+        };
+        output.metafile = opts.metafile.as_deref().map(|path| match path.file_name() {
+            Some(name) if several => path.with_file_name(output.companion(&name.to_string_lossy())),
+            _ => path.to_path_buf(),
+        });
+        output
+    }
+
+    /// The name of a file written beside the executable.
+    fn companion(&self, name: &str) -> String {
+        let Some(suffix) = &self.suffix else {
+            return name.to_string();
+        };
+        let stem = name
+            .strip_suffix(".mjs.map")
+            .or_else(|| name.rsplit_once('.').map(|(stem, _)| stem))
+            .filter(|stem| !stem.is_empty())
+            .unwrap_or(name);
+        format!("{stem}-{suffix}{}", &name[stem.len()..])
+    }
+}
+
+/// Bundle, link and verify one platform's executable.
+fn build(
+    opts: &mut CompileOptions,
+    shared: &Shared<'_>,
+    target: TargetPlatform,
+    gate_version: NodeVersion,
+    output: &Output,
+    version_info: Option<&[u8]>,
+    started: std::time::Instant,
+) -> Result<(BuildFacts, RuntimeSummary)> {
+    let Shared {
+        entry_abs,
+        cwd,
+        layout,
+        cache_root,
+        pin: (pin, raw, source),
+        icon,
+        node_flags,
+    } = *shared;
+    let entry_dir = entry_abs.parent().unwrap_or(Path::new("."));
+    let out_path = output.path.as_path();
+    // Both say something only a Windows executable has a place for, and one command
+    // can build for Windows and others.
+    let windows = target.format() == ContainerFormat::Pe;
+    let icon = icon.filter(|_| windows);
+    let hide_console = opts.hide_console && windows;
     // A bundled CommonJS module's `__dirname` has to land where the extraction dir
     // actually puts that module's directory, which only the layout knows.
-    //
-    // Both paths are `canonicalize`d, which on Windows yields the VERBATIM
-    // `\\?\C:\...` spelling while rolldown's module ids carry the ordinary one.
-    // `Path::strip_prefix` compares prefixes by variant and `VerbatimDisk != Disk`,
-    // so leaving them verbatim makes every offset silently `None` on a Windows
-    // build host. `canonicalize_for_bundler` exists for the same mismatch.
     opts.bundle.module_mirror = bundle::ModuleMirror::new(
-        bundle::strip_verbatim_prefix(layout.anchor.clone(), cfg!(windows)),
-        bundle::strip_verbatim_prefix(entry_dir.to_path_buf(), cfg!(windows)),
+        layout.anchor.clone(),
+        entry_dir.to_path_buf(),
         !layout.assets.is_empty(),
         Some(target.name_rules()),
     );
     opts.bundle.module_mirror.included = layout
         .assets
         .iter()
-        .map(|asset| bundle::strip_verbatim_prefix(asset.source.clone(), cfg!(windows)))
+        .map(|asset| asset.source.clone())
         .collect();
 
-    // The exact target Node must be known BEFORE bundling: it decides which
-    // polyfills the preamble carries, and a static import cannot be tree-shaken
-    // away after the fact. Resolved once here and reused by step 3.
     let shape = if opts.smol { Shape::Smol } else { Shape::Embed };
-    let cache_root = discovery::cache_dir()
-        .context("no writable cache dir for compile-time Node provisioning")?;
-    // Every rebuild unpacks under a new key when it runs, and a single-executable
-    // program cleans up nothing itself.
-    nub_core::unpacked::clean_compiled(&cache_root, &[]);
-    let (pin, raw, source) = determine_target(opts.target.as_deref(), entry_dir)?;
     let (os, arch, musl) = dist_platform(&target);
-    // Smol gates on the FLOOR, the oldest runtime it will accept, so a polyfill is
-    // dropped only when every Node the artifact can run on already has the global.
-    let gate_version = if opts.smol {
-        version_management::resolve_pin_floor_for_platform(&pin, os, arch, musl, &cache_root)?
-    } else {
-        version_management::resolve_pin_for_platform(&pin, os, arch, musl, &cache_root)?
-    };
-    let requirement = target_requirement(&gate_version, &target);
     opts.bundle.target_node = Some((
         gate_version.0.major,
         gate_version.0.minor,
@@ -265,19 +443,17 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
     //    branch dead-code-eliminates for the machine the artifact will run on,
     //    not the one it was built on.
     opts.bundle.auto_define = target_defines(&target);
+    opts.bundle.names_files = !opts.include.is_empty();
     // Native addons are embedded for the TARGET, and those same defines are what
     // make resolution pick the target's platform package rather than the host's.
     opts.bundle.native_target = Some(target);
-    // Held for the rest of `run`. Its `Drop` clears the line on every exit, the
-    // error paths included, so nothing can leave a spinner frozen above a report.
-    let live = LiveLine::start();
-    live.phase("bundling", &opts.entry);
-    let mut bundled = bundle::bundle_for_compile(&entry_abs, &opts.bundle, &cwd)?;
+    phase("bundling", &opts.entry);
+    let mut bundled = bundle::bundle_for_compile(entry_abs, &opts.bundle, cwd)?;
     // Written as soon as the bundle exists, not at the end: everything after this
     // point can fail on the network or on the target's launcher, and a report of
     // what the bundler produced is exactly what someone diagnosing a size problem
     // wants to keep from a run that did not finish.
-    if let (Some(path), Some(report)) = (&opts.metafile, &bundled.metafile) {
+    if let (Some(path), Some(report)) = (&output.metafile, &bundled.metafile) {
         write_metafile(path, report)?;
     }
     // The runtime resolve hook is decided AFTER the bundle: `--external` always
@@ -348,7 +524,7 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
         None
     };
     let mut entry_name = layout.bundle_path(&bundled.entry);
-    let mut app_files = assemble_app(&bundled, &layout, &worker_wrappers, &target)?;
+    let mut app_files = assemble_app(&bundled, layout, &worker_wrappers, &target)?;
     if shim_plan.needed() {
         // These land AFTER assemble_app's payload-name and collision gates. Safe
         // for the NAME gate because both are fixed constants legal on every
@@ -378,6 +554,7 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
     // `data:` URL. See `compile::inline`.
     let no_extract_inputs = inline::Inputs {
         sealed_module_graph,
+        opens_its_own_path: bundled.opens_its_own_path,
         worker_roots: bundled.worker_roots.len(),
         worker_wrappers: worker_wrappers.len() + usize::from(worker_scope.is_some()),
         // The mode, not whether one was asked for. The single-executable container
@@ -386,7 +563,6 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
         // `linked` is out of reach for both.
         sourcemap: opts.bundle.sourcemap,
         embeds_node: !opts.smol,
-        computes_module_specifier: bundled.app_computes_module_specifier,
         entry: &entry_name,
     };
     // WHICH CONTAINER: a Node single-executable application, or nub's launcher
@@ -407,14 +583,17 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
     // (`sea::supports_blob_exec_argv`), and `--smol` embeds no Node — a SEA IS a
     // Node, so a shape whose whole point is not carrying one cannot be one. Beyond
     // those, a payload that needs real filesystem paths (`--external`, a surviving
-    // computed `import()`, `--include`d files, a native addon, a traced worker
-    // chunk, a linked source map) still extracts, and the eligibility pass that
-    // decides is the one the inline shape already uses.
+    // computed `import()`, `--include`d files, a native addon, a module that opens its
+    // own file, a linked source map) still extracts, and the eligibility pass that
+    // decides is the one the inline shape already uses. So does a program with a stored
+    // option that a single executable doesn't honour: see `needs_a_started_node`.
     let sea_capable = !opts.smol && sea::supports_blob_exec_argv(&gate_version);
-    let sea_decline = if sea_capable {
-        inline::classify(&app_files, &no_extract_inputs, inline::Mode::Sea)?.err()
-    } else {
+    let sea_decline = if !sea_capable {
         None
+    } else if node_flags.iter().any(|flag| needs_a_started_node(flag)) {
+        Some(inline::Decline::NodeOption)
+    } else {
+        inline::classify(&app_files, &no_extract_inputs, inline::Mode::Sea)?.err()
     };
     let use_sea = sea_capable && sea_decline.is_none();
 
@@ -458,7 +637,7 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
         }
     };
     if !layout.assets.is_empty() {
-        live.phase("embedding", &format!("{} files", layout.assets.len()));
+        phase("embedding", &format!("{} files", layout.assets.len()));
     }
 
     // What did NOT get sealed into the bundle, collected for the closing block.
@@ -481,32 +660,29 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
     // 3. Resolve the Node version through nub run's SAME pin chain (so compile
     //    can't drift from run); --target overrides it. The pin context is the
     //    entry's project dir (walk up from there).
-    live.phase("runtime", "");
+    phase("runtime", "");
     let (node_version, provision_version, node, runtime_summary) = if opts.smol {
         // Smol bakes the oldest acceptable runtime as its bundling floor. The
         // manifest also retains an explicit range so discovery can enforce both
         // ends; other non-exact targets retain floor behavior.
         let floor = gate_version;
-        external::check_node_support(&floor, &source, &shim_plan)?;
+        external::check_node_support(&floor, source, &shim_plan)?;
         // What to DOWNLOAD when discovery finds nothing. Provisioning the floor
         // would fetch the oldest acceptable release — `--target 26` giving
         // 26.0.0 — so resolve the newest satisfying one here, where the dist
         // index is already reachable, and leave acceptance on the floor alone.
         // A resolution failure is not fatal: the launcher still has the floor.
-        let newest =
-            version_management::resolve_pin_for_platform(&pin, os, arch, musl, &cache_root)
-                .ok()
-                .filter(|newest| {
-                    provision_preference_is_usable(newest, &floor, shim_plan.needed())
-                });
+        let newest = version_management::resolve_pin_for_platform(pin, os, arch, musl, cache_root)
+            .ok()
+            .filter(|newest| provision_preference_is_usable(newest, &floor, shim_plan.needed()));
         let summary = RuntimeSummary {
             fact: format!(
                 "Node {}, not embedded",
-                non_exact_spec(&pin, &raw).unwrap_or_else(|| floor.to_string())
+                non_exact_spec(pin, raw).unwrap_or_else(|| floor.to_string())
             ),
             provenance: format!(
                 "{source}; {}{}",
-                smol_runtime_policy(&pin, &floor),
+                smol_runtime_policy(pin, &floor),
                 newest
                     .as_ref()
                     .map(|n| format!(", provisioning {n}"))
@@ -521,12 +697,12 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
         // provisioning prints the `Using Node.js … (resolved from …)` line, the
         // same surface nub run uses.)
         let exact = gate_version;
-        external::check_node_support(&exact, &source, &shim_plan)?;
+        external::check_node_support(&exact, source, &shim_plan)?;
         let node = build_node_blob(
             &exact,
             &target,
-            &cache_root,
-            &source,
+            cache_root,
+            source,
             opts.icu.as_deref(),
             if use_sea {
                 NodeDelivery::Verbatim
@@ -562,6 +738,25 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
     } else {
         false
     };
+    // The packaged cache already spares a first start the compiling, which a cache that
+    // the first start writes can't.
+    if !has_code_cache
+        && !inline_app
+        && opts.bundle.sourcemap == bundle::SourcemapMode::None
+        && entry_script::supported(opts.bundle.target_node)
+    {
+        let container = if use_sea {
+            entry_script::Container::SingleExecutable
+        } else {
+            entry_script::Container::Extracted
+        };
+        entry_script::apply(
+            &mut app_files,
+            &layout.bundle_path(&bundled.entry),
+            container,
+            entry_script::MIN_SOURCE_BYTES,
+        );
+    }
     // The directories no file creates. The key below leaves them out: each is named
     // in the text of the chunk that asked for it, so it cannot change alone.
     let app_dirs: Vec<String> = bundled
@@ -582,8 +777,7 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
     // happens to emit. Per file rather than per region because `nub_core::compile`
     // is a pure container that does no compression of its own — the same split the
     // Node blob already uses, and it lets the launcher decode only the files it
-    // actually extracts. Level 19 matches the Node blob; the app region is small
-    // enough that the time is not noticeable next to the ~107 MB one.
+    // actually extracts.
     // An inline payload takes BROTLI instead, because the code that decompresses it
     // is the artifact's own JavaScript: `zlib.zstdDecompressSync` is missing on Node
     // 23.5 and 23.6 while brotli is on every supported version. Nothing in Rust ever
@@ -606,11 +800,16 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
     } else {
         // One compressor per thread, reused across the files it takes, and always the
         // one-shot call. `zstd::encode_all` is the STREAMING encoder: it cannot see the
-        // input's length, so at level 19 every call sets up tables for the largest one,
+        // input's length, so at a high level every call sets up tables for the largest one,
         // tens of megabytes, and a package shipped as files paid that once per file.
-        app_files
-            .into_par_iter()
-            .map_init(zstd::bulk::Compressor::default, |compressor, file| {
+        //
+        // The largest first, so that no thread starts on one when the others are done.
+        let mut queue: Vec<_> = app_files.into_iter().enumerate().collect();
+        queue.sort_by_key(|(_, file)| std::cmp::Reverse(file.bytes.len()));
+        let mut packed = queue
+            .into_iter()
+            .par_bridge()
+            .map_init(zstd::bulk::Compressor::default, |compressor, (at, file)| {
                 // The length the LAUNCHER will find on disk, so it is read before
                 // anything below can compress or move these bytes.
                 let plain_size = file.bytes.len() as u64;
@@ -631,21 +830,24 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
                     let level = if has_code_cache && file.name == code_cache::PACK_NAME {
                         1
                     } else {
-                        19
+                        APP_LEVEL
                     };
                     compressor
                         .set_compression_level(level)
                         .and_then(|()| compressor.compress(&file.bytes))
                         .with_context(|| format!("zstd-compressing {}", file.name))?
                 };
-                Ok::<_, anyhow::Error>(nub_core::compile::AppFile {
+                let file = nub_core::compile::AppFile {
                     name: file.name,
                     plain_size: Some(plain_size),
                     bytes,
                     executable: file.executable,
-                })
+                };
+                Ok::<_, anyhow::Error>((at, file))
             })
-            .collect::<Result<_>>()?
+            .collect::<Result<Vec<_>>>()?;
+        packed.sort_by_key(|(at, _)| *at);
+        packed.into_iter().map(|(_, file)| file).collect()
     };
 
     // 4. Manifest + payload.
@@ -654,11 +856,11 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
         entry: entry_name,
         node_version: node_version.to_string(),
         provision_version: provision_version.map(|v| v.to_string()).unwrap_or_default(),
-        smol_exact_target: opts.smol && smol_requires_exact_target(&pin),
+        smol_exact_target: opts.smol && smol_requires_exact_target(pin),
         // `node_version` IS the gate the bundle was stripped against, so it is
         // the only correct thing to judge the range against here.
         smol_version_range: if opts.smol {
-            smol_version_range(&pin, &node_version)
+            smol_version_range(pin, &node_version)
         } else {
             String::new()
         },
@@ -669,13 +871,14 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
         node_sha256: node.sha256,
         node_blake3: node.blake3,
         node_size: node.size,
+        node_frames: node.frames,
         node_icu: node.icu,
         app_compressed: !inline_app,
         app_sha256: app_sha,
         app_dirs,
         minify: opts.bundle.minify,
-        install_message: Some(install_message(&opts)),
-        node_flags: node_flags(&opts)?,
+        install_message: Some(install_message(opts)),
+        node_flags: node_flags.to_vec(),
         // Sealed only when Node can parse no module the bundler did not. Two
         // channels can hand runtime Node a file it never saw: the shim plan
         // (`--external` packages, surviving computed `import()`) and ANY
@@ -689,7 +892,7 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
         // The launcher's half of `--hide-console`. The PE subsystem flip below
         // only stops Windows giving the LAUNCHER a console; this is what stops it
         // giving one to the Node it spawns.
-        hide_console: opts.hide_console,
+        hide_console,
         inline_app,
         // An inline payload runs the bootstrap as `-e` and has no preload to save.
         // A shim build keeps the preload: its generated entry and hook are the
@@ -714,9 +917,9 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
     // 5. Build and verify a staged artifact before replacing the requested
     // destination. A late signing/permission/static/native-probe failure must
     // never truncate a previously good executable at `--out`.
-    live.phase("linking", &target.triple());
-    let staged_maps = stage_detached_maps(&bundled, &out_path)?;
-    let staged = StagedArtifact::new(&out_path, "artifact")?;
+    phase("linking", &target.triple());
+    let staged_maps = stage_detached_maps(&bundled, output)?;
+    let staged = StagedArtifact::new(out_path, "artifact")?;
     let sea_blob_len = if use_sea {
         let blob = sea::build_blob(&sea::Inputs {
             app_files: &app_files,
@@ -732,9 +935,9 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
             &target,
             &node.blob,
             &blob,
-            icon.as_deref(),
-            version_info.as_deref(),
-            opts.hide_console,
+            icon,
+            version_info,
+            hide_console,
             staged.path(),
         )
         .with_context(|| format!("writing {}", staged.path().display()))?;
@@ -744,9 +947,9 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
             &target,
             &template,
             &payload,
-            icon.as_deref(),
-            version_info.as_deref(),
-            opts.hide_console,
+            icon,
+            version_info,
+            hide_console,
             staged.path(),
         )
         .with_context(|| format!("writing {}", staged.path().display()))?;
@@ -754,7 +957,7 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
     };
     set_executable(staged.path())?;
     sync_file(staged.path())?;
-    live.phase("verifying", "");
+    phase("verifying", "");
     if use_sea {
         // The entry's own length, which the self-probe compares against what the
         // artifact's `sea.getRawAsset` hands back. `build_blob` has already
@@ -770,18 +973,13 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
             &manifest.entry,
             entry_len,
             &target,
-            version_info.as_deref(),
-            opts.hide_console,
+            version_info,
+            hide_console,
         )?;
     } else {
-        verify_artifact(
-            staged.path(),
-            &target,
-            version_info.as_deref(),
-            opts.hide_console,
-        )?;
+        verify_artifact(staged.path(), &target, version_info, hide_console)?;
     }
-    staged.publish(&out_path)?;
+    staged.publish(out_path)?;
 
     // Detached maps are optional debugging companions rather than part of the
     // executable's atomic replacement. They were staged before the binary became
@@ -789,19 +987,7 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
     // warns (the verified executable remains usable) and removes its temp file.
     publish_detached_maps(staged_maps);
 
-    // Cleared HERE, explicitly, rather than left to the end of the scope. `Drop`
-    // would run after the block below has already printed, so the spinner would
-    // still be repainting over the rows it is supposed to hand off to.
-    drop(live);
-
-    if let Some((headline, body)) = requirement {
-        warn(
-            &headline,
-            &body.iter().map(String::as_str).collect::<Vec<_>>(),
-        );
-    }
-
-    let size = fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+    let size = fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
     let facts = BuildFacts {
         size,
         // The COMPRESSED contribution of each region, which is what occupies the
@@ -830,15 +1016,15 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
         // size is a function of the final image, which nothing before the write
         // knows. A failure to read it back is not worth failing a verified build
         // over — the component simply reports zero and goes unnamed.
-        signature_bytes: inject::code_signature_size_of(target.format(), &out_path).unwrap_or(0),
+        signature_bytes: inject::code_signature_size_of(target.format(), out_path).unwrap_or(0),
         shipped,
         deferred: bundled.dynamic_import_sites,
         app_delivery,
-        report: opts.metafile.clone(),
+        report: output.metafile.clone(),
+        node_version,
         elapsed: started.elapsed(),
     };
-    report_resolved_build(&out_path, &facts, &runtime_summary, &target);
-    Ok(0)
+    Ok((facts, runtime_summary))
 }
 
 /// What the machine that runs the artifact must have installed before its Node starts.
@@ -912,21 +1098,31 @@ fn report_resolved_build(
     target: &TargetPlatform,
 ) {
     let color = crate::cli::color_enabled(std::io::IsTerminal::is_terminal(&std::io::stderr()));
-    let rows = resolved_build_rows(out_path, facts, runtime_summary, target);
+    eprintln!();
+    print_rows(
+        &resolved_build_rows(out_path, facts, runtime_summary, target),
+        color,
+    );
+    eprintln!();
+    eprintln!("{}", success_line(out_path, facts.elapsed, color));
+}
+
+/// Labels with their values, each value in the weights it is drawn in.
+type Rows = Vec<(&'static str, Spans)>;
+type Spans = Vec<(String, Ink)>;
+
+fn print_rows(rows: &Rows, color: bool) {
     // Sized from the widest label PRESENT rather than from a constant: the
     // optional rows mean the set differs between builds, so a fixed width would
     // either strand a gap on a narrow block or collide on a wide one. That is what
     // `install_report.rs::render_block` does, for the same reason.
     let width = rows.iter().map(|(label, _)| label.len()).max().unwrap_or(0);
     let cols = stderr_cols();
-    eprintln!();
     for (label, spans) in rows {
-        for line in render_row(label, &spans, width, cols, color) {
+        for line in render_row(label, spans, width, cols, color) {
             eprintln!("{line}");
         }
     }
-    eprintln!();
-    eprintln!("{}", success_line(out_path, facts.elapsed, color));
 }
 
 /// The line that opens a compile, and the one thing here that survives in the
@@ -981,6 +1177,116 @@ fn success_line(out_path: &Path, elapsed: std::time::Duration, color: bool) -> S
         paint(&out_path.display().to_string(), Ink::Accent, color),
         paint(&format_elapsed(elapsed), Ink::Muted, color),
     )
+}
+
+/// [`intro_line`] for more than one platform. Each file is named as it is finished.
+fn several_intro_line(entry: &str, platforms: usize, color: bool) -> String {
+    format!(
+        "{} {} compiling {entry} for {platforms} platforms",
+        banner(color),
+        paint("·", Ink::Muted, color),
+    )
+}
+
+/// One finished executable of several. The names share a width, so the sizes line up.
+fn built_line(out_path: &Path, width: usize, facts: &BuildFacts, color: bool) -> String {
+    let name = out_path.display().to_string();
+    let pad = " ".repeat(width.saturating_sub(cells(&name)));
+    format!(
+        "{} compiled {}{pad}  {:>8} in {}",
+        paint_success(color),
+        paint(&name, Ink::Accent, color),
+        mb(facts.size),
+        paint(&format_elapsed(facts.elapsed), Ink::Muted, color),
+    )
+}
+
+/// Which of several platforms the error printed next is about. The ones above it are
+/// finished and stay.
+fn stopped_line(out_path: &Path, color: bool) -> String {
+    let mark = if color {
+        "\x1b[31m\x1b[1m✗\x1b[22m\x1b[39m"
+    } else {
+        "✗"
+    };
+    format!("{mark} stopped at {}", out_path.display())
+}
+
+/// The closing block for several platforms: what [`report_resolved_build`] says about
+/// one, with a row they agree on written once.
+fn report_several(built: &[(Output, BuildFacts, RuntimeSummary, TargetPlatform)]) {
+    let color = crate::cli::color_enabled(std::io::IsTerminal::is_terminal(&std::io::stderr()));
+    let each: Vec<(String, Rows)> = built
+        .iter()
+        .map(|(output, facts, runtime, target)| {
+            (
+                target.triple(),
+                resolved_build_rows(&output.path, facts, runtime, target),
+            )
+        })
+        .collect();
+    eprintln!();
+    print_rows(&shared_rows(&each), color);
+    let foreign: Vec<String> = built
+        .iter()
+        .filter(|(.., target)| !target.is_host())
+        .map(|(.., target)| target.triple())
+        .collect();
+    if !foreign.is_empty() {
+        eprintln!(
+            "\nnote: checked without starting them, because this machine can't: {}",
+            foreign.join(", ")
+        );
+    }
+}
+
+/// The rows of several builds as one block. `output` and `platform` are on each build's
+/// own line already; of the rest, a value that not every platform has says which do.
+fn shared_rows(each: &[(String, Rows)]) -> Rows {
+    let mut labels: Vec<&'static str> = Vec::new();
+    for (label, _) in each.iter().flat_map(|(_, rows)| rows) {
+        if !matches!(*label, "output" | "platform") && !labels.contains(label) {
+            labels.push(label);
+        }
+    }
+    let mut merged = Rows::new();
+    for label in labels {
+        let mut values: Vec<(&Spans, Vec<&str>)> = Vec::new();
+        for (triple, rows) in each {
+            let Some((_, spans)) = rows.iter().find(|(name, _)| *name == label) else {
+                continue;
+            };
+            match values.iter_mut().find(|(seen, _)| *seen == spans) {
+                Some((_, on)) => on.push(triple),
+                None => values.push((spans, vec![triple])),
+            }
+        }
+        for (index, (spans, on)) in values.into_iter().enumerate() {
+            let mut spans = spans.clone();
+            // A report's own name says which platform it is for.
+            if on.len() < each.len() && label != "report" {
+                spans.push((format!("  {}", on.join(", ")), Ink::Muted));
+            }
+            merged.push((if index == 0 { label } else { "" }, spans));
+        }
+    }
+    merged
+}
+
+/// Say that a program for another platform was checked without starting it.
+fn report_cross_compiled(target: &TargetPlatform, delivery: AppDelivery) {
+    if target.is_host() {
+        return;
+    }
+    let triple = target.triple();
+    let part = match delivery {
+        AppDelivery::Sea => "blob",
+        _ => "payload",
+    };
+    eprintln!(
+        "note: cross-compiled for {triple} — {part} verified statically; the run-it \
+         self-check needs a {triple} host"
+    );
 }
 
 /// The product banner: magenta-bold `nub`, then the dim version.
@@ -1216,7 +1522,7 @@ fn resolved_build_rows(
     facts: &BuildFacts,
     runtime_summary: &RuntimeSummary,
     target: &TargetPlatform,
-) -> Vec<(&'static str, Vec<(String, Ink)>)> {
+) -> Rows {
     let mut rows = vec![
         (
             "output",
@@ -1238,7 +1544,7 @@ fn resolved_build_rows(
             // `--platform` the os-arch pair, so a row labelled `target` showing a
             // triple names one flag while answering for the other — and the Node
             // version `--target` really does set is on the row above. The internal
-            // binding is `let target = resolve_platform(opts.platform)`, which is
+            // binding is `target`, out of `resolve_platforms(&opts.platform)`, which is
             // where the confusion came from.
             "platform",
             if target.is_host() {
@@ -1387,7 +1693,7 @@ const PHASE_WIDTH: usize = 11;
 /// sentence buys nothing but churn in the signatures in between. aube reaches for
 /// the same shape and for the same reason (`progress::safe_eprintln`).
 ///
-/// Only `run` writes it, once, and only through [`LiveLine::start`].
+/// Only `run` writes it, once per platform, and only through [`LiveLine::start`].
 static LIVE: std::sync::Mutex<Option<std::sync::Arc<clx::progress::ProgressJob>>> =
     std::sync::Mutex::new(None);
 
@@ -1423,6 +1729,31 @@ pub(crate) fn phase(verb: &str, detail: &str) {
 /// to come through here. With no live line — redirected output, `NO_COLOR`, a
 /// call from a test — it is exactly `eprintln!`.
 pub(crate) fn note(line: &str) {
+    if first_time(line) {
+        say(line);
+    }
+}
+
+/// What [`note`] has said, while one command builds for several platforms. Most of it is
+/// about the program rather than one platform, and would be repeated for each.
+static SAID: std::sync::Mutex<Option<BTreeSet<String>>> = std::sync::Mutex::new(None);
+
+fn say_each_note_once() {
+    if let Ok(mut said) = SAID.lock() {
+        *said = Some(BTreeSet::new());
+    }
+}
+
+fn first_time(line: &str) -> bool {
+    match SAID.lock() {
+        Ok(mut said) => said
+            .as_mut()
+            .is_none_or(|said| said.insert(line.to_string())),
+        Err(_) => true,
+    }
+}
+
+fn say(line: &str) {
     match LIVE.lock() {
         Ok(guard) => match guard.as_ref() {
             Some(job) => job.println(line),
@@ -1485,9 +1816,7 @@ impl Tier {
 /// build, not a problem with it.
 pub(crate) fn warn(headline: &str, body: &[&str]) {
     let color = crate::cli::color_enabled(std::io::IsTerminal::is_terminal(&std::io::stderr()));
-    for line in diagnostic_lines(Tier::Warn, headline, body, stderr_cols(), color) {
-        note(&line);
-    }
+    note(&diagnostic_lines(Tier::Warn, headline, body, stderr_cols(), color).join("\n"));
 }
 
 /// Report a failed build, and hand back the exit code it should carry.
@@ -1505,7 +1834,7 @@ pub(crate) fn warn(headline: &str, body: &[&str]) {
 pub(crate) fn report_error(err: &anyhow::Error) -> i32 {
     let color = crate::cli::color_enabled(std::io::IsTerminal::is_terminal(&std::io::stderr()));
     for line in error_lines(err, stderr_cols(), color) {
-        note(&line);
+        say(&line);
     }
     1
 }
@@ -1665,7 +1994,8 @@ fn wrapped(text: &str, indent: usize, cols: usize) -> Vec<String> {
 }
 
 impl LiveLine {
-    fn start() -> Self {
+    /// `position` says which of several platforms is being built.
+    fn start(position: Option<&str>) -> Self {
         if !crate::cli::color_enabled(std::io::IsTerminal::is_terminal(&std::io::stderr())) {
             return Self(None);
         }
@@ -1673,9 +2003,13 @@ impl LiveLine {
         // than a spinner. 80 ms is ora's cadence. The setting is process-global,
         // and `nub compile` owns the only progress job in this process.
         clx::progress::set_interval(std::time::Duration::from_millis(80));
+        let header = match position {
+            Some(position) => format!("{} · {position}", banner(true)),
+            None => banner(true),
+        };
         let job = clx::progress::ProgressJobBuilder::new()
             .body("{{header}}  {{ spinner() }} {{phase}}{{detail}}")
-            .prop("header", &banner(true))
+            .prop("header", &header)
             .prop("phase", &Self::phase_field("bundling"))
             .prop("detail", &String::new())
             // The line is transient by construction: at teardown the job flips to
@@ -1687,13 +2021,6 @@ impl LiveLine {
             *slot = Some(job.clone());
         }
         Self(Some(job))
-    }
-
-    /// Move to a phase, with an optional detail after it.
-    fn phase(&self, verb: &str, detail: &str) {
-        if self.0.is_some() {
-            phase(verb, detail);
-        }
     }
 
     /// Pad on the PLAIN verb, so the trailing spaces land outside the color span
@@ -1769,6 +2096,8 @@ struct BuildFacts {
     app_delivery: AppDelivery,
     /// Where `--metafile` wrote the build report, if it was asked for.
     report: Option<PathBuf>,
+    /// The version the bundle was stripped against: the floor under `--smol`.
+    node_version: NodeVersion,
     elapsed: std::time::Duration,
 }
 
@@ -1820,19 +2149,38 @@ fn write_metafile(path: &Path, report: &metafile::Metafile) -> Result<()> {
 
 // ---- target platform ----------------------------------------------------------
 
-/// Resolve `--platform` into the target, defaulting to the host.
-fn resolve_platform(platform: Option<&str>) -> Result<TargetPlatform> {
-    match platform {
-        Some(token) => TargetPlatform::parse(token).ok_or_else(|| {
+/// Resolve every `--platform`, defaulting to the host. A platform given twice is built once.
+fn resolve_platforms(tokens: &[String]) -> Result<Vec<TargetPlatform>> {
+    if tokens.is_empty() {
+        let host = TargetPlatform::host().context(
+            "this host is not one of nub's compile targets — pass --platform <triple> explicitly",
+        )?;
+        return Ok(vec![host]);
+    }
+    let mut targets = Vec::with_capacity(tokens.len());
+    for token in tokens {
+        let target = TargetPlatform::parse(token).ok_or_else(|| {
+            let hint = if token.contains(',') {
+                "\n\x20\x20To build for several, repeat the flag: --platform linux-x64 --platform darwin-arm64"
+            } else {
+                ""
+            };
             anyhow!(
-                "unknown --platform {token:?}. Supported: {}",
+                "unknown --platform {token:?}. Supported: {}{hint}",
                 SUPPORTED_TRIPLES.join(", ")
             )
-        }),
-        None => TargetPlatform::host().context(
-            "this host is not one of nub's compile targets — pass --platform <triple> explicitly",
-        ),
+        })?;
+        if !targets.contains(&target) {
+            targets.push(target);
+        }
     }
+    Ok(targets)
+}
+
+/// The platforms as a refusal names them.
+fn triples(targets: &[TargetPlatform]) -> String {
+    let names: Vec<String> = targets.iter().map(TargetPlatform::triple).collect();
+    names.join(", ")
 }
 
 fn default_output_path(stem: &str, target: &TargetPlatform) -> PathBuf {
@@ -1886,6 +2234,46 @@ fn reject_directory_output(out: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Refuse `--icon`, `--metadata` and `--hide-console` when no platform is Windows.
+///
+/// Refused rather than ignored: only a Windows executable has a place for any of them,
+/// so a flag that did nothing would look like one that worked until someone ran the
+/// file. With Windows among several platforms, its executable takes them and the
+/// others are built without.
+///
+/// The host is not checked. All three are byte editing, so they work from any machine.
+fn reject_windows_options(opts: &CompileOptions, targets: &[TargetPlatform]) -> Result<()> {
+    if targets
+        .iter()
+        .any(|target| target.format() == ContainerFormat::Pe)
+    {
+        return Ok(());
+    }
+    let targets = triples(targets);
+    if opts.icon.is_some() {
+        bail!(
+            "--icon applies to Windows executables, and this build targets {targets}.\n\
+             \x20\x20macOS takes an icon from the surrounding .app bundle and Linux from a \
+             .desktop entry, neither of which is part of a single-file artifact."
+        );
+    }
+    if !opts.metadata.is_empty() {
+        bail!(
+            "--metadata sets Windows executable metadata, and this build targets {targets}.\n\
+             \x20\x20Only the PE format carries these fields inside the executable."
+        );
+    }
+    if opts.hide_console {
+        bail!(
+            "--hide-console applies to Windows executables, and this build targets {targets}.\n\
+             \x20\x20A console window is a Windows concept: macOS and Linux start a program \
+             from a terminal that already exists, and neither Mach-O nor ELF carries anything \
+             that would suppress one."
+        );
+    }
+    Ok(())
+}
+
 /// Read `--icon`, refusing anything that would produce a Windows executable with
 /// a broken resource directory.
 ///
@@ -1893,21 +2281,8 @@ fn reject_directory_output(out: &Path) -> Result<()> {
 /// PNG is the ordinary mistake — every image tool will happily save one under a
 /// `.ico` name — and libsui would embed it into a resource Windows then declines
 /// to draw, which is invisible until someone opens Explorer on another machine.
-///
-/// Windows is the only target that carries an icon inside the executable at all,
-/// so the flag is refused elsewhere instead of being accepted and ignored. Unlike
-/// Bun, which documents its icon flag as unusable when cross-compiling because it
-/// calls Windows APIs, this is byte editing and works from any host.
-fn load_icon(icon: Option<&Path>, target: &TargetPlatform) -> Result<Option<Vec<u8>>> {
+fn load_icon(icon: Option<&Path>) -> Result<Option<Vec<u8>>> {
     let Some(path) = icon else { return Ok(None) };
-    if target.format() != ContainerFormat::Pe {
-        bail!(
-            "--icon applies to Windows executables, and this build targets {}.\n\
-             \x20\x20macOS takes an icon from the surrounding .app bundle and Linux from a \
-             .desktop entry, neither of which is part of a single-file artifact.",
-            target.triple()
-        );
-    }
     let bytes =
         fs::read(path).with_context(|| format!("reading the --icon file {}", path.display()))?;
     // Reserved=0, type=1 (icon). A cursor file is type 2 and is otherwise identical.
@@ -1931,29 +2306,6 @@ fn supports_standalone_preamble(target: Option<(u64, u64, u64)>) -> bool {
     matches!(target, Some((major, minor, _)) if major > 22 || (major == 22 && minor >= 3))
 }
 
-/// Refuse `--hide-console` for a target whose format has no subsystem field.
-///
-/// Refused rather than ignored, matching `--icon` and `--metadata`: the whole
-/// point of the flag is that nothing is shown, so accepting it on a target that
-/// cannot honor it would be indistinguishable from it working right up until
-/// someone ran the binary.
-///
-/// The HOST is not checked, only the target. Everything the flag does is byte
-/// editing plus one payload field, so a hidden Windows binary cross-compiles
-/// from macOS or Linux exactly like an icon does.
-fn reject_non_windows_hide_console(hide_console: bool, target: &TargetPlatform) -> Result<()> {
-    if hide_console && target.format() != ContainerFormat::Pe {
-        bail!(
-            "--hide-console applies to Windows executables, and this build targets {}.\n\
-             \x20\x20A console window is a Windows concept: macOS and Linux start a program \
-             from a terminal that already exists, and neither Mach-O nor ELF carries anything \
-             that would suppress one.",
-            target.triple()
-        );
-    }
-    Ok(())
-}
-
 /// Build the Windows version resource — the fields Explorer's Details tab shows
 /// and `(Get-Item app.exe).VersionInfo` reads.
 ///
@@ -1964,24 +2316,13 @@ fn reject_non_windows_hide_console(hide_console: bool, target: &TargetPlatform) 
 /// field and `Key=` drops one, the same spelling by which an empty
 /// `--install-message` suppresses the first-run notice.
 ///
-/// Refused rather than ignored on a non-Windows target, matching `--icon`: no
-/// other container format carries these fields, so accepting the flag would
-/// silently produce a binary without them. The package.json DEFAULTS are not
-/// refused — they are implicit, and erroring on a Linux build because a project
-/// has a `name` would be absurd.
+/// `None` for a platform that isn't Windows, which carries no such resource.
 fn load_version_info(
     metadata: &[String],
     entry_dir: &Path,
     out_path: &Path,
     target: &TargetPlatform,
 ) -> Result<Option<Vec<u8>>> {
-    if !metadata.is_empty() && target.format() != ContainerFormat::Pe {
-        bail!(
-            "--metadata sets Windows executable metadata, and this build targets {}.\n\
-             \x20\x20Only the PE format carries these fields inside the executable.",
-            target.triple()
-        );
-    }
     if target.format() != ContainerFormat::Pe {
         return Ok(None);
     }
@@ -2131,7 +2472,7 @@ fn paths_alias(entry: &Path, out: &Path) -> Result<bool> {
     if out == entry {
         return Ok(true);
     }
-    if fs::canonicalize(&out).is_ok_and(|resolved| resolved == entry) {
+    if bundle::canonicalize(&out).is_ok_and(|resolved| resolved == entry) {
         return Ok(true);
     }
     #[cfg(unix)]
@@ -2257,6 +2598,28 @@ fn node_flags(opts: &CompileOptions) -> Result<Vec<String>> {
         }
     }
     Ok(flags)
+}
+
+/// Whether only a Node started as usual honours this stored option. A single executable
+/// ignores `--import` and `--loader`, and reads an env file without setting its variables.
+/// The others act on the start that checks a build: they read a file that only the folder
+/// the program runs in has, or wait for a debugger.
+fn needs_a_started_node(option: &str) -> bool {
+    let name = option.split('=').next().unwrap_or(option).replace('_', "-");
+    matches!(
+        name.as_str(),
+        "--config-file"
+            | "--env-file"
+            | "--env-file-if-exists"
+            | "--experimental-config-file"
+            | "--experimental-default-config-file"
+            | "--experimental-loader"
+            | "--import"
+            | "--inspect-brk"
+            | "--inspect-wait"
+            | "--loader"
+            | "--require"
+    )
 }
 
 /// The first-run text to bake into the artifact. Always Some at the manifest:
@@ -2696,12 +3059,12 @@ fn collision_explanation(prev: &str, name: &str, target: &TargetPlatform) -> Str
 /// the executable is published so a write failure preserves the prior output.
 fn stage_detached_maps(
     bundled: &bundle::BundleResult,
-    out_path: &Path,
+    output: &Output,
 ) -> Result<Vec<StagedDetachedMap>> {
-    let dir = out_path.parent().unwrap_or_else(|| Path::new("."));
+    let dir = output.path.parent().unwrap_or_else(|| Path::new("."));
     let mut staged = Vec::with_capacity(bundled.detached_maps.len());
     for map in &bundled.detached_maps {
-        let path = dir.join(&map.name);
+        let path = dir.join(output.companion(&map.name));
         let staged_map = StagedArtifact::new(&path, "map")?;
         fs::write(staged_map.path(), &map.bytes).with_context(|| {
             format!("writing staged source map {}", staged_map.path().display())
@@ -2758,8 +3121,8 @@ enum NodeDelivery {
 /// The embedded Node, as it goes into the artifact, alongside every field the
 /// manifest carries about it. A struct rather than a tuple because these travel
 /// together and three of them are derived from the same decompressed bytes —
-/// `sha256` keys the extraction directory, `blake3` is retained as manifest format
-/// headroom, and `size` is what the launcher checks on a warm start.
+/// `sha256` keys the extraction directory, `size` is what the launcher checks on a warm
+/// start, and `blake3` what it checks on the first one after a restart.
 ///
 /// `Default` is the `smol` shape: no embedded Node, so no blob, no digests, no size.
 #[derive(Default)]
@@ -2772,10 +3135,12 @@ struct EmbeddedNode {
     blob: Vec<u8>,
     /// SHA-256 of the DECOMPRESSED bytes — the extraction cache key.
     sha256: String,
-    /// BLAKE3 of the same bytes, retained as manifest format headroom.
+    /// BLAKE3 of the same bytes.
     blake3: String,
     /// Length of the same bytes — the launcher's warm-start check.
     size: u64,
+    /// See [`Manifest::node_frames`].
+    frames: Vec<u64>,
     /// The Node LICENSE, compressed or plain to match `blob`.
     license: Vec<u8>,
     /// The locales `--icu` kept, comma-joined, or empty for an untrimmed Node.
@@ -2795,18 +3160,70 @@ fn build_node_blob(
     icu: Option<&[String]>,
     delivery: NodeDelivery,
 ) -> Result<EmbeddedNode> {
+    let store = node_store_root(cache_root, target);
+    let store_dir = store.join("node").join(version.to_string());
+    let node_bin = node_binary_in(&store_dir, target);
+    let strip = which_first(strippers(target));
+    let kept = || {
+        let triple = target.triple();
+        kept_node::dir(
+            cache_root,
+            version,
+            &triple,
+            icu,
+            &node_bin,
+            strip.as_deref(),
+        )
+    };
+    let package = |record: kept_node::Record,
+                   license: Vec<u8>,
+                   bytes: &dyn Fn() -> Result<Vec<u8>>|
+     -> Result<EmbeddedNode> {
+        let (blob, frames, license) = match delivery {
+            // A single-executable artifact IS this binary, so there is nothing to
+            // compress and nothing to decompress at start.
+            NodeDelivery::Verbatim => (bytes()?, Vec::new(), license),
+            NodeDelivery::Compressed => {
+                // The name says how it was compressed, since an earlier nub left other
+                // ones there.
+                let name = format!("{}.{}m.zst", record.sha256, NODE_PART >> 20);
+                let cached = cache_root.join("compile-node-blob").join(name);
+                let (blob, frames) = compressed_node(&cached, bytes)?;
+                let license = zstd::bulk::compress(&license, 19)
+                    .context("zstd-19 compressing Node LICENSE")?;
+                (blob, frames, license)
+            }
+        };
+        Ok(EmbeddedNode {
+            path: Some(node_bin.clone()),
+            blob,
+            sha256: record.sha256,
+            blake3: record.blake3,
+            size: record.size,
+            frames,
+            license,
+            icu: icu.map(|l| l.join(",")).unwrap_or_default(),
+        })
+    };
+
+    if let Some(node) = kept().and_then(|dir| kept_node::read(&dir))
+        && let Ok(embedded) = package(node.record.clone(), node.license.clone(), &|| node.bytes())
+    {
+        node.record.notes.iter().for_each(|line| note(line));
+        return Ok(embedded);
+    }
+
     let (os, arch, musl) = dist_platform(target);
     // Provisioning prints the `Using Node.js <v> (resolved from <source>)` line +
     // downloads (verified against SHASUMS256.txt before it commits).
-    let (dir, license) = version_management::provision_node_with_license_for_platform(
+    let (_, license) = version_management::provision_node_with_license_for_platform(
         version,
         os,
         arch,
         musl,
-        &node_store_root(cache_root, target),
+        &store,
         Some(resolved_from),
     )?;
-    let node_bin = node_binary_in(&dir, target);
     if !node_bin.is_file() {
         bail!(
             "provisioned Node {version} for {} but its binary is missing at {}",
@@ -2814,53 +3231,36 @@ fn build_node_blob(
             node_bin.display()
         );
     }
-
-    let bytes = prepare_node_bytes(&node_bin, target, icu)?;
-    let sha = crate::cli::sha256_hex(&bytes);
-    // Retained as manifest format headroom; `sha` stays the cache key. Both are
-    // over the same decompressed bytes.
-    let b3 = blake3::hash(&bytes).to_hex().to_string();
-    // Compressing a ~113 MB Node at zstd-19 costs a minute of CPU, and it was paid on
-    // every single compile even though the input never changes for a given Node and
-    // target. Keyed by the hash of the bytes being compressed, so a stale entry
-    // is not expressible: different bytes are a different key.
-    // A single-executable artifact IS this binary, so there is nothing to
-    // compress and nothing to decompress at start — which is also what removes
-    // the zstd-19 pass on a cache miss below.
-    if delivery == NodeDelivery::Verbatim {
-        return Ok(EmbeddedNode {
-            path: Some(node_bin),
-            size: bytes.len() as u64,
-            blob: bytes,
-            sha256: sha,
-            blake3: b3,
-            license,
-            icu: icu.map(|l| l.join(",")).unwrap_or_default(),
-        });
-    }
-    let cached = cache_root
-        .join("compile-node-blob")
-        .join(format!("{sha}.zst"));
-    let blob = compressed_node(&cached, &bytes)?;
-    let license = zstd::encode_all(&license[..], 19).context("zstd-19 compressing Node LICENSE")?;
-    Ok(EmbeddedNode {
-        path: Some(node_bin),
-        blob,
-        sha256: sha,
-        blake3: b3,
+    let PreparedNode { bytes, notes } =
+        prepare_node_bytes(&node_bin, target, strip.as_deref(), icu)?;
+    let hash = |bytes: &[u8]| blake3::hash(bytes).to_hex().to_string();
+    let record = kept_node::Record {
+        sha256: crate::cli::sha256_hex(&bytes),
+        blake3: hash(&bytes),
         size: bytes.len() as u64,
-        license,
-        icu: icu.map(|l| l.join(",")).unwrap_or_default(),
-    })
+        license_blake3: hash(&license),
+        notes: notes.clone().unwrap_or_default(),
+    };
+    if notes.is_some()
+        && let Some(dir) = kept()
+    {
+        kept_node::keep(&dir, &record, &license, &bytes);
+    }
+    package(record, license, &|| Ok(bytes.clone()))
 }
 
-/// The Node in `bytes`, compressed, from `cached` if an earlier compile left it there.
-fn compressed_node(cached: &Path, bytes: &[u8]) -> Result<Vec<u8>> {
+/// The Node in `bytes`, compressed, and the length of each frame in it. Compressing it takes
+/// longer than the rest of a build, so the result stays at `cached` for the next one.
+fn compressed_node(
+    cached: &Path,
+    bytes: &dyn Fn() -> Result<Vec<u8>>,
+) -> Result<(Vec<u8>, Vec<u64>)> {
     if let Ok(blob) = std::fs::read(cached)
-        && !blob.is_empty()
+        && let Some(frames) = frame_lengths(&blob)
     {
-        return Ok(blob);
+        return Ok((blob, frames));
     }
+    let bytes = &bytes()?;
     // Only on a cache MISS, which is the slow path. Worth a line of its own
     // rather than a phase alone, because it names WHY this build is slower
     // than the last one.
@@ -2869,6 +3269,7 @@ fn compressed_node(cached: &Path, bytes: &[u8]) -> Result<Vec<u8>> {
         bytes.len() as f64 / 1_000_000.0
     ));
     let blob = compress_node(bytes).context("zstd-19 compressing Node")?;
+    let frames = frame_lengths(&blob).context("the compressed Node has no whole frames")?;
     // Through a temporary file that is on the disk before it gets the name, so that
     // neither a killed compile nor a power cut leaves a part of it to the next one.
     if let Some(dir) = cached.parent() {
@@ -2879,18 +3280,33 @@ fn compressed_node(cached: &Path, bytes: &[u8]) -> Result<Vec<u8>> {
             let _ = std::fs::remove_file(&tmp);
         }
     }
-    Ok(blob)
+    Ok((blob, frames))
 }
 
-/// Zstd-19 over the whole Node binary, across every core. The frame does not depend on
-/// how many workers wrote it, so two machines still produce the same artifact.
+/// How much of Node each zstd frame holds. The launcher unpacks one frame per thread at a
+/// time and keeps what it holds in memory meanwhile. Smaller parts compress worse.
+const NODE_PART: usize = 8 << 20;
+
+/// Zstd-19 over the Node binary in parts of [`NODE_PART`], each a frame of its own. The
+/// result does not depend on how many threads there are, so two machines still produce the
+/// same artifact.
 fn compress_node(bytes: &[u8]) -> std::io::Result<Vec<u8>> {
-    let workers = std::thread::available_parallelism().map_or(1, usize::from);
-    let mut encoder = zstd::stream::Encoder::new(Vec::new(), 19)?;
-    encoder.multithread(workers as u32)?;
-    encoder.set_pledged_src_size(Some(bytes.len() as u64))?;
-    std::io::Write::write_all(&mut encoder, bytes)?;
-    encoder.finish()
+    let frames: Vec<Vec<u8>> = bytes
+        .par_chunks(NODE_PART)
+        .map(|part| zstd::bulk::compress(part, 19))
+        .collect::<std::io::Result<_>>()?;
+    Ok(frames.concat())
+}
+
+/// The length of each zstd frame in `blob`, or `None` unless it is made of whole ones.
+fn frame_lengths(mut blob: &[u8]) -> Option<Vec<u64>> {
+    let mut lengths = Vec::new();
+    while !blob.is_empty() {
+        let length = zstd::zstd_safe::find_frame_compressed_size(blob).ok()?;
+        blob = blob.get(length..)?;
+        lengths.push(length as u64);
+    }
+    (!lengths.is_empty()).then_some(lengths)
 }
 
 /// The store root a target's Node is provisioned into. A NON-host Node must not
@@ -2911,6 +3327,23 @@ fn node_binary_in(version_dir: &Path, target: &TargetPlatform) -> PathBuf {
     match target.os {
         TargetOs::Win32 => version_dir.join("node.exe"),
         _ => version_dir.join("bin").join("node"),
+    }
+}
+
+/// What [`prepare_node_bytes`] made.
+struct PreparedNode {
+    bytes: Vec<u8>,
+    /// What it said about it. `None` where it gave a warning and the Node as it was, which
+    /// the next build has to do too.
+    notes: Option<Vec<String>>,
+}
+
+/// The programs that can strip a Node for `target`. A native-format target may use whichever
+/// is around; a foreign format needs the multi-format llvm-strip.
+fn strippers(target: &TargetPlatform) -> &'static [&'static str] {
+    match TargetPlatform::host().is_some_and(|host| host.format() == target.format()) {
+        true => &["llvm-strip", "strip"],
+        false => &["llvm-strip"],
     }
 }
 
@@ -2937,10 +3370,13 @@ fn node_binary_in(version_dir: &Path, target: &TargetPlatform) -> PathBuf {
 fn prepare_node_bytes(
     node_bin: &Path,
     target: &TargetPlatform,
+    strip: Option<&Path>,
     icu: Option<&[String]>,
-) -> Result<Vec<u8>> {
+) -> Result<PreparedNode> {
     let original = fs::read(node_bin).with_context(|| format!("reading {}", node_bin.display()))?;
     let format = target.format();
+    let unchanged = |bytes| PreparedNode { bytes, notes: None };
+    let mut notes = Vec::new();
 
     // Every fallback below ships the ORIGINAL Node, which is correct but larger.
     // That trade is fine for a strip nobody asked for and wrong for an explicit
@@ -2959,30 +3395,21 @@ fn prepare_node_bytes(
             "no codesign on PATH, so the embedded Node is not stripped",
             &["A stripped macOS Node could not be re-signed, and an unsigned one cannot launch."],
         );
-        return Ok(original);
+        return Ok(unchanged(original));
     }
 
-    // A native-format target may use whichever stripper is around; a foreign
-    // format needs the multi-format llvm-strip.
-    let native = TargetPlatform::host().is_some_and(|h| h.format() == format);
-    let candidates: &[&str] = if native {
-        &["llvm-strip", "strip"]
-    } else {
-        &["llvm-strip"]
-    };
     // Optional, because an ICU trim is worth staging for on its own: a cross-format
     // target needs llvm-strip specifically, so a Mac compiling for Windows routinely
     // has no usable stripper and must still be able to honour `--icu`.
-    let strip = which_first(candidates);
     if strip.is_none() && icu.is_none() {
         warn(
             &format!(
                 "no {} on PATH, so the embedded Node is not stripped",
-                candidates.join("/")
+                strippers(target).join("/")
             ),
             &["The artifact is larger than it needs to be; installing the tool shrinks it."],
         );
-        return Ok(original);
+        return Ok(unchanged(original));
     }
 
     // The trim lands on the STAGED copy, never on `original`, so every fallback path
@@ -2996,12 +3423,13 @@ fn prepare_node_bytes(
             // reporting the raw figure would promise an artifact four times smaller
             // than the one this build is about to produce. The `output` row below
             // states the size that actually ships.
-            note(&format!(
+            notes.push(format!(
                 "Trimmed ICU to {} ({} of {} locale resources kept)",
                 locales.join(", "),
                 report.kept,
                 report.total
             ));
+            note(notes.last().unwrap());
             bytes
         }
         None => original.clone(),
@@ -3040,7 +3468,7 @@ fn prepare_node_bytes(
         )
         && fs::metadata(&entitlements).is_ok_and(|m| m.len() > 0);
 
-    let mut ok = match &strip {
+    let mut ok = match strip {
         Some(strip) => {
             let mut argv: Vec<&std::ffi::OsStr> =
                 strip_flags(format).iter().map(AsRef::as_ref).collect();
@@ -3131,13 +3559,17 @@ fn prepare_node_bytes(
             "the embedded Node is not stripped",
             &[why, "The artifact is larger than it needs to be."],
         );
-        return Ok(original);
+        return Ok(unchanged(original));
     }
 
     if !needs_resign && strip.is_some() {
-        note("Stripped the embedded Node");
+        notes.push("Stripped the embedded Node".to_string());
+        note(notes.last().unwrap());
     }
-    Ok(stripped)
+    Ok(PreparedNode {
+        bytes: stripped,
+        notes: Some(notes),
+    })
 }
 
 /// Can this Node reach its ICU data and format through it?
@@ -3439,12 +3871,6 @@ fn verify_artifact(
     verify_windows_dressing(&bytes, version_info, hide_console)?;
 
     if !target.is_host() {
-        note(&format!(
-            "note: cross-compiled for {} — payload verified statically; the run-it \
-             self-check needs a {} host",
-            target.triple(),
-            target.triple()
-        ));
         return Ok(());
     }
 
@@ -3963,14 +4389,17 @@ fn run_ok(program: impl AsRef<std::ffi::OsStr>, args: &[&std::ffi::OsStr]) -> bo
         .unwrap_or(false)
 }
 
-/// Brotli at the maximum quality, for an inline payload's chunks.
-///
-/// Quality 11 with a 24-bit window, matching what the zstd-19 it replaces is
-/// reaching for: this runs once per build on a few tens of kilobytes, and the bytes
-/// it produces are shipped to every user of the artifact.
+/// The zstd level of a payload's files. Level 19, which Node gets, takes up to a third longer
+/// and makes an executable at most 0.6% smaller, and no cache keeps its result for the next
+/// build. Level 17 is faster still, and makes a `--smol` one with large addons or data files 2%
+/// to 14% larger.
+const APP_LEVEL: i32 = 18;
+
+/// Brotli, for an inline payload's chunks. Quality 11 makes an executable at most 1.5%
+/// smaller and takes 1.5 seconds for a chunk of 1 MB, where this takes 0.1.
 fn brotli_encode(bytes: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::new();
-    let mut reader = brotli::CompressorReader::new(bytes, 4096, 11, 24);
+    let mut reader = brotli::CompressorReader::new(bytes, 4096, 9, 24);
     std::io::copy(&mut reader, &mut out).context("brotli-compressing an inline payload chunk")?;
     Ok(out)
 }
@@ -4031,21 +4460,23 @@ mod tests {
     #[test]
     fn a_compressed_node_that_lost_its_content_is_made_again() {
         let cached = fresh_dir("node-blob").join("kept").join("node.zst");
-        for before in [None, Some("")] {
+        let other = zstd::bulk::compress(b"the next compile takes it", 1).unwrap();
+        for before in [None, Some(&b""[..]), Some(&other[..other.len() - 1])] {
             if let Some(content) = before {
                 fs::write(&cached, content).unwrap();
             }
-            let blob = compressed_node(&cached, b"node").unwrap();
+            let (blob, frames) = compressed_node(&cached, &|| Ok(b"node".to_vec())).unwrap();
             assert_eq!(zstd::decode_all(&blob[..]).unwrap(), b"node");
+            assert_eq!(frames, [blob.len() as u64]);
             assert_eq!(
                 fs::read(&cached).unwrap(),
                 blob,
                 "kept, before it: {before:?}"
             );
         }
-        fs::write(&cached, "the next compile takes it").unwrap();
-        let blob = compressed_node(&cached, b"node").unwrap();
-        assert_eq!(blob, b"the next compile takes it");
+        fs::write(&cached, &other).unwrap();
+        let (blob, _) = compressed_node(&cached, &|| bail!("nobody needs them")).unwrap();
+        assert_eq!(blob, other);
         let _ = fs::remove_dir_all(cached.ancestors().nth(2).unwrap());
     }
 
@@ -4124,67 +4555,60 @@ mod tests {
     /// than by extension — a PNG saved under a `.ico` name is the ordinary mistake
     /// and would embed into a resource Windows silently declines to draw.
     #[test]
-    fn an_icon_is_refused_unless_it_is_an_ico_on_a_windows_target() {
+    fn an_icon_is_refused_unless_it_is_an_ico() {
         let dir = fresh_dir("icon");
         let ico = dir.join("app.ico");
         // Reserved=0, type=1 (icon); the rest never gets read on these paths.
         std::fs::write(&ico, [0u8, 0, 1, 0, 1, 0]).unwrap();
-        let win = TargetPlatform {
-            os: TargetOs::Win32,
-            arch: TargetArch::X64,
-            musl: false,
-        };
-        let mac = TargetPlatform {
-            os: TargetOs::Darwin,
-            arch: TargetArch::Arm64,
-            musl: false,
-        };
-
-        assert!(load_icon(Some(&ico), &win).unwrap().is_some());
+        assert!(load_icon(Some(&ico)).unwrap().is_some());
         // The control: without it the ICO check above could pass on any input.
         let png = dir.join("fake.ico");
         std::fs::write(&png, b"\x89PNG\r\n\x1a\n").unwrap();
-        let err = load_icon(Some(&png), &win).unwrap_err().to_string();
+        let err = load_icon(Some(&png)).unwrap_err().to_string();
         assert!(err.contains("is not an ICO"), "{err}");
 
-        let err = load_icon(Some(&ico), &mac).unwrap_err().to_string();
-        assert!(
-            err.contains("darwin-arm64"),
-            "must name the target, got: {err}"
-        );
-        assert!(load_icon(None, &mac).unwrap().is_none());
+        assert!(load_icon(None).unwrap().is_none());
     }
 
-    /// `--hide-console` is refused on a target that cannot honor it, for the same
-    /// reason `--icon` is: the flag's whole promise is that nothing appears, so
-    /// accepting it and doing nothing looks identical to it working until someone
-    /// runs the binary. The HOST is deliberately not part of the gate — the flip
-    /// is byte editing, so a hidden Windows binary cross-compiles from anywhere.
+    /// The refusal is for a flag that would do nothing. Beside a Windows build it does
+    /// something, so the other platforms of the same command don't refuse it.
     #[test]
-    fn hide_console_is_refused_for_a_target_with_no_subsystem_field() {
-        let win = TargetPlatform {
-            os: TargetOs::Win32,
-            arch: TargetArch::X64,
-            musl: false,
+    fn a_windows_option_is_refused_only_when_no_platform_is_windows() {
+        let targets = |tokens: &[&str]| -> Vec<TargetPlatform> {
+            tokens
+                .iter()
+                .map(|token| TargetPlatform::parse(token).unwrap())
+                .collect()
         };
-        let linux = TargetPlatform {
-            os: TargetOs::Linux,
-            arch: TargetArch::Arm64,
-            musl: false,
+        let icon = CompileOptions {
+            icon: Some("app.ico".into()),
+            ..opts(None)
         };
-
-        reject_non_windows_hide_console(true, &win).expect("a Windows target accepts the flag");
-        let err = reject_non_windows_hide_console(true, &linux)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("linux-arm64"),
-            "must name the target, got: {err}"
-        );
-        // The control: the gate must key on the FLAG, not on the target alone, or
-        // it would break every ordinary Linux build.
-        reject_non_windows_hide_console(false, &linux)
-            .expect("a Linux build without the flag is untouched");
+        let metadata = CompileOptions {
+            metadata: vec!["ProductName=Acme".into()],
+            ..opts(None)
+        };
+        let hidden = CompileOptions {
+            hide_console: true,
+            ..opts(None)
+        };
+        for (flag, given) in [
+            ("--icon", icon),
+            ("--metadata", metadata),
+            ("--hide-console", hidden),
+        ] {
+            let err = reject_windows_options(&given, &targets(&["linux-arm64", "darwin-x64"]))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.starts_with(flag) && err.contains("targets linux-arm64, darwin-x64."),
+                "must name the flag and the platforms, got: {err}"
+            );
+            reject_windows_options(&given, &targets(&["linux-arm64", "win32-x64"]))
+                .expect("Windows is one of the platforms");
+        }
+        reject_windows_options(&opts(None), &targets(&["linux-arm64"]))
+            .expect("an ordinary Linux build is untouched");
     }
 
     /// The defaults are the feature: a Windows build with no version resource is
@@ -4266,24 +4690,15 @@ mod tests {
         fs::write(bare.join("package.json"), "{}").unwrap();
         assert!(load_version_info(&[], &bare, &out, &win).unwrap().is_none());
 
-        // Refused on a target whose container cannot carry the fields — accepting
-        // it would ship a binary silently missing them. The manifest DEFAULTS are
-        // not refused, because they are implicit: erroring on a Linux build
-        // because the project has a name would be absurd.
+        // Another platform has no such resource, whether or not a Windows build beside
+        // it was given a field.
         let linux = TargetPlatform {
             os: TargetOs::Linux,
             arch: TargetArch::X64,
             musl: false,
         };
-        let err = load_version_info(&["ProductName=x".to_string()], &dir, &out, &linux)
-            .unwrap_err()
-            .to_string();
         assert!(
-            err.contains("linux-x64"),
-            "must name the target, got: {err}"
-        );
-        assert!(
-            load_version_info(&[], &dir, &out, &linux)
+            load_version_info(&["ProductName=x".to_string()], &dir, &out, &linux)
                 .unwrap()
                 .is_none()
         );
@@ -4503,7 +4918,7 @@ mod tests {
         let dir = fresh_dir("entry-output-default");
         let source = dir.join("app");
         fs::write(&source, "console.log('source')").unwrap();
-        let source = fs::canonicalize(&source).unwrap();
+        let source = bundle::canonicalize(&source).unwrap();
         let target = TargetPlatform::parse("linux-x64").unwrap();
         assert_eq!(default_output_path("app", &target), PathBuf::from("app"));
         assert!(reject_entry_output_alias(&source, &source).is_err());
@@ -4515,7 +4930,7 @@ mod tests {
         let dir = fresh_dir("entry-output-alias");
         let source = dir.join("app.js");
         fs::write(&source, "console.log('source')").unwrap();
-        let source = fs::canonicalize(&source).unwrap();
+        let source = bundle::canonicalize(&source).unwrap();
         let normalized = dir.join("nested").join("..").join("app.js");
         assert!(paths_alias(&source, &normalized).unwrap());
 
@@ -4930,7 +5345,7 @@ mod tests {
             icu: None,
             smol: false,
             target: None,
-            platform: None,
+            platform: Vec::new(),
             include: Vec::new(),
             exclude: Vec::new(),
             install_message: install_message.map(str::to_string),
@@ -4953,6 +5368,7 @@ mod tests {
                 unbundled: Vec::new(),
                 bundled: Vec::new(),
                 allow_dynamic_import: Vec::new(),
+                names_files: false,
                 tsconfig: None,
                 loaders: Vec::new(),
                 native_target: None,
@@ -4979,6 +5395,7 @@ mod tests {
             node_sha256: "node".into(),
             node_blake3: String::new(),
             node_size: 0,
+            node_frames: Vec::new(),
             node_icu: String::new(),
             app_compressed: false,
             app_sha256: "app".into(),
@@ -5320,18 +5737,107 @@ mod tests {
     }
 
     #[test]
-    fn platform_defaults_to_the_host_and_rejects_unknown_triples() {
-        let host = TargetPlatform::host().unwrap();
-        assert_eq!(resolve_platform(None).unwrap(), host);
+    fn platforms_are_checked_together_and_a_repeated_one_is_built_once() {
+        let given = |tokens: &[&str]| {
+            let tokens: Vec<String> = tokens.iter().map(|token| token.to_string()).collect();
+            resolve_platforms(&tokens).map(|targets| triples(&targets))
+        };
         assert_eq!(
-            resolve_platform(Some("linux-x64-musl")).unwrap().triple(),
-            "linux-x64-musl"
+            given(&[]).unwrap(),
+            TargetPlatform::host().unwrap().triple()
         );
-        let err = resolve_platform(Some("linux-riscv")).unwrap_err();
-        let msg = format!("{err:#}");
+        assert_eq!(
+            given(&["win32-x64", "linux-x64-musl", "win32-x64"]).unwrap(),
+            "win32-x64, linux-x64-musl"
+        );
+        let err = given(&["linux-x64", "linux-riscv"])
+            .unwrap_err()
+            .to_string();
         assert!(
-            msg.contains("linux-x64"),
-            "should list what IS supported: {msg}"
+            err.contains("\"linux-riscv\"") && err.contains("darwin-arm64"),
+            "should name the bad one and list what IS supported: {err}"
+        );
+        let err = given(&["linux-x64,darwin-arm64"]).unwrap_err().to_string();
+        assert!(err.contains("repeat the flag"), "{err}");
+    }
+
+    #[test]
+    fn several_platforms_put_their_name_in_every_file() {
+        let plan = |out: Option<&str>, metafile: Option<&str>, triple: &str, several| {
+            let given = CompileOptions {
+                out: out.map(str::to_string),
+                metafile: metafile.map(PathBuf::from),
+                ..opts(None)
+            };
+            let target = TargetPlatform::parse(triple).unwrap();
+            let output = Output::plan(&given, "app", &target, several);
+            (
+                output.path.to_string_lossy().replace('\\', "/"),
+                output
+                    .metafile
+                    .as_ref()
+                    .map(|path| path.to_string_lossy().replace('\\', "/")),
+                output.companion("app.mjs.map"),
+            )
+        };
+        let names = |path: &str, metafile: &str, map: &str| {
+            (
+                path.to_string(),
+                Some(metafile.to_string()),
+                map.to_string(),
+            )
+        };
+        assert_eq!(
+            plan(None, Some("meta.json"), "win32-x64", false),
+            names("app.exe", "meta.json", "app.mjs.map")
+        );
+        assert_eq!(
+            plan(None, Some("out/meta.json"), "linux-x64", true),
+            names(
+                "app-linux-x64",
+                "out/meta-linux-x64.json",
+                "app-linux-x64.mjs.map"
+            )
+        );
+        // One `--out` serves every platform, with or without the `.exe` in it.
+        for out in ["dist/acme.v2", "dist/acme.v2.exe"] {
+            assert_eq!(
+                plan(Some(out), None, "win32-x64", true).0,
+                "dist/acme.v2-win32-x64.exe"
+            );
+            assert_eq!(
+                plan(Some(out), None, "darwin-arm64", true).0,
+                "dist/acme.v2-darwin-arm64"
+            );
+        }
+    }
+
+    #[test]
+    fn a_row_every_platform_agrees_on_is_written_once() {
+        let row = |label, value: &str| (label, vec![(value.to_string(), Ink::Plain)]);
+        let build = |triple: &str, app: &str| {
+            (
+                triple.to_string(),
+                vec![
+                    row("output", triple),
+                    row("runtime", "Node 24"),
+                    row("platform", triple),
+                    row("app", app),
+                ],
+            )
+        };
+        let rows = shared_rows(&[
+            build("linux-x64", "run from the executable"),
+            build("win32-x64", "extracted on first run"),
+            build("darwin-x64", "run from the executable"),
+        ]);
+        assert_eq!(
+            plain_rows(&rows),
+            [
+                "runtime=Node 24",
+                "app=run from the executable  linux-x64, darwin-x64",
+                "=extracted on first run  win32-x64",
+            ]
         );
     }
 
@@ -5357,6 +5863,7 @@ mod tests {
             // leaves the graph unsealed, and this build has both.
             app_delivery: AppDelivery::Extracted(inline::Decline::UnsealedGraph.reason()),
             report: Some(PathBuf::from("report.json")),
+            node_version: NodeVersion::new(26, 8, 1),
             elapsed: std::time::Duration::from_millis(8_880),
         }
     }
@@ -5477,6 +5984,7 @@ mod tests {
             deferred: 0,
             app_delivery: AppDelivery::Inline,
             report: None,
+            node_version: NodeVersion::new(24, 0, 0),
             elapsed: std::time::Duration::from_millis(2_400),
         };
         assert_eq!(
@@ -6004,7 +6512,6 @@ mod tests {
             support_files: Vec::new(),
             root_support_files: Vec::new(),
             bootstrap_optional: false,
-            app_computes_module_specifier: false,
             dynamic_import_sites: 0,
             native_addons: Vec::new(),
             external_imports: Vec::new(),
@@ -6012,6 +6519,7 @@ mod tests {
             module_dirs: Default::default(),
             worker_roots: Vec::new(),
             uses_worker: false,
+            opens_its_own_path: false,
             metafile: None,
         };
         let layout = assets::Layout {
@@ -6084,7 +6592,6 @@ mod tests {
             support_files: Vec::new(),
             root_support_files: Vec::new(),
             bootstrap_optional: false,
-            app_computes_module_specifier: false,
             dynamic_import_sites: 0,
             native_addons: Vec::new(),
             external_imports: Vec::new(),
@@ -6092,6 +6599,7 @@ mod tests {
             module_dirs: Default::default(),
             worker_roots: Vec::new(),
             uses_worker: false,
+            opens_its_own_path: false,
             metafile: None,
         };
         let layout = assets::Layout {
@@ -6141,7 +6649,6 @@ mod tests {
                 bytes: b"require('module');".to_vec(),
             }],
             bootstrap_optional: false,
-            app_computes_module_specifier: false,
             dynamic_import_sites: 0,
             native_addons: Vec::new(),
             external_imports: Vec::new(),
@@ -6149,6 +6656,7 @@ mod tests {
             module_dirs: Default::default(),
             worker_roots: Vec::new(),
             uses_worker: false,
+            opens_its_own_path: false,
             metafile: None,
         };
         let files = assemble_app(
@@ -6215,7 +6723,6 @@ mod tests {
                 bytes: Vec::new(),
             }],
             bootstrap_optional: false,
-            app_computes_module_specifier: false,
             dynamic_import_sites: 0,
             native_addons: Vec::new(),
             external_imports: Vec::new(),
@@ -6223,6 +6730,7 @@ mod tests {
             module_dirs: Default::default(),
             worker_roots: Vec::new(),
             uses_worker: false,
+            opens_its_own_path: false,
             metafile: None,
         };
 
@@ -6261,7 +6769,6 @@ mod tests {
             support_files: Vec::new(),
             root_support_files: Vec::new(),
             bootstrap_optional: false,
-            app_computes_module_specifier: false,
             dynamic_import_sites: 0,
             native_addons: Vec::new(),
             external_imports: Vec::new(),
@@ -6272,6 +6779,7 @@ mod tests {
                 chunk: "worker-a-code.mjs".into(),
             }],
             uses_worker: false,
+            opens_its_own_path: false,
             metafile: None,
         };
         let wrappers = external::worker_wrappers(&bundled.worker_roots, true, "").unwrap();
@@ -6314,7 +6822,6 @@ mod tests {
                 support_files: Vec::new(),
                 root_support_files: Vec::new(),
                 bootstrap_optional: false,
-                app_computes_module_specifier: false,
                 dynamic_import_sites: 0,
                 native_addons: Vec::new(),
                 external_imports: Vec::new(),
@@ -6322,6 +6829,7 @@ mod tests {
                 module_dirs: Default::default(),
                 worker_roots: Vec::new(),
                 uses_worker: false,
+                opens_its_own_path: false,
                 metafile: None,
             },
             assets::Layout {
