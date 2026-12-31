@@ -37,7 +37,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use nub_phantom_core::builtins::{is_builtin, is_host_provided};
 use serde_json::Value;
@@ -57,6 +57,7 @@ const RESOLVER_DEPENDENCIES: &[&str] = &[
     "node-pre-gyp",
     "@mapbox/node-pre-gyp",
     "prebuild-install",
+    "require-addon",
     "node-addon-api",
     "nan",
 ];
@@ -195,15 +196,38 @@ pub enum Reason {
     /// Loads a file of its own by a path the bundler can't follow. Found in the modules
     /// that shipped — see [`super::own_files`].
     OwnFile { code: String, file: String },
+    /// Asks for the path of another installed package, which it finds from its own files.
+    AsksWhere { code: String, asked: String },
+    /// The project's own code asks for its path: each module that does, with the specifier
+    /// it gives.
+    AskedFor(Vec<(String, String)>),
     /// An optional peer of this bundled package, which loads it by a name it is given.
     /// Found from the finished chunks — see `NativeAddons::picked_by_name`.
     PickedByName(String),
+    /// A dependency of the program that nothing imports and its source names. Found from the
+    /// finished chunks — see `NativeAddons::named_by_the_program`.
+    NamedByTheProgram,
+    /// Imports modules by a name it works out when it runs, at these places in its files.
+    /// Found in the modules that shipped — see `bundle::computed_imports`.
+    ComputedImport(Vec<ImportSite>),
+    /// Holds the program's entry, and uses a package with a [`Reason::ComputedImport`].
+    UsesComputedImport,
     /// Named by the user, not by any rule.
     ///
     /// No detector reaches every package — a pure-JS package handing a worker a
     /// path built at run time carries no manifest signal at all — so the flag is
     /// part of the design rather than an admission of one.
     Forced,
+}
+
+/// An `import()` in an installed package.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportSite {
+    /// The file, relative to its package.
+    pub code: String,
+    pub line: usize,
+    /// As it is written.
+    pub call: String,
 }
 
 impl Reason {
@@ -232,8 +256,23 @@ impl Reason {
             Reason::OwnFile { code, file } => {
                 format!("`{code}` looks for `{file}` in its own package when it runs")
             }
+            Reason::AsksWhere { code, asked } => {
+                format!("`{code}` asks where `{asked}` is when it runs")
+            }
+            Reason::AskedFor(asked) => {
+                let asked = asked.first().map_or("it", |(_, specifier)| specifier);
+                format!("the program asks where `{asked}` is when it runs")
+            }
             Reason::PickedByName(package) => {
                 format!("`{package}` picks it by name when it runs")
+            }
+            Reason::NamedByTheProgram => "your program names it and imports it nowhere".to_string(),
+            Reason::ComputedImport(_) => {
+                "it works out the name of a module it imports when it runs".to_string()
+            }
+            Reason::UsesComputedImport => {
+                "the program starts in it, and it uses a package that works out what it imports"
+                    .to_string()
             }
             Reason::Forced => "you asked for it with --unbundled".to_string(),
         }
@@ -248,6 +287,11 @@ impl Reason {
 /// the only one that reads the package tree, so it never runs for a package a
 /// declaration already settled.
 pub fn classify(root: &Path, manifest: &Value) -> Option<Reason> {
+    declared(manifest).or_else(|| computed_asset_read(root, manifest))
+}
+
+/// The rules of [`classify`] that take the manifest's word.
+pub fn declared(manifest: &Value) -> Option<Reason> {
     // Checked first: an entry here is a fact somebody established by hand, where
     // every rule below is an inference from a declaration.
     if let Some(name) = manifest.get("name").and_then(Value::as_str) {
@@ -269,10 +313,7 @@ pub fn classify(root: &Path, manifest: &Value) -> Option<Reason> {
     if let Some(count) = napi_platform_fan(manifest) {
         return Some(Reason::NapiPlatformFan(count));
     }
-    if let Some(marker) = build_marker(manifest) {
-        return Some(Reason::BuildMarker(marker));
-    }
-    computed_asset_read(root, manifest)
+    build_marker(manifest).map(Reason::BuildMarker)
 }
 
 fn resolver_dependency(manifest: &Value) -> Option<String> {
@@ -486,17 +527,13 @@ pub fn subpath_reads_an_asset(root: &Path, subpath: &str) -> bool {
 
 /// A file `root` ships that is not code, for code that builds a path to read.
 pub fn first_asset(root: &Path) -> Option<String> {
-    let mut asset = None;
-    collect(root, root, 0, &mut 0, &mut Vec::new(), &mut asset)?;
-    asset
+    Walk::over(root, root)?.asset
 }
 
 /// The first file behind `entries` that builds a path, in a package with an asset for it
 /// to read. `fallback` is what an import gets when none of them names a file.
 fn asset_read(root: &Path, entries: &[&str], fallback: &str) -> Option<Reason> {
-    let mut code = Vec::new();
-    let mut asset = None;
-    collect(root, root, 0, &mut 0, &mut code, &mut asset)?;
+    let Walk { code, asset, .. } = Walk::over(root, root)?;
     // The cheap half decides whether the expensive half runs at all: most
     // packages ship no asset, and those pay only the directory walk.
     let asset = asset?;
@@ -530,28 +567,43 @@ fn read_code(root: &Path, file: &str) -> Option<String> {
 /// file building that path is already the finding.
 fn reached(root: &Path, entries: &[&str], fallback: &str, code: &[String]) -> Option<Vec<String>> {
     let all: BTreeSet<&str> = code.iter().map(String::as_str).collect();
-    let mut queue: Vec<&str> = entries
+    let mut first: Vec<&str> = entries
         .iter()
         .flat_map(|spec| match spec.split_once('*') {
             Some((start, _)) => files_named(&all, "", start, true),
             None => files_named(&all, "", spec, false),
         })
         .collect();
-    if queue.is_empty() {
-        queue = files_named(&all, "", fallback, false);
+    if first.is_empty() {
+        first = files_named(&all, "", fallback, false);
     }
+    let (seen, unread) = follow(root, first, &all);
+    (!seen.is_empty() && !unread).then(|| seen.into_iter().map(str::to_string).collect())
+}
+
+/// `queue`, and every file in `all` that a relative specifier in one of them leads to.
+/// Whether one of those could not be read.
+fn follow<'a>(
+    root: &Path,
+    mut queue: Vec<&'a str>,
+    all: &BTreeSet<&'a str>,
+) -> (BTreeSet<&'a str>, bool) {
     let mut seen = BTreeSet::new();
+    let mut unread = false;
     while let Some(file) = queue.pop() {
         if !seen.insert(file) {
             continue;
         }
-        let text = read_code(root, file)?;
+        let Some(text) = read_code(root, file) else {
+            unread = true;
+            continue;
+        };
         let dir = file.rsplit_once('/').map_or("", |(dir, _)| dir);
         for (spec, computed) in relative_strings(&text) {
-            queue.extend(files_named(&all, dir, spec, computed));
+            queue.extend(files_named(all, dir, spec, computed));
         }
     }
-    (!seen.is_empty()).then(|| seen.into_iter().map(str::to_string).collect())
+    (seen, unread)
 }
 
 /// Every path the manifest publishes. `exports` and `imports` nest arbitrarily
@@ -651,9 +703,27 @@ fn files_named<'a>(all: &BTreeSet<&'a str>, dir: &str, spec: &str, computed: boo
 /// is why it shares the walk rather than repeating it. `None` means the walk was
 /// truncated, so a caller reasoning about what the package does NOT contain has
 /// to treat the answer as unknown.
+///
+/// The name of a directory is only a guess, so a file in one counts as soon as the rest
+/// of the package leads to it. joi keeps half of its code in `lib/types/`.
 pub fn loadable_code(root: &Path) -> Option<Vec<String>> {
-    let mut code = Vec::new();
-    collect(root, root, 0, &mut 0, &mut code, &mut None)?;
+    let Walk {
+        mut code, mut left, ..
+    } = Walk::over(root, root)?;
+    let mut inner = Vec::new();
+    while let Some(dir) = left.pop() {
+        // One that is too big to look through holds tests or documentation.
+        if let Some(walk) = Walk::over(root, &dir) {
+            inner.extend(walk.code);
+            left.extend(walk.left);
+        }
+    }
+    if !inner.is_empty() {
+        let all = code.iter().chain(&inner).map(String::as_str).collect();
+        let (led_to, _) = follow(root, code.iter().map(String::as_str).collect(), &all);
+        let led_to = inner.iter().filter(|file| led_to.contains(file.as_str()));
+        code.extend(led_to.cloned().collect::<Vec<_>>());
+    }
     Some(code)
 }
 
@@ -772,65 +842,77 @@ pub fn code_behind(root: &Path, subpath: &str) -> Option<Vec<String>> {
                 UNREACHED_DIRS.iter().any(|d| d.eq_ignore_ascii_case(name))
             });
         if let Some(dir) = hidden {
-            collect(root, &root.join(dir), 0, &mut 0, &mut code, &mut None)?;
+            code.extend(Walk::over(root, &root.join(dir))?.code);
         }
     }
     Some(code)
 }
 
-/// Walk the package, splitting what it ships into code to scan and the first
-/// asset found. Returns `None` only when the walk was truncated, which makes a
-/// truncated scan report nothing rather than a verdict from partial evidence.
-fn collect(
-    root: &Path,
-    dir: &Path,
-    depth: usize,
-    seen: &mut usize,
-    code: &mut Vec<String>,
-    asset: &mut Option<String>,
-) -> Option<()> {
-    if depth > MAX_DEPTH {
-        return Some(());
+/// What a package ships, split into code to scan and the first asset found.
+#[derive(Default)]
+struct Walk {
+    code: Vec<String>,
+    asset: Option<String>,
+    /// The directories of [`UNREACHED_DIRS`], which it stayed out of.
+    left: Vec<PathBuf>,
+    entries: usize,
+}
+
+impl Walk {
+    /// `None` only when the walk was truncated, which makes a truncated scan report
+    /// nothing rather than a verdict from partial evidence.
+    fn over(root: &Path, dir: &Path) -> Option<Self> {
+        let mut walk = Self::default();
+        walk.enter(root, dir, 0)?;
+        Some(walk)
     }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Some(());
-    };
-    for entry in entries.flatten() {
-        *seen += 1;
-        if *seen > MAX_ENTRIES {
-            return None;
+
+    fn enter(&mut self, root: &Path, dir: &Path, depth: usize) -> Option<()> {
+        if depth > MAX_DEPTH {
+            return Some(());
         }
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        // A dot-prefixed entry is tooling (`.github`, `.bin`), never a published
-        // asset, and `node_modules` belongs to a different package.
-        if name.starts_with('.') || name == "node_modules" {
-            continue;
-        }
-        let Ok(kind) = entry.file_type() else {
-            continue;
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Some(());
         };
-        let path = entry.path();
-        if kind.is_dir() {
-            if !UNREACHED_DIRS.iter().any(|d| d.eq_ignore_ascii_case(name)) {
-                collect(root, &path, depth + 1, seen, code, asset)?;
+        for entry in entries.flatten() {
+            self.entries += 1;
+            if self.entries > MAX_ENTRIES {
+                return None;
             }
-            continue;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            // A dot-prefixed entry is tooling (`.github`, `.bin`), never a published
+            // asset, and `node_modules` belongs to a different package.
+            if name.starts_with('.') || name == "node_modules" {
+                continue;
+            }
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if kind.is_dir() {
+                if UNREACHED_DIRS.iter().any(|d| d.eq_ignore_ascii_case(name)) {
+                    self.left.push(path);
+                } else {
+                    self.enter(root, &path, depth + 1)?;
+                }
+                continue;
+            }
+            if !kind.is_file() || is_unreached_file(name) {
+                continue;
+            }
+            let Ok(rel) = path.strip_prefix(root) else {
+                continue;
+            };
+            let rel = rel.to_string_lossy().replace('\\', "/");
+            if is_code(name) {
+                self.code.push(rel);
+            } else if self.asset.is_none() && is_asset(name) {
+                self.asset = Some(rel);
+            }
         }
-        if !kind.is_file() || is_unreached_file(name) {
-            continue;
-        }
-        let Ok(rel) = path.strip_prefix(root) else {
-            continue;
-        };
-        let rel = rel.to_string_lossy().replace('\\', "/");
-        if is_code(name) {
-            code.push(rel);
-        } else if asset.is_none() && is_asset(name) {
-            *asset = Some(rel);
-        }
+        Some(())
     }
-    Some(())
 }
 
 /// A test or type-declaration file: shipped, but never on the path an importing
@@ -975,7 +1057,6 @@ fn concatenated_with_separator(bytes: &[u8], end: usize) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::path::PathBuf;
 
     /// A package tree built from `(relative path, contents)` pairs.
     fn tree(label: &str, files: &[(&str, &str)]) -> PathBuf {
@@ -1030,9 +1111,17 @@ mod tests {
             "scripts": { "install": "node-gyp rebuild" },
         });
         let isolated_vm = json!({ "name": "isolated-vm", "gypfile": true });
+        let sodium_native = json!({
+            "name": "sodium-native",
+            "dependencies": { "require-addon": "^1.1.0" },
+        });
 
         assert!(matches!(
             classify(&bare(), &bcrypt),
+            Some(Reason::ResolverDependency(_))
+        ));
+        assert!(matches!(
+            classify(&bare(), &sodium_native),
             Some(Reason::ResolverDependency(_))
         ));
         assert_eq!(classify(&bare(), &sharp), Some(Reason::NapiPlatformFan(3)));
@@ -1347,11 +1436,33 @@ mod tests {
                 ("src/unused.js", ""),
             ],
         );
-        let mut code = Vec::new();
-        collect(&root, &root, 0, &mut 0, &mut code, &mut None).unwrap();
+        let code = Walk::over(&root, &root).unwrap().code;
         assert_eq!(
             reached(&root, &[], ".", &code).unwrap(),
             ["index.js", "lib/a.js", "src/b.cjs", "src/index.js"]
+        );
+    }
+
+    /// The name of a directory says what is mostly in it, and what the package loads from
+    /// there counts all the same.
+    #[test]
+    fn code_in_a_directory_that_a_package_loads_from_is_its_code() {
+        let root = tree(
+            "entered",
+            &[
+                ("lib/index.js", "require('./types/any')"),
+                ("lib/types/any.js", "require('../tools/' + name)"),
+                ("lib/types/any.d.ts", ""),
+                ("lib/types/unused.js", ""),
+                ("lib/tools/a/b.js", ""),
+                ("test/index.js", "require('../lib')"),
+            ],
+        );
+        let mut code = loadable_code(&root).unwrap();
+        code.sort();
+        assert_eq!(
+            code,
+            ["lib/index.js", "lib/tools/a/b.js", "lib/types/any.js"]
         );
     }
 

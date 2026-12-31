@@ -5,7 +5,8 @@
 //! re-signs it. At runtime the launcher:
 //!   1. reads its own payload section,
 //!   2. acquires Node — `embed` shape decompresses the bundled Node into nub's
-//!      shared cache once (skipping when a compatible Node is already cached);
+//!      shared cache once (skipping when a compatible Node is already cached), or on
+//!      Linux into memory where no folder can hold it;
 //!      `smol` shape discovers an existing Node, else downloads one via
 //!      curl/wget and extracts it through nub-core's capped archive reader,
 //!   3. extracts the bundled app into the cache,
@@ -16,7 +17,7 @@
 //!      process; on Windows as a child, forwarding signals + the exit code
 //!      (nub-core's `run_in_place`, with the machinery of `nub run`).
 //!
-//! Node itself is bit-exact official Node — never patched. The compile preamble
+//! Node's code is the official build's — never patched. The compile preamble
 //! restores `process.execPath` to this outer compiled launcher, matching the
 //! process identity exposed by other compiled executable runtimes.
 
@@ -26,6 +27,9 @@
 
 mod cache;
 mod hidden;
+#[cfg(target_os = "linux")]
+mod in_memory;
+mod libatomic;
 mod on_disk;
 mod ui;
 
@@ -200,10 +204,12 @@ fn launch(view: &PayloadView<'_>, launcher_path: &Path) -> Result<ExitStatus> {
     // noexec volume. Cache-owned Nodes and every provisioning path still require
     // an executable cache. The discovery result is threaded into acquisition so
     // PATH's `node --version` is never spawned twice.
-    let external_smol = match view.manifest.shape {
+    let external_node = match view.manifest.shape {
         Shape::Smol => discover_external_smol_node(&view.manifest)?,
         Shape::Embed => None,
     };
+    #[cfg(target_os = "linux")]
+    let mut node_in_memory = None;
 
     // An INLINE payload materializes no app files at all — the bootstrap arrives as
     // `-e` and every chunk is served to `import()` straight out of this executable
@@ -212,7 +218,7 @@ fn launch(view: &PayloadView<'_>, launcher_path: &Path) -> Result<ExitStatus> {
     // distroless image, a `noexec` mount, a read-only `HOME`, where resolving a
     // cache is itself the failure. Every other combination still resolves one,
     // because the Node has to be unpacked or provisioned into it.
-    let inline_discovered = match (view.manifest.inline_app, &external_smol) {
+    let inline_discovered = match (view.manifest.inline_app, &external_node) {
         (true, Some(found)) => Some(found.clone()),
         _ => None,
     };
@@ -229,7 +235,7 @@ fn launch(view: &PayloadView<'_>, launcher_path: &Path) -> Result<ExitStatus> {
         None => {
             let cache_use = cache_use_for(
                 &view.manifest.shape,
-                external_smol.is_some(),
+                external_node.is_some(),
                 view.has_executable_file(),
             );
 
@@ -238,21 +244,37 @@ fn launch(view: &PayloadView<'_>, launcher_path: &Path) -> Result<ExitStatus> {
             // (a mkdir plus a zero-byte file) is not repeated per payload. A
             // candidate already holding this payload's artifacts skips the write
             // half of that probe.
-            let resolved = cache::resolve(cache_use, &|dir: &Path| {
-                if external_smol.is_some() {
-                    app_is_usable(view, &app_cache_dir(dir, &view.manifest))
-                        .then_some(CacheWarm::AppOnly)
+            let app_only = |dir: &Path| {
+                app_is_usable(view, &app_cache_dir(dir, &view.manifest))
+                    .then_some(CacheWarm::AppOnly)
+            };
+            let needed = |dir: &Path| left_to_unpack(view, dir);
+            let resolved = cache::resolve(cache_use, &needed, &|dir: &Path| {
+                if external_node.is_some() {
+                    app_only(dir)
                 } else {
                     verify_warm_cache(view, dir).map(CacheWarm::Managed)
                 }
-            })?;
+            });
+            #[cfg(target_os = "linux")]
+            let (resolved, external_node) = match resolved {
+                Err(no_folder) if view.manifest.shape == Shape::Embed => {
+                    let (resolved, node) = in_memory::unpack(view, no_folder, &app_only)?;
+                    let version = view.manifest.node_version.parse()?;
+                    let found = (node.path(), version, NodeOrigin::Managed);
+                    node_in_memory = Some(node);
+                    (Ok(resolved), Some(found))
+                }
+                resolved => (resolved, external_node),
+            };
+            let resolved = resolved?;
             phase("cache::resolve (incl. warm verify)");
             let base = resolved.path;
             clean_cache(&base, &view.manifest);
             phase("cache cleanup");
             let notice = FirstRun::new(view.manifest.install_message.as_deref());
 
-            let (mut node, mut app_dir) = match (external_smol, resolved.warm) {
+            let (mut node, mut app_dir) = match (external_node, resolved.warm) {
                 (Some(found), Some(CacheWarm::AppOnly)) => {
                     (found, Some(app_cache_dir(&base, &view.manifest)))
                 }
@@ -277,7 +299,7 @@ fn launch(view: &PayloadView<'_>, launcher_path: &Path) -> Result<ExitStatus> {
                     phase("  ensure_app done");
                     (n, a)
                 }
-                // The warm callback ties its variant to `external_smol`; retaining
+                // The warm callback ties its variant to `external_node`; retaining
                 // this arm makes a future callback refactor fail closed rather than
                 // executing a cache Node from a data-only cache.
                 _ => bail!("cache warm state did not match the selected Node source"),
@@ -286,12 +308,15 @@ fn launch(view: &PayloadView<'_>, launcher_path: &Path) -> Result<ExitStatus> {
             // already removing one leaves it missing here, and it is unpacked again. A
             // cleanup takes a whole directory in one step, so its marker tells.
             in_use = hold_unpacked(&base, &node.0, app_dir.as_deref());
-            if !node.0.is_file()
+            let node_is_gone = !node.0.is_file();
+            if node_is_gone
                 || app_dir
                     .as_deref()
                     .is_some_and(|dir| !completion_marker_is_ready(dir))
             {
-                node = acquire_node(view, &base, &notice)?;
+                if node_is_gone {
+                    node = acquire_node(view, &base, &notice)?;
+                }
                 app_dir = ensure_app_unless_inline(view, &base)?;
                 in_use = hold_unpacked(&base, &node.0, app_dir.as_deref());
             }
@@ -518,8 +543,25 @@ fn launch(view: &PayloadView<'_>, launcher_path: &Path) -> Result<ExitStatus> {
         // Node marks the files it inherits as not for its own children, so these stay
         // with this program.
         in_use.iter().for_each(unpacked::keep_across_exec);
+        #[cfg(target_os = "linux")]
+        if loses_capabilities() {
+            let line = nub_core::node::startup::libatomic_requirement().other_line;
+            let or_build = match view.manifest.unpacks_for_node {
+                true => format!(", or build with --target {line}"),
+                false => String::new(),
+            };
+            eprintln!(
+                "nub: the rights that setcap gave this file don't reach the program, whose Node \
+                 is another file. Give them to its service instead (AmbientCapabilities= in \
+                 systemd){or_build}."
+            );
+        }
         // Returns only on failure; success never comes back.
         let error = cmd.exec();
+        #[cfg(target_os = "linux")]
+        if let Some(node) = node_in_memory {
+            return Err(node.did_not_start(view, &error));
+        }
         Err(node_spawn_error(&node_path, base.as_deref(), error))
     }
     // Windows has no exec(2): CreateProcess always makes a child, so the faithful
@@ -824,25 +866,61 @@ fn verify_warm_cache(view: &PayloadView<'_>, dir: &Path) -> Option<VerifiedWarmC
         return None;
     }
 
-    let node_dir = node_cache_dir(dir, m);
-    let node_path = if embedded_node_is_usable(m, &node_dir) {
-        phase("  warm: node cache READY");
-        node_dir.join(node_exe_name())
-    } else if path_entry_exists(&node_dir) {
-        phase("  warm: FAIL — node dir exists but is not ready");
-        return None;
-    } else {
-        phase("  warm: node dir absent, trying official store");
-        match official_node_for_manifest(dir, m) {
-            Some(p) => p,
-            None => {
-                phase("  warm: FAIL — no official node either");
-                return None;
-            }
-        }
-    };
+    let node_path = cached_node(m, dir)?;
     phase("  warm: VERIFIED");
     Some(VerifiedWarmCache { node_path, app_dir })
+}
+
+/// Whether this process has capabilities that end when it becomes Node. Handing them on would
+/// give them to every program that this one starts, too.
+#[cfg(target_os = "linux")]
+fn loses_capabilities() -> bool {
+    // Set where a start gains rights. Any other one doesn't read the list.
+    // SAFETY: both only return a number.
+    if unsafe { libc::getauxval(libc::AT_SECURE) == 0 || libc::geteuid() == 0 } {
+        return false;
+    }
+    let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let set = |name| {
+        let line = status.lines().find_map(|line| line.strip_prefix(name))?;
+        u64::from_str_radix(line.trim(), 16).ok()
+    };
+    set("CapPrm:").unwrap_or(0) & !set("CapAmb:").unwrap_or(0) != 0
+}
+
+fn cached_node(m: &Manifest, dir: &Path) -> Option<PathBuf> {
+    let node_dir = node_cache_dir(dir, m);
+    if embedded_node_is_usable(m, &node_dir) {
+        phase("  warm: node cache READY");
+        return Some(node_dir.join(node_exe_name()));
+    }
+    if path_entry_exists(&node_dir) {
+        phase("  warm: FAIL — node dir exists but is not ready");
+        return None;
+    }
+    phase("  warm: node dir absent, trying official store");
+    let official = official_node_for_manifest(dir, m);
+    if official.is_none() {
+        phase("  warm: FAIL — no official node either");
+    }
+    official
+}
+
+/// How many bytes are left to write in `dir`, where the program isn't unpacked yet.
+fn left_to_unpack(view: &PayloadView<'_>, dir: &Path) -> u64 {
+    let m = &view.manifest;
+    let has_node = m.shape == Shape::Smol || cached_node(m, dir).is_some();
+    unpacked_app_size(view) + if has_node { 0 } else { m.node_size }
+}
+
+fn unpacked_app_size(view: &PayloadView<'_>) -> u64 {
+    if view.manifest.inline_app {
+        return 0;
+    }
+    view.app_files
+        .iter()
+        .filter_map(|file| file.plain_size)
+        .sum()
 }
 
 /// Publication seals and validates the staged tree before atomically moving it
@@ -856,9 +934,9 @@ fn completion_marker_is_ready(cache_dir: &Path) -> bool {
     })
 }
 
-/// A completed embedded-Node cache is exactly one trusted regular executable plus
-/// the empty completion marker. Current payloads check its expected length; a
-/// payload predating `node_size` falls back to its content digest.
+/// A completed embedded-Node cache is exactly one trusted regular executable, the library
+/// it needs on this machine, if any, and the empty completion marker. Current payloads check
+/// its expected length; a payload predating `node_size` falls back to its content digest.
 fn embedded_node_cache_is_ready(manifest: &Manifest, cache_dir: &Path) -> bool {
     if !cache_artifact_directory_is_trusted(cache_dir) || !completion_marker_is_ready(cache_dir) {
         return false;
@@ -866,8 +944,10 @@ fn embedded_node_cache_is_ready(manifest: &Manifest, cache_dir: &Path) -> bool {
 
     let expected_node = std::ffi::OsStr::new(node_exe_name());
     let marker = std::ffi::OsStr::new(CACHE_COMPLETE_MARKER);
+    let library = libatomic::for_node(manifest);
     let mut saw_node = false;
     let mut saw_marker = false;
+    let mut saw_library = library.is_none();
     let Ok(entries) = fs::read_dir(cache_dir) else {
         return false;
     };
@@ -887,11 +967,18 @@ fn embedded_node_cache_is_ready(manifest: &Manifest, cache_dir: &Path) -> bool {
                 return false;
             }
             saw_node = true;
+        } else if name.as_os_str() == libatomic::NAME {
+            if saw_library
+                || !library.is_some_and(|it| regular_file_matches_bytes(&entry.path(), it))
+            {
+                return false;
+            }
+            saw_library = true;
         } else {
             return false;
         }
     }
-    saw_node && saw_marker
+    saw_node && saw_marker && saw_library
 }
 
 /// [`embedded_node_cache_is_ready`], and no power cut damaged it.
@@ -1432,12 +1519,18 @@ fn embedded_node_file_is_ready(path: &Path, manifest: &Manifest) -> bool {
 
 /// Where this payload's embedded Node extracts to, keyed by content so two
 /// binaries carrying the same Node share one extraction.
+///
+/// A library beside it is part of that content. Machines can share a cache, and an image can
+/// get the library later: the Node beside ours is never started where the system has one.
 fn node_cache_dir(base: &Path, m: &Manifest) -> PathBuf {
-    base.join(unpacked::COMPILED_NODES).join(format!(
-        "{}-{}",
-        m.node_version,
-        short_key(&m.node_sha256)
-    ))
+    let key = match libatomic::for_node(m) {
+        Some(library) => blake3::hash(&[m.node_sha256.as_bytes(), library].concat())
+            .to_hex()
+            .to_string(),
+        None => m.node_sha256.clone(),
+    };
+    base.join(unpacked::COMPILED_NODES)
+        .join(format!("{}-{}", m.node_version, short_key(&key)))
 }
 
 /// Where this payload's app files extract to, keyed the same way.
@@ -1641,6 +1734,15 @@ fn acquire_embedded_node(
         .inspect_err(discard)?;
     phase("      node: decompressed + written");
     set_executable(&tmp_bin).inspect_err(discard)?;
+    if let Some(library) = libatomic::for_node(m) {
+        fs::write(tmp.join(libatomic::NAME), library)
+            .context("writing the library that the embedded Node needs")
+            .inspect_err(discard)?;
+    }
+    // Before others find it, because they would start it without a look.
+    if cfg!(target_os = "linux") {
+        explain_if_node_cannot_start(&tmp_bin).inspect_err(discard)?;
+    }
 
     // Windows doesn't rename a directory that is open.
     drop(held);
@@ -1648,36 +1750,18 @@ fn acquire_embedded_node(
         embedded_node_cache_is_ready(m, dir)
     })?;
     phase("      node: published");
-    explain_if_node_cannot_start(&node_bin)?;
     Ok(node_bin)
 }
 
-/// Turn a dynamic-linker failure into something the reader can act on.
+/// Turn a failure of the system's loader into something the reader can act on.
 ///
-/// The artifact carries its own Node, so nothing about it needs installing —
-/// except that Node itself links a handful of system libraries, and a minimal
-/// container image can lack one. On Linux the usual absentee is `libatomic`, and
-/// what the user sees without this is the linker's own line, which names a
-/// filename and says nothing about nub, the binary they ran, or the fix.
+/// The program brings its own Node, so nothing about it needs installing, except that Node
+/// links a few libraries of the system and a small image can lack one. The loader's line
+/// names a file and says nothing about what to do.
 ///
-/// Only on the COLD path. It cannot be done on the warm path at all: the launcher
-/// execs Node with inherited stdio, so the child's failure text goes straight to
-/// the terminal and is never seen here.
-///
-/// This spawn is the LARGEST single phase of a cold embed start — measured at
-/// 1059-1276 ms on macOS, four to seven times the decompression above — and it is
-/// still nearly free, for a reason worth writing down because the raw number says
-/// the opposite. What it pays for is the FIRST execution of a newly written,
-/// ad-hoc-signed ~107 MB Mach-O, which macOS validates once and then caches: a
-/// standalone control on a freshly copied and re-signed 145 MB `node` measured
-/// 1.52 s on the first exec and 0.02 s on each of the next three. The launcher's
-/// own exec follows immediately and would pay that validation itself if this
-/// did not. So the net cost here is the second spawn, ~20 ms — not the second
-/// that a phase trace attributes to it.
-///
-/// An earlier version of this comment claimed the decompression dominates and the
-/// spawn "is not measurable". Both halves are false on macOS, and the sentence
-/// sent one investigation looking for a regression that was never here.
+/// Only before a Node is unpacked for good. Every other start turns into that Node, and what
+/// the loader says then is never seen here. So a Node that fails this isn't kept, and each
+/// start of the program gives the same answer.
 fn explain_if_node_cannot_start(node_bin: &Path) -> Result<()> {
     let mut probe = Command::new(node_bin);
     probe.arg("--version");
@@ -1891,7 +1975,7 @@ fn discover_external_smol_node(m: &Manifest) -> Result<Option<(PathBuf, NodeVers
         let (actual, origin) = probe_node_version(&probes, &path)?;
         smol_candidate_matches(&actual, &target).then_some((path, actual, origin))
     });
-    Ok(verified.or_else(|| probe_path_node(&probes, &target)))
+    Ok(verified.or_else(|| probe_path_node(&probes, &target, std::env::var_os("PATH").as_deref())))
 }
 
 /// Node stores to READ, nearest first: the probed cache base, then the location
@@ -1916,6 +2000,10 @@ fn official_node_for_manifest(base: &Path, manifest: &Manifest) -> Option<PathBu
     // ICU the MACHINE happened to have, so a trimmed payload never dedups: it is
     // the one case where the embedded bytes are the point.
     if !manifest.node_icu.is_empty() {
+        return None;
+    }
+    // An official Node looks for its libraries only where the system has them.
+    if libatomic::for_node(manifest).is_some() {
         return None;
     }
     node_stores(base).into_iter().find_map(|store| {
@@ -2197,24 +2285,17 @@ fn is_executable_file(path: &Path) -> bool {
     kept::has_content(path)
 }
 
-/// Return a PATH candidate only when it meets the same policy as store scans.
-fn select_path_node(
-    candidate: (PathBuf, NodeVersion),
-    target: &SmolTarget,
-) -> Option<(PathBuf, NodeVersion)> {
-    smol_candidate_matches(&candidate.1, target).then_some(candidate)
-}
-
-/// Resolve `node` on PATH to its path + version, or `None` if absent, unparseable,
-/// or unsuitable for this payload.
+/// The first `node` on `path` that runs and that the payload accepts. A folder may hold
+/// one that is too old, in front of the one the user installed since.
 fn probe_path_node(
     probes: &cache::ProbeStore,
     target: &SmolTarget,
+    path: Option<&std::ffi::OsStr>,
 ) -> Option<(PathBuf, NodeVersion, NodeOrigin)> {
-    let path = which_on_path(node_exe_name())?;
-    let (version, origin) = probe_node_version(probes, &path)?;
-    let (path, version) = select_path_node((path, version), target)?;
-    Some((path, version, origin))
+    nub_core::all_on_path_in(path?, node_exe_name()).find_map(|node| {
+        let (version, origin) = probe_node_version(probes, &node)?;
+        smol_candidate_matches(&version, target).then_some((node, version, origin))
+    })
 }
 
 /// The version of the Node at `path` and whether that path is a shim, from a remembered
@@ -2252,7 +2333,12 @@ fn probe_node_version(
         }
     }
     phase_with(|| format!("  PROBE EXEC: {}", path.display()));
-    let (version, direct) = probe_node_version_inner(path)?;
+    let ProbedNode {
+        version,
+        direct,
+        env_flags,
+    } = probe_node_version_inner(path)?;
+    discovery::remember_accepted_env_flags(path, &version, &env_flags);
     // A version manager's shim is one path serving whichever Node the directory
     // selects, so only a path that IS the binary that answered may be remembered.
     if let Some(stamp) = stamp.as_ref().filter(|_| direct) {
@@ -2285,23 +2371,43 @@ fn node_binary_stamp(path: &Path) -> Option<String> {
     Some(format!("{mtime}:{}", metadata.len()))
 }
 
-/// The version of the Node at `path`, and whether `path` is that Node itself rather
-/// than a shim that ran it, from `process.execPath`. A binary that cannot answer the
-/// `-e` probe still reports `--version`, counted as not itself since nothing about
-/// its identity was learned.
-fn probe_node_version_inner(path: &Path) -> Option<(NodeVersion, bool)> {
+/// What a Node said about itself.
+#[derive(Debug, PartialEq)]
+struct ProbedNode {
+    version: NodeVersion,
+    /// Whether the path that was started is that Node rather than a shim that ran it.
+    direct: bool,
+    /// The flags it accepts, asked for with the rest because `discovery::accepted_env_flags`
+    /// would start it once more for them. Empty when it didn't say.
+    env_flags: String,
+}
+
+/// Start the Node at `path` and ask it. A binary that cannot answer the `-e` probe still
+/// reports `--version`, counted as not direct since nothing about its identity was learned.
+fn probe_node_version_inner(path: &Path) -> Option<ProbedNode> {
     let mut probe = Command::new(path);
     probe
         .arg("-e")
-        .arg("process.stdout.write(process.version + \"\\n\" + process.execPath)")
+        .arg(
+            "process.stdout.write([process.version, process.execPath, \
+             ...process.allowedNodeEnvironmentFlags].join(\"\\n\"))",
+        )
         .env_remove("NODE_OPTIONS");
     hidden::apply(&mut probe);
     if let Ok(out) = probe.output()
         && out.status.success()
-        && let Some((version, exec_path)) = String::from_utf8_lossy(&out.stdout).split_once('\n')
-        && let Ok(version) = version.trim().parse()
     {
-        return Some((version, same_file(path, Path::new(exec_path.trim()))));
+        let answer = String::from_utf8_lossy(&out.stdout);
+        let mut lines = answer.splitn(3, '\n');
+        if let (Some(version), Some(exec_path)) = (lines.next(), lines.next())
+            && let Ok(version) = version.trim().parse()
+        {
+            return Some(ProbedNode {
+                version,
+                direct: same_file(path, Path::new(exec_path.trim())),
+                env_flags: lines.next().unwrap_or_default().to_string(),
+            });
+        }
     }
     let mut probe = Command::new(path);
     probe.arg("--version");
@@ -2310,10 +2416,11 @@ fn probe_node_version_inner(path: &Path) -> Option<(NodeVersion, bool)> {
     if !out.status.success() {
         return None;
     }
-    Some((
-        String::from_utf8_lossy(&out.stdout).trim().parse().ok()?,
-        false,
-    ))
+    Some(ProbedNode {
+        version: String::from_utf8_lossy(&out.stdout).trim().parse().ok()?,
+        direct: false,
+        env_flags: String::new(),
+    })
 }
 
 /// Whether two paths name one file, hard links included where the platform says.
@@ -2635,6 +2742,7 @@ fn restore_app_files(view: &PayloadView<'_>, base: &Path, app_dir: &Path) -> Res
     // They are written out first. A note with a new date would also cover what the program
     // wrote before now.
     let restored = extract_app_files(view, damaged.iter().copied(), &tmp)
+        .inspect(|()| take_quarantine_off(&tmp))
         .and_then(|()| kept::sync_tree(&tmp))
         .and_then(|()| move_app_files(view, &damaged, &tmp, app_dir));
     let _ = fs::remove_dir_all(&tmp);
@@ -2959,6 +3067,33 @@ fn create_private_file(path: &Path) -> std::io::Result<fs::File> {
     Ok(file)
 }
 
+/// Take macOS's download mark off the files of the staged tree `dir`.
+///
+/// Some apps have every file marked that a program writes which was started in them, such as
+/// a Git client with a terminal. Gatekeeper then stops the Node this program brought along,
+/// and its native packages, however the program itself is signed, and it stops them in every
+/// other terminal too, because the cache is shared. The files need no second check: they
+/// were part of the program, or matched the checksum of the Node release.
+fn take_quarantine_off(dir: &Path) {
+    /// False once a file had no mark, or one that this process may not take off. The others
+    /// were written by the same process, so they are no different.
+    fn clear(dir: &Path) -> bool {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return true;
+        };
+        entries.flatten().all(|entry| match entry.file_type() {
+            Ok(kind) if kind.is_dir() => clear(&entry.path()),
+            Ok(kind) if kind.is_file() => {
+                nub_core::quarantine::clear(&entry.path()).unwrap_or(false)
+            }
+            _ => true,
+        })
+    }
+    if cfg!(target_os = "macos") {
+        clear(dir);
+    }
+}
+
 /// Write the completion marker, once everything else is in the staged tree.
 fn seal_cache_dir(tmp: &Path) -> Result<()> {
     let marker = tmp.join(CACHE_COMPLETE_MARKER);
@@ -2996,6 +3131,7 @@ where
         Flush::Noted if !on_disk::memory_is_short() => on_disk::current_boot(),
         _ => None,
     };
+    take_quarantine_off(tmp);
     seal_cache_dir(tmp)
         .and_then(|()| match boot {
             Some(_) => Ok(()),
@@ -3837,6 +3973,8 @@ mod tests {
             node_size: b"node".len() as u64,
             node_frames: Vec::new(),
             node_icu: String::new(),
+            node_brings_libatomic: false,
+            unpacks_for_node: false,
             app_compressed: false,
             app_sha256: "app-cache-key".to_string(),
             app_dirs: Vec::new(),
@@ -5070,6 +5208,48 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn what_is_unpacked_carries_no_download_mark() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let base = fresh_cache_dir("quarantine");
+        let tmp = base.join("tmp");
+        let dest = base.join("dest");
+        create_staging_dir(&tmp).unwrap();
+        create_staging_subdirs(&tmp, &tmp.join("node_modules/addon")).unwrap();
+        let files = ["node", "node_modules/addon/addon.node"];
+        for file in files {
+            let path = tmp.join(file);
+            write_file(&path, b"code").unwrap();
+            // As the system does with every file that a program in such an app writes.
+            let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+            let mark = b"0081;00000000;Example;";
+            // SAFETY: both strings end with a NUL and outlive the call.
+            let marked = unsafe {
+                libc::setxattr(
+                    path.as_ptr(),
+                    c"com.apple.quarantine".as_ptr(),
+                    mark.as_ptr().cast(),
+                    mark.len(),
+                    0,
+                    0,
+                )
+            };
+            assert_eq!(marked, 0);
+        }
+
+        publish_cache_dir(&tmp, &dest, Flush::Noted, |dir| {
+            marked_test_artifact_is_ready(dir, &dir.join("node"))
+        })
+        .unwrap();
+        for file in files {
+            let was_marked = nub_core::quarantine::clear(&dest.join(file)).unwrap();
+            assert!(!was_marked, "{file} still had the mark");
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn publication_adopts_a_complete_concurrent_winner() {
         let base = fresh_cache_dir("winner");
@@ -5332,11 +5512,6 @@ mod tests {
         assert!(!smol_candidate_matches(&newer, &exact));
         assert!(smol_candidate_matches(&newer, &legacy_floor));
 
-        // PATH probing shells out only to identify `node --version`; selection is
-        // pure so this exercises the shared policy without launching a process.
-        assert!(select_path_node((PathBuf::from("node"), floor), &exact).is_some());
-        assert!(select_path_node((PathBuf::from("node"), newer), &exact).is_none());
-
         let range = SmolTarget {
             floor: NodeVersion::new(22, 0, 0),
             exact: false,
@@ -5347,10 +5522,6 @@ mod tests {
         assert!(!smol_candidate_matches(&NodeVersion::new(21, 7, 3), &range));
         assert!(!smol_candidate_matches(&NodeVersion::new(23, 0, 0), &range));
         assert!(!smol_candidate_matches(&NodeVersion::new(26, 5, 0), &range));
-        assert!(
-            select_path_node((PathBuf::from("node"), NodeVersion::new(26, 5, 0)), &range).is_none(),
-            "PATH must apply the range ceiling too"
-        );
     }
 
     /// A payload carrying a `registerHooks` shim must refuse a discovered Node that
@@ -5498,7 +5669,7 @@ mod tests {
         let node = fake_version_manager_node(
             &base,
             "24.14.0",
-            "#!/bin/sh\nprintf 'v24.14.0\\n%s' \"$0\"\n",
+            "#!/bin/sh\nprintf 'v24.14.0\\n%s\\n--one\\n--two' \"$0\"\n",
         );
         let shim = base.join("shim-node");
         nub_core::test_support::write_executable(
@@ -5506,12 +5677,50 @@ mod tests {
             &format!("#!/bin/sh\nexec '{}' \"$@\"\n", node.display()),
         );
 
-        let version = NodeVersion::new(24, 14, 0);
-        assert_eq!(
-            probe_node_version_inner(&node),
-            Some((version.clone(), true))
+        let answered = |direct| ProbedNode {
+            version: NodeVersion::new(24, 14, 0),
+            direct,
+            env_flags: "--one\n--two".to_string(),
+        };
+        assert_eq!(probe_node_version_inner(&node), Some(answered(true)));
+        assert_eq!(probe_node_version_inner(&shim), Some(answered(false)));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// 23.2 is inside the range and lacks the API the program needs, 26 is above it, and
+    /// one doesn't start.
+    #[cfg(unix)]
+    #[test]
+    fn a_later_node_on_path_is_used_when_the_first_ones_are_not_accepted() {
+        let base = fresh_cache_dir("smol-path-order");
+        let node = |folder: &str, script: &str| {
+            let node = base.join(folder).join("node");
+            fs::create_dir_all(node.parent().unwrap()).unwrap();
+            nub_core::test_support::write_executable(&node, script);
+            node
+        };
+        node("a", "#!/bin/sh\nprintf 'v23.2.0\\n'\n");
+        node("b", "#!/definitely/not/a/real/interpreter\n");
+        node("d", "#!/bin/sh\nprintf 'v26.0.0\\n'\n");
+        let good = node("e", "#!/bin/sh\nprintf 'v24.14.0\\n'\n");
+        node("f", "#!/bin/sh\nprintf 'v25.0.0\\n'\n");
+        let target = SmolTarget {
+            floor: NodeVersion::new(22, 15, 0),
+            exact: false,
+            range: Some(parse_target_spec(">=22.15 <26").unwrap()),
+            requires_augmentation: true,
+        };
+
+        let path = std::env::join_paths(["a", "b", "c", "d", "e", "f"].map(|dir| base.join(dir)));
+        let found = probe_path_node(
+            &cache::ProbeStore::resolve(),
+            &target,
+            Some(path.unwrap().as_os_str()),
         );
-        assert_eq!(probe_node_version_inner(&shim), Some((version, false)));
+        assert_eq!(
+            found.map(|(node, version, _)| (node, version)),
+            Some((good, NodeVersion::new(24, 14, 0)))
+        );
         let _ = fs::remove_dir_all(&base);
     }
 

@@ -23,6 +23,8 @@ on:
       - 'tests/compile-corpus/**'
       - 'tests/compile-metadata/**'
       - 'tests/compile-hide-console/**'
+      - 'tests/compile-signing/**'
+      - 'tests/compile-stock-linux/**'
       - 'tests/lib/**'
       - 'scripts/elf-needs.mts'
       - 'scripts/pe-imports.mts'
@@ -48,6 +50,8 @@ on:
       - 'tests/compile-corpus/**'
       - 'tests/compile-metadata/**'
       - 'tests/compile-hide-console/**'
+      - 'tests/compile-signing/**'
+      - 'tests/compile-stock-linux/**'
       - 'tests/lib/**'
       - 'scripts/elf-needs.mts'
       - 'scripts/pe-imports.mts'
@@ -153,6 +157,10 @@ jobs:
           set -euo pipefail
           node scripts/elf-needs.mts target/release/nub crates/nub-launcher/target/release/nub-launcher runtime/addons
           docker run --rm -v "$PWD/target/release:/nub:ro" almalinux:8 /nub/nub --version
+      - name: Compiled programs start on stock Linux images
+        if: runner.os == 'Linux'
+        shell: bash
+        run: tests/compile-stock-linux/run.sh target/release/nub crates/nub-launcher/target/release/nub-launcher
       # The check release.yml makes, for both architectures. The runners have the Visual C++
       # redistributable, so no test here notices a file that needs it.
       - name: Check that no file needs the Visual C++ redistributable
@@ -286,6 +294,21 @@ jobs:
           version="$(node --version)"
           NUB="$nub" __NUB_LAUNCHER_TEMPLATE="$launcher" \
             tests/compile-metadata/run.sh "${version#v}"
+      # `codesign` and Authenticode refuse a file for reasons that no test of the writer
+      # knows, and only their own systems have them.
+      - name: A compiled program can be signed
+        if: runner.os != 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          nub="$GITHUB_WORKSPACE/target/release/nub"
+          launcher="$GITHUB_WORKSPACE/crates/nub-launcher/target/release/nub-launcher"
+          if [[ "$RUNNER_OS" == Windows ]]; then nub+='.exe'; launcher+='.exe'; fi
+          test -f "$nub"
+          test -f "$launcher"
+          version="$(node --version)"
+          NUB="$nub" __NUB_LAUNCHER_TEMPLATE="$launcher" \
+            node tests/compile-signing/run.mjs "${version#v}"
       # Windows only, and the other half of the metadata step above: the subsystem
       # is a PE field, and the launcher this job built is the host's. The unit
       # tests already prove the byte survives the resource rewrite — what needs a

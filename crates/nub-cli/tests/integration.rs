@@ -363,6 +363,88 @@ fn a_smol_payload_records_whether_it_needs_the_register_hooks_shim() {
     );
 }
 
+/// A program that runs from memory gets the parts of its bundle through module hooks, and
+/// from `data:` URLs on a Node that has none. It can't tell which, except by the time.
+#[cfg(feature = "compile")]
+#[test]
+fn a_program_that_runs_from_memory_loads_its_parts_with_and_without_module_hooks() {
+    let runtime = compile_test_runtime();
+    let work = unique_test_cache();
+    std::fs::create_dir_all(&work).expect("create the work dir");
+    for (name, source) in [
+        ("package.json", "{ \"name\": \"app\" }\n"),
+        (
+            "app.mjs",
+            "import common from './common.cjs';\n\
+             const late = await import('./late.mjs');\n\
+             const later = await import('./later.mjs');\n\
+             console.log(common.sum(2, 3), late.value, later.value, late === (await import('./late.mjs')));\n\
+             console.log(import.meta.url, import.meta.filename);\n\
+             console.log(typeof common.fs.readFileSync, typeof require);\n\
+             throw new RangeError('at the end');\n",
+        ),
+        (
+            "common.cjs",
+            "exports.sum = (a, b) => a + b;\nexports.fs = require('node:fs');\n",
+        ),
+        // The two share a module that the main file doesn't have, so they import a part.
+        (
+            "late.mjs",
+            "import { half } from './shared.mjs';\nexport const value = half(84);\n",
+        ),
+        (
+            "later.mjs",
+            "import { half } from './shared.mjs';\nexport const value = half(14);\n",
+        ),
+        ("shared.mjs", "export const half = (whole) => whole / 2;\n"),
+        (
+            "without-hooks.cjs",
+            "require('node:module').registerHooks = undefined;\n",
+        ),
+    ] {
+        std::fs::write(work.join(name), source).expect("write the program");
+    }
+    let artifact = work.join(format!("app{}", std::env::consts::EXE_SUFFIX));
+    let entry = work.join("app.mjs");
+    let compiled = compile_smol_artifact(&runtime, &work, &work.join("cache"), &entry, &artifact);
+    let said = String::from_utf8_lossy(&compiled.stderr);
+    assert!(compiled.status.success(), "compile failed: {said}");
+
+    let run = |caches: &str, options: &str| {
+        let mut cmd = scratch::command(&artifact);
+        cmd.current_dir(&work)
+            .env("XDG_CACHE_HOME", work.join(caches))
+            .env("NODE_OPTIONS", options);
+        let output =
+            run_compiled_artifact_command_with_timeout(cmd, std::time::Duration::from_secs(20));
+        assert!(
+            !work.join(caches).join("nub/compile-app").exists(),
+            "the program runs from memory: {said}"
+        );
+        (
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).contains("RangeError: at the end"),
+        )
+    };
+    let with = run("with", "");
+    assert_eq!(with.0, Some(1), "{with:?}");
+    assert!(with.1.starts_with("5 42 7 true\nfile:///"), "{with:?}");
+    assert!(with.1.ends_with("function undefined\n"), "{with:?}");
+    assert!(with.2, "the error is reported as Node reports it");
+    let without = run("without", "--require ./without-hooks.cjs");
+    assert_eq!(with, without);
+
+    let hooks = scratch::command("node")
+        .args(["-p", "typeof require('node:module').registerHooks"])
+        .output()
+        .expect("ask Node for its hooks");
+    let hooks = String::from_utf8_lossy(&hooks.stdout).trim() == "function";
+    let kept = |caches: &str| work.join(caches).join("nub/compile-v8").exists();
+    assert_eq!(kept("with"), hooks, "the compiled code is kept for later");
+    assert!(!kept("without"));
+}
+
 /// An `--external` package resolves on the machine that RUNS the artifact, and a
 /// missing one stops it with the shim's "Cannot find" error.
 ///
@@ -467,6 +549,7 @@ fn an_external_package_resolves_where_the_artifact_runs() {
 /// The blob's `execArgv` field is what the container needs and it reached release
 /// as three backports, so the band is not one floor: 24.7 and later, or the 22.20
 /// line, with 23.x excluded because it went end of life before any of them landed.
+/// The glibc builds of Node 25 and later link `libatomic`, which only a launcher can bring.
 /// Kept here rather than reached for through the compiler so a test asserting what
 /// the compiler chose cannot agree with it by construction.
 #[cfg(feature = "compile")]
@@ -474,6 +557,9 @@ fn sea_container_is_available(target: &str) -> bool {
     let Some((major, minor, patch)) = parse_node_version(target) else {
         return false;
     };
+    if cfg!(all(target_os = "linux", target_env = "gnu")) && major >= 25 {
+        return false;
+    }
     let version = (major, minor, patch);
     version >= (24, 7, 0) || (version >= (22, 20, 0) && major < 23)
 }
@@ -548,6 +634,83 @@ fn a_single_executable_starts_child_processes() {
             String::from_utf8_lossy(&ran.stderr)
         );
     }
+}
+
+/// Node checks the `--import` of a single executable's `NODE_OPTIONS` and imports nothing, which
+/// leaves it to the loader: for the program, for its workers, and for a child that runs a source.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_program_imports_what_node_options_names() {
+    let runtime = compile_test_runtime();
+    let work = unique_test_cache();
+    let started_in = work.join("started in");
+    let artifact = work.join(format!("imports{}", std::env::consts::EXE_SUFFIX));
+    std::fs::create_dir_all(&started_in).expect("create the work dir");
+    for (name, source) in [
+        (
+            "app.mjs",
+            r#"import { spawnSync } from "node:child_process";
+import { Worker } from "node:worker_threads";
+console.log("program", seen.join());
+new Worker(new URL("./worker.mjs", import.meta.url)).on("exit", () => {
+  const args = ["--import", "./third.mjs", "-e", "console.log('child', seen.join())"];
+  spawnSync(process.execPath, args, { stdio: "inherit" });
+});
+"#,
+        ),
+        ("worker.mjs", "console.log('worker', seen.join());\n"),
+        (
+            "started in/required.cjs",
+            "globalThis.seen = ['required'];\n",
+        ),
+        (
+            "started in/first.mjs",
+            "await new Promise(setImmediate);\nseen.push('first');\n",
+        ),
+        ("started in/the second.mjs", "seen.push('second');\n"),
+        ("started in/third.mjs", "seen.push('third');\n"),
+        ("started in/fails.mjs", "throw new Error('on purpose');\n"),
+    ] {
+        std::fs::write(work.join(name), source).expect("write a file");
+    }
+    let compiled = scratch::nub()
+        .args(["compile", "--target", &runtime.node_target, "--out"])
+        .arg(&artifact)
+        .arg("app.mjs")
+        .current_dir(&work)
+        .env("__NUB_LAUNCHER_TEMPLATE", &runtime.launcher)
+        .output()
+        .expect("spawn nub compile");
+    assert!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+
+    let run = |node_options: &str| {
+        let ran = scratch::command(&artifact)
+            .current_dir(&started_in)
+            .env("NODE_OPTIONS", node_options)
+            .output()
+            .expect("start the program");
+        (
+            ran.status.code(),
+            String::from_utf8_lossy(&ran.stdout).replace('\r', ""),
+            String::from_utf8_lossy(&ran.stderr).into_owned(),
+        )
+    };
+    let (code, out, err) =
+        run(r#"--import ./first.mjs --import="./the second.mjs" --require ./required.cjs"#);
+    assert_eq!(
+        out,
+        "program required,first,second\nworker required,first,second\n\
+         child required,first,second,third\n",
+        "{err}"
+    );
+    assert_eq!(code, Some(0));
+    let (code, out, err) = run("--import=./fails.mjs");
+    assert_eq!((code, &*out), (Some(1), ""), "{err}");
+    assert!(err.contains("Error: on purpose"), "{err}");
 }
 
 /// Node writes its code cache when a program ends by itself, and a server is stopped by a
@@ -1720,6 +1883,48 @@ fn an_unbundled_flag_covers_the_subpaths_of_its_package() {
             ),
         ],
         &["p"],
+    );
+    assert_eq!(compiled, node);
+}
+
+/// What a package needs is read from all of its code. `schema` keeps some of it in a folder
+/// that mostly holds type declarations, and has a build for browsers that asks for a file
+/// `address` doesn't have.
+#[cfg(feature = "compile")]
+#[test]
+fn an_unbundled_package_gets_what_all_of_its_code_needs() {
+    let (node, compiled) = uncompiled_and_compiled(
+        &[
+            (
+                "app.mjs",
+                "import schema from \"schema\";\nconsole.log(schema);\n",
+            ),
+            (
+                "node_modules/schema/package.json",
+                r#"{"name":"schema","version":"1.0.0","main":"lib/index.js","dependencies":{"address":"*"}}"#,
+            ),
+            (
+                "node_modules/schema/lib/index.js",
+                "module.exports = require(\"./types/text\");\n",
+            ),
+            (
+                "node_modules/schema/lib/types/text.js",
+                "module.exports = require(\"address\");\n",
+            ),
+            (
+                "node_modules/schema/dist/browser.js",
+                "require(\"address/gone.js\");\n",
+            ),
+            (
+                "node_modules/address/package.json",
+                r#"{"name":"address","version":"1.0.0"}"#,
+            ),
+            (
+                "node_modules/address/index.js",
+                "module.exports = \"address\";\n",
+            ),
+        ],
+        &["schema"],
     );
     assert_eq!(compiled, node);
 }
@@ -3122,7 +3327,8 @@ fn assert_compiled_prints_what_node_prints(
     flags: &[&str],
     expected: &str,
 ) -> String {
-    assert_compiled_in(&unique_test_cache(), case, files, entry, flags, expected)
+    let flags = [&["--smol"][..], flags].concat();
+    assert_compiled_in(&unique_test_cache(), case, files, entry, &flags, expected)
 }
 
 /// [`assert_compiled_prints_what_node_prints`], in a folder of the caller's.
@@ -3154,7 +3360,7 @@ fn assert_compiled_in(
     );
     let artifact = work.join(format!("artifact{}", std::env::consts::EXE_SUFFIX));
     let compiled = scratch::nub()
-        .args(["compile", "--smol", "--target", &runtime.node_target])
+        .args(["compile", "--target", &runtime.node_target])
         .args(flags)
         .arg("--out")
         .arg(&artifact)
@@ -3218,7 +3424,7 @@ fn a_project_is_one_program_however_its_folder_is_spelled() {
             ),
         ],
         "app.mjs",
-        &[],
+        &["--smol"],
         "true true",
     );
 }
@@ -3269,7 +3475,12 @@ fn a_compiled_program_loads_the_file_main_names() {
         ("node_modules/umd/esm/package.json", r#"{"type":"module"}"#),
         (
             "node_modules/umd/esm/main.js",
-            "import mark from 'mark';\nexport const format = (text) => mark.default(text);\n",
+            "import mark from 'mark';\nimport { again } from './again.jsx';\n\
+             export const format = (text) => [mark.default(text), again(text)].sort()[0];\n",
+        ),
+        (
+            "node_modules/umd/esm/again.jsx",
+            "import mark from 'mark';\nexport const again = (text) => mark.default(text);\n",
         ),
         ("node_modules/mark/package.json", r#"{"name":"mark"}"#),
         (
@@ -3302,8 +3513,9 @@ fn a_compiled_program_loads_the_file_main_names() {
         ),
         (
             "app.mjs",
-            "import both from 'both';\nimport { format } from 'umd';\nimport 'quiet';\nimport host from 'host';\n\
-             console.log(typeof both, format('a'), host());\n",
+            "import both from 'both';\nimport umd, { format } from 'umd';\nimport 'quiet';\nimport host from 'host';\n\
+             const later = await import('umd');\n\
+             console.log(typeof both, format('a'), host(), umd.format('c'), later.default === umd);\n",
         ),
     ];
     for (case, flags) in [
@@ -3315,14 +3527,679 @@ fn a_compiled_program_loads_the_file_main_names() {
             &files,
             "app.mjs",
             flags,
-            "function <a> function main <b>",
+            "function <a> function main <b> <c> true",
         );
+    }
+}
+
+/// `dep` is in the program's own bundle, and then in that of the files `host` ships with.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_program_gets_from_a_required_es_module_what_node_gives() {
+    let files = [
+        (
+            "node_modules/dep/named.mjs",
+            "export const name = 'named';\n",
+        ),
+        (
+            "node_modules/dep/standard.mjs",
+            "export default 'standard';\nexport const name = 'named';\n",
+        ),
+        (
+            "node_modules/dep/marked.mjs",
+            "export default 'standard';\nexport const __esModule = 'its own';\n",
+        ),
+        (
+            "node_modules/dep/whole.mjs",
+            "const whole = 'whole';\nexport { whole as 'module.exports' };\n",
+        ),
+        (
+            "node_modules/dep/index.js",
+            "const named = require('./named.mjs');\nconst standard = require('./standard.mjs');\n\
+             module.exports = [\n  named.name, named.__esModule,\n  \
+             standard.name, standard.__esModule, standard === require('./standard.mjs'),\n  \
+             require('./marked.mjs').__esModule, require('./whole.mjs'),\n];\n",
+        ),
+        ("node_modules/dep/package.json", r#"{"name":"dep"}"#),
+        (
+            "node_modules/host/package.json",
+            r#"{"name":"host","version":"1.0.0","dependencies":{"dep":"*"}}"#,
+        ),
+        (
+            "node_modules/host/index.js",
+            "module.exports = require('dep');\n",
+        ),
+        (
+            "app.cjs",
+            "console.log(require('host').map(String).join());\n",
+        ),
+    ];
+    for (case, flags) in [
+        ("every package bundled", &[][..]),
+        ("one package as files", &["--unbundled", "host"]),
+    ] {
+        assert_compiled_prints_what_node_prints(
+            case,
+            &files,
+            "app.cjs",
+            flags,
+            "named,undefined,named,true,true,its own,whole",
+        );
+    }
+}
+
+/// `inject` reads the names of a function's parameters out of its source text, and passes what
+/// it holds under those names. The function is the program's own, or one of `inner`, which
+/// is bundled for `host`, a package that ships as files.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_program_can_read_the_names_of_parameters() {
+    let files = [
+        (
+            "node_modules/inject/package.json",
+            r#"{"name":"inject","version":"1.0.0"}"#,
+        ),
+        (
+            "node_modules/inject/index.js",
+            "module.exports = (held, target) => {\n  \
+               const names = String(target).match(/\\(([^)]*)\\)/)[1].split(',');\n  \
+               return target(...names.map((name) => held[name.trim()]));\n\
+             };\n",
+        ),
+        (
+            "node_modules/host/package.json",
+            r#"{"name":"host","version":"1.0.0","dependencies":{"inner":"*"}}"#,
+        ),
+        (
+            "node_modules/host/index.js",
+            "module.exports = () => require('inner')();\n",
+        ),
+        (
+            "node_modules/inner/package.json",
+            r#"{"name":"inner","version":"1.0.0","dependencies":{"inject":"*"}}"#,
+        ),
+        (
+            "node_modules/inner/index.js",
+            "const inject = require('inject');\n\
+             const open = (reader, writer) => `${reader} ${writer}`;\n\
+             module.exports = () => inject({ writer: 'w', reader: 'r' }, open);\n",
+        ),
+        ("table.txt", "table\n"),
+        (
+            "own.mjs",
+            "import inject from \"inject\";\n\
+             function connect(database, logger) {\n  return `${database} ${logger}`;\n}\n\
+             console.log(inject({ logger: \"log\", database: \"db\" }, connect));\n",
+        ),
+        (
+            "package.mjs",
+            "import host from \"host\";\nconsole.log(host());\n",
+        ),
+    ];
+    for (entry, flags, expected) in [
+        ("own.mjs", &[][..], "db log"),
+        ("own.mjs", &["--smol"], "db log"),
+        ("own.mjs", &["--include", "table.txt"], "db log"),
+        ("package.mjs", &["--unbundled", "host"], "r w"),
+        ("package.mjs", &["--unbundled", "host", "--smol"], "r w"),
+    ] {
+        let case = format!("{entry} {flags:?}");
+        assert_compiled_in(&unique_test_cache(), &case, &files, entry, flags, expected);
+    }
+}
+
+/// `--no-keep-names` shortens every name, in the program and in a package that is bundled for
+/// one that ships as files.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_program_has_short_names_when_asked() {
+    let runtime = compile_test_runtime();
+    let work = unique_test_cache();
+    let source = "class Registry {}\nconst open = (reader) => [reader];\n";
+    for (path, text) in [
+        (
+            "node_modules/host/package.json",
+            r#"{"name":"host","version":"1.0.0","dependencies":{"inner":"*"}}"#.to_string(),
+        ),
+        (
+            "node_modules/host/index.js",
+            "module.exports = () => require('inner');\n".to_string(),
+        ),
+        (
+            "node_modules/inner/package.json",
+            r#"{"name":"inner","version":"1.0.0"}"#.to_string(),
+        ),
+        (
+            "node_modules/inner/index.js",
+            format!("{source}module.exports = [Registry.name, open].join();\n"),
+        ),
+        (
+            "app.mjs",
+            format!(
+                "import host from \"host\";\n{source}console.log([Registry.name, open, host()].join());\n"
+            ),
+        ),
+    ] {
+        let path = work.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let artifact = work.join(format!("artifact{}", std::env::consts::EXE_SUFFIX));
+    for (flags, kept) in [(&[][..], 2), (&["--no-keep-names"], 0)] {
+        let compiled = scratch::nub()
+            .args(["compile", "--smol", "--target", &runtime.node_target])
+            .args(["--unbundled", "host", "--out"])
+            .arg(&artifact)
+            .args(flags)
+            .arg("app.mjs")
+            .current_dir(&work)
+            .env("XDG_CACHE_HOME", work.join("cache"))
+            .env("__NUB_LAUNCHER_TEMPLATE", &runtime.launcher)
+            .output()
+            .expect("spawn nub compile");
+        assert!(
+            compiled.status.success(),
+            "{flags:?}: compile failed: {}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        let ran = run_compiled_artifact_with_timeout(&artifact, &work);
+        let said = String::from_utf8_lossy(&ran.stdout);
+        for (name, wanted) in [("Registry", kept), ("reader", kept * 2)] {
+            let found = said.matches(name).count();
+            assert_eq!(found, wanted, "{flags:?}, {name}: {said}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// A script that a program starts by a path gets the files it names and the modules it only
+/// loads under a condition: when it is bundled, and when it runs as the file it is. `reads`
+/// and `loose` do because they import nothing, and `asks` because it asks whether it is the
+/// program.
+#[cfg(feature = "compile")]
+#[test]
+fn a_script_a_compiled_program_starts_by_path_gets_what_it_needs() {
+    let files = [
+        ("package.json", r#"{"name":"app"}"#),
+        (
+            "jobs/fixed.js",
+            "const { readFileSync } = require('node:fs');\nconst { join } = require('node:path');\n\
+             require('./say')(readFileSync(join(__dirname, '../text/fixed.txt'), 'utf8'));\n",
+        ),
+        (
+            "jobs/reads.js",
+            "const { readFileSync } = require('node:fs');\nconst { join } = require('node:path');\n\
+             const text = readFileSync(join(__dirname, '../text/reads.txt'), 'utf8');\n\
+             process.send ? process.send(text) : require('node:worker_threads').parentPort.postMessage(text);\n",
+        ),
+        ("jobs/loads.js", "if (process) require('./say')('loads');\n"),
+        (
+            "jobs/asks.js",
+            "if (require.main === module || !process.send) {\n  const { text } = require('./lib/part');\n  \
+             require('./say')(text());\n}\n",
+        ),
+        (
+            "jobs/lib/part.js",
+            "const { readFileSync } = require('node:fs');\nconst { join } = require('node:path');\n\
+             exports.text = () => readFileSync(join(__dirname, 'part.txt'), 'utf8');\n",
+        ),
+        (
+            "jobs/loose.js",
+            "said = 'loose';\n\
+             process.send ? process.send(said) : require('node:worker_threads').parentPort.postMessage(said);\n",
+        ),
+        (
+            "jobs/say.js",
+            "module.exports = (text) =>\n  \
+             process.send ? process.send(text) : require('node:worker_threads').parentPort.postMessage(text);\n",
+        ),
+        ("jobs/lib/part.txt", "asks"),
+        ("text/fixed.txt", "fixed"),
+        ("text/reads.txt", "reads"),
+        (
+            "main.js",
+            "const { fork } = require('node:child_process');\nconst { join } = require('node:path');\n\
+             const { Worker } = require('node:worker_threads');\n\
+             const told = (started) =>\n  new Promise((done, fail) => started.once('message', done).once('error', fail).once('exit', fail));\n\
+             Promise.all([\n  \
+             fork(join(__dirname, 'jobs/fixed.js')), new Worker(join(__dirname, 'jobs/fixed.js')),\n  \
+             fork(join(__dirname, 'jobs/reads.js')), new Worker(join(__dirname, 'jobs/reads')),\n  \
+             fork(join(__dirname, 'jobs/loads.js')), new Worker(join(__dirname, 'jobs/loads')),\n  \
+             fork(join(__dirname, 'jobs/asks.js')), new Worker(join(__dirname, 'jobs/asks.js')),\n  \
+             fork(join(__dirname, 'jobs/loose.js')), new Worker(join(__dirname, 'jobs/loose')),\n\
+             ].map(told)).then((all) => console.log(all.join(' ')), (why) => console.log('failed', why));\n",
+        ),
+    ];
+    for flags in [&["--smol"][..], &[]] {
+        assert_compiled_in(
+            &unique_test_cache(),
+            &format!("started scripts {flags:?}"),
+            &files,
+            "main.js",
+            flags,
+            "fixed fixed reads reads loads loads asks asks loose loose",
+        );
+    }
+}
+
+/// A package that imports whatever it is told to finds what it finds under Node: a dependency
+/// of its own, a file of its own, one of the user's. A package that happens to be installed
+/// above the binary's cache folder is not among them. `tidy` has such an import too, in a file
+/// that the program doesn't use.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_package_imports_by_a_name_it_works_out() {
+    let files = [
+        (
+            "node_modules/loader/package.json",
+            r#"{"name":"loader","version":"1.0.0","main":"index.js","dependencies":{"part":"*"}}"#,
+        ),
+        (
+            "node_modules/loader/index.js",
+            "const { join } = require('node:path');\nconst { pathToFileURL } = require('node:url');\n\
+             exports.load = (name) => import(name);\n\
+             exports.own = (name) => import(pathToFileURL(join(__dirname, name)).href);\n\
+             exports.needs = async (name) => require(name);\n",
+        ),
+        ("node_modules/loader/own.mjs", "export default 'own';\n"),
+        (
+            "node_modules/part/package.json",
+            r#"{"name":"part","version":"1.0.0","main":"index.js"}"#,
+        ),
+        ("node_modules/part/index.js", "module.exports = 'part';\n"),
+        (
+            "node_modules/tidy/package.json",
+            r#"{"name":"tidy","version":"1.0.0","exports":"./index.mjs","sideEffects":false}"#,
+        ),
+        (
+            "node_modules/tidy/index.mjs",
+            "export { tidy } from './tidy.mjs';\nexport { load } from './load.mjs';\n",
+        ),
+        (
+            "node_modules/tidy/tidy.mjs",
+            "export const tidy = 'tidy';\n",
+        ),
+        (
+            "node_modules/tidy/load.mjs",
+            "export const load = (name) => import(name);\n",
+        ),
+        (
+            "run-cache/node_modules/stray/package.json",
+            r#"{"name":"stray","version":"1.0.0","main":"index.js"}"#,
+        ),
+        (
+            "run-cache/node_modules/stray/index.js",
+            "module.exports = 'stray';\n",
+        ),
+        ("config.mjs", "export default 'config';\n"),
+        (
+            "app.mjs",
+            "import { resolve } from 'node:path';\nimport { pathToFileURL } from 'node:url';\n\
+             import { load, needs, own } from 'loader';\nimport { tidy } from 'tidy';\n\
+             const told = await Promise.allSettled([\n  \
+             load('part'), own('own.mjs'), load(pathToFileURL(resolve('config.mjs')).href),\n  \
+             load('stray'), needs('part'), needs('stray'),\n]);\n\
+             console.log(tidy, ...told.map(({ value, reason }) => reason?.code ?? value.default ?? value));\n",
+        ),
+    ];
+    for flags in [&["--smol"][..], &[]] {
+        let said = assert_compiled_in(
+            &unique_test_cache(),
+            &format!("a name worked out {flags:?}"),
+            &files,
+            "app.mjs",
+            flags,
+            "tidy part own config ERR_MODULE_NOT_FOUND part MODULE_NOT_FOUND",
+        );
+        assert!(said.contains("  loader/index.js:3 import(name)"), "{said}");
+        assert!(!said.contains("tidy"), "{said}");
+    }
+}
+
+/// A tool compiled from `node_modules` ships as installed when it needs files that a bundle
+/// doesn't have, and then runs as it does under Node: as the main module, from its own file.
+/// Each of these needs one in another way. `plain` needs none and stays a bundle.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_tool_from_node_modules_finds_what_it_ships() {
+    const SHOW: &str = "const { basename } = require('node:path');\n\
+        exports.show = (main, file, ...more) => console.log(main, basename(process.argv[1]) === basename(file), ...more);\n";
+    let manifest =
+        |name: &str, more: &str| format!(r#"{{"name":"{name}","version":"3.2.1"{more}}}"#);
+    let deps = r#","dependencies":{"show":"*"}"#;
+    let tool = |bin: &'static str, body: &'static str, more: Vec<(&'static str, &'static str)>| {
+        (bin, body, more)
+    };
+    let cases = [
+        (
+            tool(
+                "plain/bin/cli.js",
+                "#!/usr/bin/env node\nrequire('show').show(require.main === module, process.argv[1]);\n",
+                vec![],
+            ),
+            deps,
+            "true true",
+            false,
+        ),
+        (
+            tool(
+                "config/bin/cli.js",
+                "#!/usr/bin/env node\nimport(require('node:url').pathToFileURL(process.cwd() + '/config.mjs').href).then((config) =>\n  \
+                 require('show').show(require.main === module, __filename, config.default, require('../package.json').version));\n",
+                vec![],
+            ),
+            deps,
+            "true true config 3.2.1",
+            true,
+        ),
+        (
+            tool(
+                "module/bin/cli.mjs",
+                "import { readFileSync } from 'node:fs';\nimport { show } from 'show';\n\
+                 const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));\n\
+                 const text = readFileSync(new URL('../text/' + version + '.txt', import.meta.url), 'utf8');\n\
+                 show(import.meta.main, import.meta.filename, text);\n",
+                vec![("module/text/3.2.1.txt", "text")],
+            ),
+            deps,
+            "true true text",
+            true,
+        ),
+        (
+            tool(
+                "hidden/bin/cli.cjs",
+                "const load = new Function('name', 'return import(name)');\n\
+                 load('../lib/late.mjs').then(({ late }) => require('show').show(require.main === module, __filename, late));\n",
+                vec![("hidden/lib/late.mjs", "export const late = 'late';\n")],
+            ),
+            deps,
+            "true true late",
+            true,
+        ),
+        (
+            tool(
+                "table/bin/cli.js",
+                "require('../lib/main.js');\n",
+                vec![
+                    (
+                        "table/lib/main.js",
+                        "const { readFileSync } = require('node:fs');\nconst { dirname, join } = require('node:path');\n\
+                         const own = () => __filename;\nconst libs = new Map([['es5', 'lib.es5.txt']]);\n\
+                         const text = readFileSync(join(dirname(own()), libs.get('es5')), 'utf8');\n\
+                         require('show').show(require.main.children.length > 0, 'cli.js', text);\n",
+                    ),
+                    ("table/lib/lib.es5.txt", "es5"),
+                ],
+            ),
+            deps,
+            "true true es5",
+            true,
+        ),
+        (
+            tool(
+                "guard/bin/cli.js",
+                "require('late').start('../lib/main.js');\n",
+                vec![
+                    (
+                        "guard/lib/main.js",
+                        "exports.run = (main) => require('show').show(main, 'cli.js', require('../package.json').name);\n",
+                    ),
+                    ("late/package.json", r#"{"name":"late","version":"1.0.0"}"#),
+                    (
+                        "late/index.js",
+                        "const { dirname, join } = require('node:path');\n\
+                         exports.start = (file) => {\n  const at = join(dirname(require.main.filename), file);\n  \
+                         import(require('node:url').pathToFileURL(at).href).then(({ default: main }) => main.run(true));\n};\n",
+                    ),
+                ],
+            ),
+            r#","dependencies":{"show":"*","late":"*"}"#,
+            "true true guard",
+            true,
+        ),
+        (
+            tool(
+                "native/bin/cli.js",
+                "const { existsSync } = require('node:fs');\n\
+                 require('show').show(require.main === module, __filename, existsSync(require('node:path').join(__dirname, 'cli.js')));\n",
+                vec![],
+            ),
+            r#","gypfile":true,"dependencies":{"show":"*"}"#,
+            "true true true",
+            true,
+        ),
+    ];
+    for ((bin, body, more), fields, expected, ships) in cases {
+        let name = bin.split('/').next().unwrap();
+        let at = |path: &str| format!("node_modules/{path}");
+        let mut files = vec![
+            (at(&format!("{name}/package.json")), manifest(name, fields)),
+            (at(bin), body.to_string()),
+            (at("show/package.json"), manifest("show", "")),
+            (at("show/index.js"), SHOW.to_string()),
+            (
+                "config.mjs".to_string(),
+                "export default 'config';\n".to_string(),
+            ),
+        ];
+        files.extend(
+            more.into_iter()
+                .map(|(path, text)| (at(path), text.to_string())),
+        );
+        let files: Vec<(&str, &str)> = files.iter().map(|(a, b)| (&**a, &**b)).collect();
+        // One that stays a bundle and one that ships, with a Node in them.
+        let embeds = ["plain", "config"].contains(&name);
+        for flags in [&["--smol"][..], &[]]
+            .into_iter()
+            .take(1 + usize::from(embeds))
+        {
+            let said = assert_compiled_in(
+                &unique_test_cache(),
+                &format!("{name} {flags:?}"),
+                &files,
+                &at(bin),
+                flags,
+                expected,
+            );
+            assert_eq!(said.contains(&format!("  {name} — ")), ships, "{said}");
+        }
+    }
+}
+
+/// The program is in `bin`, and the command it loads in `commands` imports the package that
+/// loads it. The package has to be where both look, whether or not `--include` ships it too.
+#[cfg(feature = "compile")]
+#[test]
+fn a_file_that_a_compiled_program_loads_finds_the_packages_it_has() {
+    let files = [
+        (
+            "bin/run.mjs",
+            "import core from 'core';\nimport { join } from 'node:path';\n\
+             const file = join(import.meta.dirname, '..', 'commands', `${process.argv[2] ?? 'hello'}.mjs`);\n\
+             console.log(await core.load(file), core.loaded);\n",
+        ),
+        (
+            "commands/hello.mjs",
+            "import core from 'core';\ncore.loaded = 'once';\nexport default 'hello';\n",
+        ),
+        (
+            "node_modules/core/package.json",
+            r#"{"name":"core","version":"1.0.0"}"#,
+        ),
+        (
+            "node_modules/core/index.js",
+            "const { pathToFileURL } = require('node:url');\n\
+             exports.load = async (file) => (await import(pathToFileURL(file).href)).default;\n",
+        ),
+    ];
+    for flags in [
+        &["--smol", "--include", "commands"][..],
+        &["--include", "commands", "--include", "node_modules/core"],
+    ] {
+        assert_compiled_in(
+            &unique_test_cache(),
+            &format!("a command beside the program {flags:?}"),
+            &files,
+            "bin/run.mjs",
+            flags,
+            "hello once",
+        );
+    }
+}
+
+/// `orm` loads the driver it is told to. One isn't installed, and the other has no such file.
+/// The program runs until it asks for one of them, and then gets the error that Node throws.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_program_runs_without_what_a_dependency_may_never_load() {
+    let files = [
+        (
+            "app.mjs",
+            "import open from 'orm';\nconst tried = [open('memory')];\n\
+             for (const driver of ['first', 'second']) {\n  try { open(driver); } catch (error) { tried.push(error.code); }\n}\n\
+             tried.push(await open('third').catch((error) => error.code));\nconsole.log(tried.join(' '));\n",
+        ),
+        (
+            "node_modules/orm/package.json",
+            r#"{"name":"orm","version":"1.0.0"}"#,
+        ),
+        (
+            "node_modules/orm/index.js",
+            "module.exports = (driver) => {\n  switch (driver) {\n    case 'first': return require('driver-a');\n\
+             \x20   case 'second': return require('driver-b/lib/pool');\n    case 'third': return import('driver-a');\n\
+             \x20   default: return 'open';\n  }\n};\n",
+        ),
+        (
+            "node_modules/driver-b/package.json",
+            r#"{"name":"driver-b","version":"1.0.0"}"#,
+        ),
+        ("node_modules/driver-b/index.js", ""),
+    ];
+    for flags in [&["--smol"][..], &[]] {
+        let said = assert_compiled_in(
+            &unique_test_cache(),
+            &format!("absent drivers {flags:?}"),
+            &files,
+            "app.mjs",
+            flags,
+            "open MODULE_NOT_FOUND MODULE_NOT_FOUND ERR_MODULE_NOT_FOUND",
+        );
+        let left_out = "  driver-a, driver-b/lib/pool (imported by orm)";
+        assert!(said.contains(left_out), "{said}");
+    }
+}
+
+/// What comes back from `require.resolve("plugin")` is where a package is, so it has to be
+/// somewhere. `preset` asks at once, in a file that webpack made of several, and ships with
+/// what it asks for. `lazy` asks in a function nobody calls, and `optional` only whether
+/// `plugin-c` is there: both stay in the bundle. The program asks for the path of a file and
+/// of a manifest.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_program_finds_a_package_by_the_path_it_asks_for() {
+    let files = [
+        (
+            "app.mjs",
+            "import { readFileSync } from 'node:fs';\nimport { createRequire } from 'node:module';\n\
+             import { dirname, join } from 'node:path';\nimport load from 'preset';\n\
+             import optional from 'optional';\nimport lazy from 'lazy';\n\
+             const font = readFileSync(new URL(import.meta.resolve('font/files/a.txt')), 'utf8');\n\
+             const require = createRequire(import.meta.url);\n\
+             const table = () => dirname(require.resolve('table/package.json'));\n\
+             let spare = 'there';\ntry { spare = typeof require.resolve('spare'); } catch { spare = 'gone'; }\n\
+             spare === 'string' || console.error('no spare');\n\
+             console.log(font, readFileSync(join(table(), 'rows.txt'), 'utf8'), load(), optional, typeof lazy);\n",
+        ),
+        (
+            "node_modules/font/package.json",
+            r#"{"name":"font","version":"1.0.0"}"#,
+        ),
+        ("node_modules/font/files/a.txt", "font"),
+        (
+            "node_modules/table/package.json",
+            r#"{"name":"table","version":"1.0.0"}"#,
+        ),
+        ("node_modules/table/rows.txt", "rows"),
+        (
+            "node_modules/preset/package.json",
+            r#"{"name":"preset","version":"1.0.0","dependencies":{"plugin-a":"*","plugin-b":"*"}}"#,
+        ),
+        (
+            "node_modules/preset/index.js",
+            "(() => {\n  const more = (name) => require.resolve(`plugin-${name}`);\n\
+             \x20 const modules = {\n    './src/plugins.js': (module) => {\n\
+             \x20     module.exports = [require.resolve('plugin-a'), more('b')];\n    },\n  };\n\
+             \x20 const plugins = {};\n  modules['./src/plugins.js'](plugins);\n\
+             \x20 module.exports = () => plugins.exports.map((plugin) => require(plugin)).join();\n})();\n",
+        ),
+        (
+            "node_modules/plugin-a/package.json",
+            r#"{"name":"plugin-a","version":"1.0.0"}"#,
+        ),
+        ("node_modules/plugin-a/index.js", "module.exports = 'a';\n"),
+        (
+            "node_modules/plugin-b/package.json",
+            r#"{"name":"plugin-b","version":"1.0.0"}"#,
+        ),
+        ("node_modules/plugin-b/index.js", "module.exports = 'b';\n"),
+        (
+            "node_modules/plugin-c/package.json",
+            r#"{"name":"plugin-c","version":"1.0.0"}"#,
+        ),
+        ("node_modules/plugin-c/index.js", "module.exports = 'c';\n"),
+        (
+            "node_modules/optional/package.json",
+            r#"{"name":"optional","version":"1.0.0"}"#,
+        ),
+        (
+            "node_modules/optional/index.js",
+            "let found = 'none';\ntry {\n  require.resolve('plugin-c');\n  found = require('plugin-c');\n} catch {}\n\
+             try { require.resolve('spare'); } catch {}\nmodule.exports = found;\n",
+        ),
+        (
+            "node_modules/spare/package.json",
+            r#"{"name":"spare","version":"1.0.0"}"#,
+        ),
+        ("node_modules/spare/index.js", ""),
+        (
+            "node_modules/lazy/package.json",
+            r#"{"name":"lazy","version":"1.0.0"}"#,
+        ),
+        (
+            "node_modules/lazy/index.js",
+            "module.exports = () => require.resolve('plugin-c');\n",
+        ),
+    ];
+    for flags in [&["--smol"][..], &[]] {
+        let said = assert_compiled_in(
+            &unique_test_cache(),
+            &format!("a path asked for {flags:?}"),
+            &files,
+            "app.mjs",
+            flags,
+            "font rows a,b c function",
+        );
+        for ships in ["font", "table", "preset"] {
+            assert!(said.contains(&format!("  {ships} — ")), "{said}");
+        }
+        for stays in ["lazy", "optional", "plugin-c", "spare"] {
+            assert!(!said.contains(&format!("  {stays} — ")), "{said}");
+        }
+        for unfound in [
+            "  app.mjs:11 require.resolve('spare') (--unbundled spare)",
+            "  lazy/index.js:1 require.resolve('plugin-c') (--unbundled lazy)",
+            "  optional/index.js:6 require.resolve('spare') (--unbundled optional)",
+        ] {
+            assert!(said.contains(unfound), "{unfound} in {said}");
+        }
+        assert_eq!(said.matches("--unbundled ").count(), 3, "{said}");
     }
 }
 
 /// `langs` looks its files up by a name it builds, so the bundler can't follow it and the
 /// package has to ship as files. `views` builds a name that says nothing about whose file it
-/// is, and stays in the bundle.
+/// is, and stays in the bundle. `umd` names its file, to a `require` it is handed, and
+/// `kinds` to a function of its own.
 #[cfg(feature = "compile")]
 #[test]
 fn a_compiled_package_loads_its_own_files_by_a_name_it_builds() {
@@ -3348,16 +4225,37 @@ fn a_compiled_package_loads_its_own_files_by_a_name_it_builds() {
         ),
         (
             "node_modules/host/package.json",
-            r#"{"name":"host","version":"1.0.0","main":"index.js","dependencies":{"langs":"*"}}"#,
+            r#"{"name":"host","version":"1.0.0","main":"index.js","dependencies":{"langs":"*","umd":"*"}}"#,
         ),
         (
             "node_modules/host/index.js",
-            "module.exports = () => require('langs').load('en');\n",
+            "module.exports = () => require('langs').load('en') + require('umd').part;\n",
         ),
         (
+            "node_modules/umd/package.json",
+            r#"{"name":"umd","version":"1.0.0","main":"index.js"}"#,
+        ),
+        (
+            "node_modules/umd/index.js",
+            "(function (factory) {\n  factory(require, exports);\n})(function (require, exports) {\n  \
+             exports.part = require('./part');\n});\n",
+        ),
+        ("node_modules/umd/part.js", "module.exports = ' part';\n"),
+        (
+            "node_modules/kinds/package.json",
+            r#"{"name":"kinds","version":"1.0.0","main":"index.js"}"#,
+        ),
+        (
+            "node_modules/kinds/index.js",
+            "const load = (name) => { try { return require(name); } catch { return undefined; } };\n\
+             module.exports = (kind) => load(`./all/${kind}`) || load(kind) || 'none';\n",
+        ),
+        ("node_modules/kinds/all/big.js", "module.exports = 'big';\n"),
+        (
             "bundled.mjs",
-            "import langs from 'langs';\nimport views from 'views';\n\
-             console.log(langs.load('en'), views());\n",
+            "import langs from 'langs';\nimport views from 'views';\nimport umd from 'umd';\n\
+             import kinds from 'kinds';\n\
+             console.log(langs.load('en') + umd.part, views(), kinds('big'), kinds('small'));\n",
         ),
         (
             "closure.mjs",
@@ -3365,16 +4263,136 @@ fn a_compiled_package_loads_its_own_files_by_a_name_it_builds() {
         ),
     ];
     for (entry, flags, expected) in [
-        ("bundled.mjs", &[][..], "hello no engine"),
-        ("closure.mjs", &["--unbundled", "host"], "hello"),
+        ("bundled.mjs", &[][..], "hello part no engine big none"),
+        ("closure.mjs", &["--unbundled", "host"], "hello part"),
     ] {
         assert_compiled_prints_what_node_prints(entry, &files, entry, flags, expected);
     }
 }
 
+/// A name that starts with a package and one of its folders is computed like one that starts
+/// with a folder of the program. Where the package has `exports`, those decide which of its
+/// files have a name, and which file a name is for an `import()` and for a `require`.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_program_loads_files_of_a_package_by_a_name_it_computes() {
+    let day =
+        |name: &str| format!("module.exports = '{name}';\nrequire('days').known.push('{name}');\n");
+    let (fr, de, es) = (day("fr"), day("de"), day("es"));
+    let files = [
+        (
+            "node_modules/days/package.json",
+            r#"{"name":"days","version":"1.0.0"}"#,
+        ),
+        ("node_modules/days/index.js", "exports.known = [];\n"),
+        ("node_modules/days/locale/fr.js", &fr),
+        ("node_modules/days/locale/de.js", &de),
+        ("node_modules/days/locale/es.js", &es),
+        ("node_modules/days/locale/es.d.ts", "export {};\n"),
+        (
+            "node_modules/@acme/kit/package.json",
+            r#"{"name":"@acme/kit","version":"1.0.0","exports":{"./parts/*":{"types":"./types/*.d.ts","import":"./dist/*.mjs","require":"./dist/*.cjs"},"./parts/secret":null,"./parts/one":"./only.cjs"}}"#,
+        ),
+        ("node_modules/@acme/kit/types/a.d.ts", "export {};\n"),
+        ("node_modules/@acme/kit/types/gone.d.ts", "export {};\n"),
+        (
+            "node_modules/@acme/kit/dist/a.mjs",
+            "export default 'imported a';\n",
+        ),
+        (
+            "node_modules/@acme/kit/dist/a.cjs",
+            "module.exports = 'required a';\n",
+        ),
+        (
+            "node_modules/@acme/kit/dist/deep/b.cjs",
+            "module.exports = 'required b';\n",
+        ),
+        (
+            "node_modules/@acme/kit/dist/secret.cjs",
+            "module.exports = 'secret';\n",
+        ),
+        (
+            "node_modules/@acme/kit/only.cjs",
+            "module.exports = 'only';\n",
+        ),
+        (
+            "ask.cjs",
+            "exports.day = (name) => require('days/locale/' + name);\n\
+             exports.kit = (name) => require(`@acme/kit/parts/${name}`);\n",
+        ),
+        (
+            "main.mjs",
+            "import days from 'days';\nimport ask from './ask.cjs';\n\
+             const day = (name) => import(`days/locale/${name}.js`).then((it) => it.default);\n\
+             const kit = (name) => import(`@acme/kit/parts/${name}`).then((it) => it.default);\n\
+             const said = [];\n\
+             for (const [load, name] of [\n  \
+             [ask.day, 'fr'], [ask.day, 'de.js'], [day, 'es'], [ask.day, 'xx'], [day, 'xx'],\n  \
+             [ask.kit, 'a'], [ask.kit, 'deep/b'], [ask.kit, 'one'], [ask.kit, 'secret'], [ask.kit, 'a.cjs'],\n  \
+             [kit, 'a'], [kit, 'one'], [kit, 'deep/b'],\n\
+             ]) {\n  try { said.push(await load(name)); } catch { said.push('none'); }\n}\n\
+             console.log([...said, ...days.known].join());\n",
+        ),
+    ];
+    for flags in [
+        &[][..],
+        &["--unbundled", "days", "--unbundled", "@acme/kit"],
+    ] {
+        assert_compiled_prints_what_node_prints(
+            &format!("package names {flags:?}"),
+            &files,
+            "main.mjs",
+            flags,
+            "fr,de,es,none,none,required a,required b,only,none,none,imported a,only,none,fr,de,es",
+        );
+    }
+}
+
+/// A CommonJS module can call its `require` by another name: a variable, or what a function
+/// returns. `styles` goes on without `sizes` when it can't load it, so a program that lacks it
+/// says something else and no error.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_package_loads_what_it_asks_for_through_another_name_for_require() {
+    let files = [
+        (
+            "node_modules/styles/package.json",
+            r#"{"name":"styles","version":"1.0.0"}"#,
+        ),
+        (
+            "node_modules/styles/index.js",
+            "const load = getRequire();\nfunction getRequire() { return require; }\n\
+             const again = () => require;\nconst own = require;\n\
+             const asks = [() => load('sizes'), () => again()('sizes'), () => own('sizes'), () => load('./lib/unit')];\n\
+             exports.sizes = () => asks.map((ask) => { try { return ask(); } catch { return 'default'; } });\n",
+        ),
+        (
+            "node_modules/styles/lib/unit.js",
+            "module.exports = 'px';\n",
+        ),
+        (
+            "node_modules/sizes/package.json",
+            r#"{"name":"sizes","version":"1.0.0"}"#,
+        ),
+        ("node_modules/sizes/index.js", "module.exports = 'big';\n"),
+        (
+            "main.mjs",
+            "import { sizes } from 'styles';\nconsole.log(sizes().join());\n",
+        ),
+    ];
+    assert_compiled_prints_what_node_prints(
+        "another name for require",
+        &files,
+        "main.mjs",
+        &[],
+        "big,big,big,px",
+    );
+}
+
 /// One file that can't be bundled, among those a `require` could load, keeps all of them out.
 /// In a package that ships as files instead, and the program's own table is not lost over it.
-/// In the program itself the build says so, and `--include` puts them where the call looks.
+/// In the program itself the build says so, and the flag it names puts them where the call
+/// looks.
 #[cfg(feature = "compile")]
 #[test]
 fn a_compiled_program_is_told_which_files_its_require_will_not_find() {
@@ -3416,16 +4434,37 @@ fn a_compiled_program_is_told_which_files_its_require_will_not_find() {
             "src/asked.mjs",
             "import load from './core/load.cjs';\nconsole.log(load('ok'));\n",
         ),
+        (
+            "src/part.cjs",
+            "module.exports = (name) => require('dep/parts/' + name);\n",
+        ),
+        (
+            "src/part.mjs",
+            "import part from './part.cjs';\nconsole.log(process.argv[2] ? part(process.argv[2]) : 'unasked');\n",
+        ),
+        (
+            "src/part-asked.mjs",
+            "import part from './part.cjs';\nconsole.log(part('a'));\n",
+        ),
     ];
-    let warning = "src/core/load.cjs:2 ";
+    let folder = [
+        "src/core/load.cjs:2 ",
+        "not-installed",
+        "--include src/plugins",
+    ];
+    let package = ["src/part.cjs:1 ", "parts/bad.js", "--unbundled dep"];
     for (entry, flags, expected, warns) in [
-        ("src/beside.mjs", &[][..], "part home", false),
-        ("src/unasked.mjs", &[], "function", true),
-        ("src/asked.mjs", &["--include", "src/plugins"], "ok", false),
+        ("src/beside.mjs", &[][..], "part home", None),
+        ("src/unasked.mjs", &[], "function", Some(folder)),
+        ("src/asked.mjs", &["--include", "src/plugins"], "ok", None),
+        ("src/part.mjs", &[], "unasked", Some(package)),
+        ("src/part-asked.mjs", &["--unbundled", "dep"], "part", None),
     ] {
         let said = assert_compiled_prints_what_node_prints(entry, &files, entry, flags, expected);
-        assert_eq!(said.contains(warning), warns, "{entry}: {said}");
-        assert_eq!(said.contains("not-installed"), warns, "{entry}: {said}");
+        for part in folder.iter().chain(&package) {
+            let expected = warns.is_some_and(|warning| warning.contains(part));
+            assert_eq!(said.contains(part), expected, "{entry}, {part}: {said}");
+        }
     }
 }
 
@@ -3504,6 +4543,103 @@ fn a_compiled_package_finds_the_files_it_ships() {
     }
 }
 
+/// The entry is in a folder beside `lib`, so a package the bundle can't hold is laid out where
+/// only the entry's folder leads to, and a file in `lib` only where its own folder does.
+#[cfg(feature = "compile")]
+#[test]
+fn a_module_beside_the_entrys_folder_finds_its_files_and_its_packages() {
+    let files = [
+        ("package.json", r#"{"name":"app"}"#),
+        (
+            "node_modules/words/package.json",
+            r#"{"name":"words","version":"1.0.0"}"#,
+        ),
+        (
+            "node_modules/words/index.js",
+            "const { join } = require('path');\nmodule.exports = (name) =>\n  \
+             require('fs').readFileSync(join(__dirname, 'lists', name), 'utf8').trim();\n",
+        ),
+        ("node_modules/words/lists/en.txt", "hello\n"),
+        ("lib/text/a.txt", "text\n"),
+        (
+            "lib/find.mjs",
+            "import { readFileSync } from 'node:fs';\nimport { createRequire } from 'node:module';\n\
+             const load = createRequire(import.meta.url);\n\
+             const text = readFileSync(new URL(`./text/${process.argv[2] ?? 'a'}.txt`, import.meta.url), 'utf8');\n\
+             export default [load('words')('en.txt'), text.trim()].join(' ');\n",
+        ),
+        (
+            "src/app.mjs",
+            "import found from '../lib/find.mjs';\nconsole.log(found);\n",
+        ),
+    ];
+    assert_compiled_prints_what_node_prints("beside", &files, "src/app.mjs", &[], "hello text");
+}
+
+/// A package climbs from the program's folder to its `package.json`. The program carries one
+/// when it unpacks files, and says how to add it when it unpacks none.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_programs_package_json_is_found_by_a_package() {
+    let files = [
+        (
+            "package.json",
+            r#"{"name":"tool","version":"4.5.6","private":true}"#,
+        ),
+        ("src/table.txt", "table\n"),
+        (
+            "src/app.cjs",
+            "const { name, version } = require('closest')(__dirname);\nconsole.log(name, version);\n",
+        ),
+        (
+            "node_modules/closest/package.json",
+            r#"{"name":"closest","version":"1.0.0"}"#,
+        ),
+        (
+            "node_modules/closest/index.js",
+            "const { dirname, join } = require('path');\n\
+             module.exports = (dir) => {\n  \
+               const file = join(dir, 'package.json');\n  \
+               const found = require('fs').existsSync(file);\n  \
+               return found ? JSON.parse(require('fs').readFileSync(file)) : module.exports(dirname(dir));\n\
+             };\n",
+        ),
+    ];
+    let note = "note: closest looks for the program's package.json when it runs.";
+    let flags = ["--include", "src/table.txt"];
+    let said = assert_compiled_prints_what_node_prints(
+        "climbs",
+        &files,
+        "src/app.cjs",
+        &flags,
+        "tool 4.5.6",
+    );
+    assert!(
+        said.contains("it has files to unpack") && !said.contains(note),
+        "{said}"
+    );
+
+    let work = unique_test_cache();
+    for (path, text) in files {
+        let path = work.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let output = compile_smol_artifact(
+        &compile_test_runtime(),
+        &work,
+        &work.join("cache"),
+        Path::new("src/app.cjs"),
+        &work.join("artifact"),
+    );
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        said.contains(note) && said.contains("To add it: --include package.json\n"),
+        "{said}"
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}
+
 /// `parts` and `src/load.cjs` each lead to a file that can't be bundled, so the bundle is made
 /// three times, and a failure after the last is no reason to speak. `words` looks for a file of
 /// its own too, but ships with it.
@@ -3545,9 +4681,8 @@ fn a_compile_names_the_programs_own_search_once_and_only_when_it_builds() {
         (
             "src/find.cjs",
             "const { join } = require('path');\nmodule.exports = (name) =>\n  \
-             require('fs').existsSync(join(__dirname, 'pages', name));\n",
+             { try { return require('fs').readFileSync(join(__dirname, name)); } catch { return false; } };\n",
         ),
-        ("src/pages/home.html", "home\n"),
         (
             "src/app.mjs",
             "import parts from 'parts';\nimport words from 'words';\nimport load from './load.cjs';\n\
@@ -3660,6 +4795,93 @@ fn a_compiled_program_holds_what_its_packages_load_without_a_dependency_on_it() 
         ("picked-for-host.mjs", host, "driver"),
     ] {
         assert_compiled_prints_what_node_prints(entry, &files, entry, flags, expected);
+    }
+}
+
+/// `server` is bundled and loads whatever engine it is told to. The program depends on
+/// `engine`, imports it nowhere and says its name, once itself and once in a file it
+/// bundles, and once in a list it loads itself. `broken` can't ship: its addon is no addon.
+/// Its name is there for another reason, so the build may not fail over it. `typescript` is a
+/// name that only the modules Nub adds say.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_program_holds_a_dependency_it_only_names() {
+    let files = [
+        (
+            "package.json",
+            r#"{"name":"app","dependencies":{"server":"*","engine":"*","broken":"*","typescript":"*"}}"#,
+        ),
+        (
+            "node_modules/server/package.json",
+            r#"{"name":"server","version":"1.0.0","main":"index.js"}"#,
+        ),
+        (
+            "node_modules/server/index.js",
+            "exports.render = (engine) => require(engine).render('page');\n",
+        ),
+        (
+            "node_modules/engine/package.json",
+            r#"{"name":"engine","version":"1.0.0","main":"index.js","dependencies":{"part":"*"}}"#,
+        ),
+        (
+            "node_modules/engine/index.js",
+            "exports.render = (what) => `${what} by ${require('part')}`;\n",
+        ),
+        (
+            "node_modules/part/package.json",
+            r#"{"name":"part","version":"1.0.0","main":"index.js"}"#,
+        ),
+        ("node_modules/part/index.js", "module.exports = 'part';\n"),
+        (
+            "node_modules/broken/package.json",
+            r#"{"name":"broken","version":"1.0.0","main":"index.js"}"#,
+        ),
+        (
+            "node_modules/broken/index.js",
+            "module.exports = require('./broken.node');\n",
+        ),
+        ("node_modules/broken/broken.node", "no addon\n"),
+        (
+            "node_modules/typescript/package.json",
+            r#"{"name":"typescript","version":"1.0.0","main":"index.js"}"#,
+        ),
+        (
+            "node_modules/typescript/index.js",
+            "module.exports = 'typescript';\n",
+        ),
+        (
+            "named.mjs",
+            "import server from 'server';\nconsole.log(server.render('engine'));\n",
+        ),
+        ("settings.mjs", "export default { view: 'engine' };\n"),
+        (
+            "set.mjs",
+            "import server from 'server';\n\
+             import settings from './settings.mjs';\n\
+             console.log(server.render(settings.view));\n",
+        ),
+        (
+            "list.cjs",
+            "console.log(['engine', 'server'].map((name) => Object.keys(require(name))).join());\n",
+        ),
+        (
+            "word.mjs",
+            "import server from 'server';\n\
+             const state = Date.now() ? 'fine' : 'broken';\n\
+             console.log(typeof server.render, state);\n",
+        ),
+    ];
+    let named = "engine — your program names it and imports it nowhere";
+    for (entry, expected, ships) in [
+        ("named.mjs", "page by part", true),
+        ("set.mjs", "page by part", true),
+        ("list.cjs", "render,render", true),
+        ("word.mjs", "function fine", false),
+    ] {
+        let said = assert_compiled_prints_what_node_prints(entry, &files, entry, &[], expected);
+        assert_eq!(said.contains(named), ships, "{entry}: {said}");
+        assert!(!said.contains("typescript"), "{entry}: {said}");
+        assert!(!said.contains("broken"), "{entry}: {said}");
     }
 }
 

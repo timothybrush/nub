@@ -5,11 +5,18 @@
 //! Node the file is beside the module that asks, and a bundle has nothing there. So the
 //! package ships as files, where the path leads to what it does under Node.
 //!
+//! Also `require("./parts")` in a function that is given its `require`, as in a UMD file.
+//!
 //! Only a path that says it is the package's own counts, and only when it leads to
 //! something the package ships. A name that can be anything is mostly a plugin loader the
 //! program never uses, such as the one Express has for view engines. It is noted all the
 //! same, for a package that lists what it could load that way: see
 //! `NativeAddons::picked_by_name`.
+//!
+//! Also `require.resolve("plugin")` or `import.meta.resolve("fonts/a.woff")`: what comes
+//! back is where another package is, so that one has to be somewhere. A package that asks
+//! ships as files, with what it depends on. For the project's own code, which can't, the
+//! package it asks for does.
 //!
 //! Asked of the modules that reached the output, after the bundle is made: see
 //! `NativeAddons::plan_survivors`.
@@ -20,24 +27,29 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use oxc_allocator::Allocator;
+use oxc_ast::AstKind;
 use oxc_ast::ast::{
-    Argument, AssignmentExpression, AssignmentTarget, BindingPattern, CallExpression, Expression,
-    NewExpression, TryStatement, VariableDeclarator,
+    Argument, BindingPattern, CallExpression, Expression, ExpressionStatement, ImportDeclaration,
+    NewExpression, ObjectProperty, PropertyKey, TryStatement, VariableDeclarator,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
-use oxc_semantic::{SemanticBuilder, SymbolId};
-use oxc_span::SourceType;
+use oxc_semantic::SymbolId;
+use oxc_span::{GetSpan, SourceType};
 use rolldown::plugin::{
-    HookTransformArgs, HookTransformReturn, HookUsage, Plugin, SharedTransformPluginContext,
+    HookTransformArgs, HookTransformOutput, HookTransformOutputMap, HookTransformReturn, HookUsage,
+    Plugin, SharedTransformPluginContext,
 };
 use rolldown_common::ModuleType;
 use rolldown_utils::url::clean_url;
+use string_wizard::{Hires, MagicString, SourceMapOptions};
 
-use super::absent::owning_package;
-use super::assets::normalize;
-use super::bundle::{canonicalize, slash_path, static_specifier};
-use super::known_imports::{Makers, computes_a_name, hands_on_require};
+use super::absent::{installed, owning_package};
+use super::bundle::{canonicalize, line_col, slash_path, snippet, static_specifier};
+use super::closure::{is_bare, package_of};
+use super::known_imports::{Makers, OWN_REQUIRE, computes_a_name, hands_on_require};
+use super::own_path::{Around, Known, Names};
+use super::scope;
 use super::unbundlable::{Reason, builds_a_path, first_asset};
 
 /// Behind every plugin that turns such a call into something the bundler follows, so
@@ -50,6 +62,10 @@ pub struct OwnFiles {
     by_name: Mutex<BTreeSet<String>>,
     /// The modules that build a path from where they are, whatever it leads to.
     builds: Mutex<BTreeSet<String>>,
+    /// The modules that look for a `package.json` other than their own.
+    manifests: Mutex<BTreeSet<String>>,
+    /// Per module, where it asks for the path of an installed package.
+    asks: Mutex<BTreeMap<String, Vec<Ask>>>,
 }
 
 impl OwnFiles {
@@ -58,14 +74,20 @@ impl OwnFiles {
         &self,
         shipped: impl Iterator<Item = &'m str>,
     ) -> Vec<(String, PathBuf, Reason)> {
-        let (Ok(found), Ok(builds)) = (self.found.lock(), self.builds.lock()) else {
+        let (Ok(found), Ok(builds), Ok(asks)) =
+            (self.found.lock(), self.builds.lock(), self.asks.lock())
+        else {
             return Vec::new();
         };
         let mut assets: BTreeMap<PathBuf, Option<String>> = BTreeMap::new();
         shipped
             .filter_map(|module| {
                 let file = found.get(module);
-                if file.is_none() && !builds.contains(module) {
+                // One in a function may never be reached, and the package then runs from
+                // the bundle as it is.
+                let mut asked = asks.get(module).into_iter().flatten();
+                let asked = asked.find(|ask| ask.first && !ask.guarded);
+                if file.is_none() && asked.is_none() && !builds.contains(module) {
                     return None;
                 }
                 let (name, root) = owning_package(module)?;
@@ -74,6 +96,9 @@ impl OwnFiles {
                 let reason = if let Some(file) = file {
                     let file = file.clone();
                     Reason::OwnFile { code, file }
+                } else if let Some(asked) = asked {
+                    let asked = asked.specifier.clone();
+                    Reason::AsksWhere { code, asked }
                 } else {
                     // `classify` asks the same of what the package's entry points lead to,
                     // and an import can name another file.
@@ -86,6 +111,99 @@ impl OwnFiles {
                 Some((name, root, reason))
             })
             .collect()
+    }
+
+    /// Each installed package whose path a module of the project's own in `shipped` asks for,
+    /// as the module and the specifier it gives.
+    pub fn asked_by_the_project<'m>(
+        &self,
+        shipped: impl Iterator<Item = &'m str>,
+    ) -> Vec<(String, String)> {
+        let Ok(asks) = self.asks.lock() else {
+            return Vec::new();
+        };
+        shipped
+            .filter(|module| owning_package(module).is_none())
+            .flat_map(|module| {
+                let asked = asks.get(module).into_iter().flatten();
+                asked
+                    .filter(|ask| !ask.guarded)
+                    .map(|ask| (clean_url(module).to_string(), ask.specifier.clone()))
+            })
+            .collect()
+    }
+
+    /// Where the modules in `shipped` ask for the path of an installed package, and the
+    /// bundle doesn't answer.
+    pub fn open<'m>(&self, shipped: impl Iterator<Item = &'m str>) -> Vec<(String, Ask)> {
+        let Ok(asks) = self.asks.lock() else {
+            return Vec::new();
+        };
+        shipped
+            .flat_map(|module| {
+                let asked = asks.get(module).into_iter().flatten();
+                asked
+                    .filter(|ask| !ask.answered)
+                    .map(|ask| (clean_url(module).to_string(), ask.clone()))
+            })
+            .collect()
+    }
+
+    /// A file that lies beside one of the entry package's modules in `shipped` and is not
+    /// one of them, when that module holds its name and asks where it is itself. Which of
+    /// its strings it adds to that place can take more than reading the module: TypeScript
+    /// picks the libraries it loads from a table.
+    ///
+    /// Only for `package`, the one that holds the program's entry. In any other this is too
+    /// little to go by, and there it costs the bundle a package.
+    pub fn named_beside(shipped: &BTreeSet<String>, package: &Path) -> Option<Reason> {
+        let own = shipped
+            .iter()
+            .map(|id| Path::new(clean_url(id)))
+            .filter(|module| module.starts_with(package));
+        for module in own {
+            let source = std::fs::read_to_string(module).unwrap_or_default();
+            let asks = ["__dirname", "__filename", "import.meta"];
+            if !asks.iter().any(|own| source.contains(own)) {
+                continue;
+            }
+            let mut names: Vec<String> = std::fs::read_dir(module.parent()?)
+                .ok()?
+                .flatten()
+                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+                .filter(|entry| !shipped.contains(&*entry.path().to_string_lossy()))
+                .filter_map(|entry| entry.file_name().into_string().ok())
+                .filter(|name| name != "package.json" && source.contains(name.as_str()))
+                .collect();
+            names.sort();
+            let named = names
+                .into_iter()
+                .find(|name| holds_as_a_value(module, &source, name));
+            if let Some(name) = named {
+                let within = |path: &Path| path.strip_prefix(package).ok().map(slash_path);
+                return Some(Reason::OwnFile {
+                    code: within(module)?,
+                    file: within(&module.with_file_name(name))?,
+                });
+            }
+        }
+        None
+    }
+
+    /// A package with a module in `shipped` that looks for a `package.json` other than its
+    /// own.
+    pub fn seeks_a_manifest(&self, shipped: &BTreeSet<&str>) -> Option<String> {
+        let manifests = self.manifests.lock().ok()?;
+        let seeker = manifests
+            .iter()
+            .find(|module| shipped.contains(module.as_str()))?;
+        Some(owning_package(seeker)?.0)
+    }
+
+    /// Whether a module in `shipped` loads another by a name that can be anything.
+    pub fn loads_by_name<'m>(&self, mut shipped: impl Iterator<Item = &'m str>) -> bool {
+        let by_name = self.by_name.lock();
+        by_name.is_ok_and(|by_name| shipped.any(|module| by_name.contains(module)))
     }
 
     /// The packages with a module in `shipped` that loads another by a name that can be
@@ -128,22 +246,85 @@ impl Plugin for OwnFiles {
         _ctx: SharedTransformPluginContext,
         args: &HookTransformArgs<'_>,
     ) -> HookTransformReturn {
-        if matches!(
+        if !matches!(
             args.module_type,
             ModuleType::Js | ModuleType::Jsx | ModuleType::Ts | ModuleType::Tsx
-        ) && may_apply(args.code)
-            && let Some((_, root)) = owning_package(args.id)
-            && let Some(looks) = looks(&root, Path::new(clean_url(args.id)), args.code)
-            && let (Ok(mut found), Ok(mut by_name), Ok(mut builds)) =
-                (self.found.lock(), self.by_name.lock(), self.builds.lock())
+        ) {
+            return Ok(None);
+        }
+        let package = owning_package(args.id);
+        let module = Path::new(clean_url(args.id));
+        let mut answered = None;
+        if may_apply(args.code)
+            && let Some(root) = package
+                .as_ref()
+                .map_or(module.parent(), |(_, root)| Some(root))
+            && let Some(mut looks) = looks(root, module, args.code)
+            && let (Ok(mut found), Ok(mut by_name), Ok(mut builds), Ok(mut manifests)) = (
+                self.found.lock(),
+                self.by_name.lock(),
+                self.builds.lock(),
+                self.manifests.lock(),
+            )
         {
             let id = || args.id.to_string();
-            found.extend(looks.own_file.map(|file| (id(), file)));
             by_name.extend(looks.by_name.then(id));
-            builds.extend(builds_a_path(args.code).then(id));
+            // The program's own files are for [`super::own_folder`] to find.
+            if package.is_some() {
+                found.extend(looks.own_file.map(|file| (id(), file)));
+                builds.extend(builds_a_path(args.code).then(id));
+                manifests.extend(looks.manifest.then(id));
+                for ask in &mut looks.asks {
+                    let package = package_of(&ask.specifier);
+                    ask.answered = ask.guarded && ask.unused && looks.loads.contains(package);
+                }
+                answered = answer(args.id, args.code, &looks.asks);
+            }
+            if let Ok(mut asks) = self.asks.lock() {
+                asks.insert(id(), looks.asks);
+            }
         }
-        Ok(None)
+        Ok(answered)
     }
+}
+
+/// `source`, where a lookup that only asks whether a package is there finds one that the
+/// module goes on to load.
+///
+/// `try { require.resolve("picomatch"); … } catch {}` fails in the bundle, which has the
+/// package and no directory for it. Nothing uses the path, so any will do. One that the
+/// module doesn't load by its name may not be in the program, and stays unfound.
+fn answer(id: &str, source: &str, asks: &[Ask]) -> Option<HookTransformOutput> {
+    let mut magic = MagicString::new(source);
+    for ask in asks.iter().filter(|ask| ask.answered) {
+        magic.prepend_right(ask.argument, "\"node:module\"||");
+    }
+    magic.has_changed().then(|| {
+        let map = magic.source_map(SourceMapOptions {
+            hires: Hires::Boundary,
+            include_content: true,
+            source: id.to_string().into(),
+        });
+        HookTransformOutput {
+            code: Some(magic.to_string()),
+            map: HookTransformOutputMap::from(map),
+            ..Default::default()
+        }
+    })
+}
+
+/// Whether `source`, a file of an installed package, asks for the path of another one.
+pub fn asks_where(module: &Path, source: &str) -> bool {
+    let Some((own, root)) = owning_package(&module.to_string_lossy()) else {
+        return false;
+    };
+    may_ask_where(source)
+        && looks(&root, module, source).is_some_and(|looks| {
+            looks
+                .asks
+                .iter()
+                .any(|ask| package_of(&ask.specifier) != own)
+        })
 }
 
 /// Whether `source` holds `name` as a value, which it can hand to a `require` that takes
@@ -178,14 +359,42 @@ pub fn holds_as_a_value(module: &Path, source: &str, name: &str) -> bool {
     values.found
 }
 
+/// Whether `code` may make a function that imports what it is given out of a string, as
+/// `new Function("name", "return import(name)")` does. It is written to keep the `import()`
+/// away from a compiler to CommonJS, and it is kept from the bundler too.
+pub fn may_hide_an_import(code: &str) -> bool {
+    code.contains("Function(") && code.contains("return import(")
+}
+
 /// The cheap reject: most modules hold none of these, and this pass parses.
 fn may_apply(code: &str) -> bool {
     computes_a_name(code, &["require("])
+        || may_ask_where(code)
+        || may_hide_an_import(code)
         || hands_on_require(code)
+        || (code.contains("./") && is_among_the_given(code, "require"))
         || (code.contains("./") && (code.contains(".resolve(") || code.contains("createRequire")))
-        || ["__dirname", "__filename", "import.meta"]
+        || ["__dirname", "__filename", "import.meta", "package.json"]
             .iter()
             .any(|own| code.contains(own))
+}
+
+/// Whether `code` may have a `require.resolve("package")`.
+fn may_ask_where(code: &str) -> bool {
+    code.match_indices(".resolve(").any(|(at, call)| {
+        let given = code[at + call.len()..].trim_start();
+        let named = given.strip_prefix(['"', '\'', '`']);
+        named.is_some_and(|name| name.starts_with(|c: char| c == '@' || c.is_alphanumeric()))
+            && !code[..at].ends_with("Promise")
+    })
+}
+
+/// Whether a call or a function in `code` has `name` in its parentheses.
+fn is_among_the_given(code: &str, name: &str) -> bool {
+    code.match_indices(name).any(|(at, _)| {
+        code[..at].trim_end().ends_with(['(', ','])
+            && code[at + name.len()..].trim_start().starts_with([',', ')'])
+    })
 }
 
 /// What a module loads that the bundler leaves alone.
@@ -195,6 +404,30 @@ struct Looks {
     own_file: Option<String>,
     /// Something whose name can be anything.
     by_name: bool,
+    /// A `package.json`, and not by a path from where the module is.
+    manifest: bool,
+    asks: Vec<Ask>,
+    /// The packages it loads by name, which the bundler follows.
+    loads: BTreeSet<String>,
+}
+
+/// One call that asks for the path of an installed package.
+#[derive(Debug, Clone)]
+pub struct Ask {
+    pub specifier: String,
+    pub line: usize,
+    /// As it is written.
+    pub call: String,
+    /// Where the specifier starts.
+    argument: u32,
+    /// In a `try` block.
+    guarded: bool,
+    /// Not in a function, so the module can't load without it.
+    first: bool,
+    /// A statement of its own.
+    unused: bool,
+    /// The bundle says yes to it.
+    answered: bool,
 }
 
 fn looks(package: &Path, module: &Path, source: &str) -> Option<Looks> {
@@ -204,230 +437,61 @@ fn looks(package: &Path, module: &Path, source: &str) -> Option<Looks> {
     if parsed.panicked {
         return None;
     }
-    let semantic = SemanticBuilder::new().build(&parsed.program).semantic;
+    let semantic = scope::names(&parsed.program);
     let mut makers = Makers::imported(&parsed.program, semantic.scoping(), module.to_str()?);
     makers.visit_program(&parsed.program);
-    let mut names = Names {
-        makers: &makers,
-        module,
-        held: BTreeMap::new(),
+    let names = |calls| {
+        let around = Around {
+            commonjs: makers.commonjs,
+            calls,
+            ..Around::default()
+        };
+        Names::read(&parsed.program, module, semantic.scoping(), around)
     };
-    names.visit_program(&parsed.program);
     let mut calls = Calls {
-        names,
+        makers: &makers,
+        names: names(false),
+        module,
         package,
+        only_loads: false,
+        source,
+        hidden: BTreeSet::new(),
         trying: 0,
+        within: 0,
+        at_once: BTreeSet::new(),
+        placed: 0,
         looks: Looks::default(),
     };
     calls.visit_program(&parsed.program);
+    // The name can be a parameter: `const load = (name) => require(name)`, with
+    // `load("./rules/" + rule)` elsewhere in the module.
+    if calls.looks.by_name && calls.looks.own_file.is_none() {
+        calls.names = names(true);
+        calls.only_loads = true;
+        calls.visit_program(&parsed.program);
+    }
     Some(calls.looks)
 }
 
-/// As much of a string as the source tells.
-#[derive(Clone)]
-struct Known {
-    /// Where the module is, when the string starts from there.
-    from: Option<PathBuf>,
-    text: String,
-    /// Whether `text` is the rest of it.
-    whole: bool,
-}
-
-impl Known {
-    fn text(text: &str) -> Self {
-        Self {
-            from: None,
-            text: text.to_string(),
-            whole: true,
-        }
-    }
-
-    fn place(from: &Path) -> Self {
-        Self {
-            from: Some(from.to_path_buf()),
-            ..Self::text("")
-        }
-    }
-
-    fn then(mut self, next: Option<Self>) -> Self {
-        match next {
-            Some(next) if self.whole && self.from.is_none() && self.text.is_empty() => next,
-            Some(next) if self.whole && next.from.is_none() => {
-                self.text.push_str(&next.text);
-                self.whole = next.whole;
-                self
-            }
-            _ => {
-                self.whole = false;
-                self
-            }
-        }
-    }
-
-    /// The folder it leads into, and the start of a name in there.
-    fn split(&self) -> Option<(PathBuf, String)> {
-        let from = self.from.as_deref()?;
-        let Some((folder, name)) = self.text.rsplit_once('/') else {
-            let name = from.file_name()?.to_str()?;
-            return Some((from.parent()?.to_path_buf(), format!("{name}{}", self.text)));
-        };
-        let folder = format!("{}{folder}", from.to_str()?);
-        Some((normalize(Path::new(&folder)), name.to_string()))
-    }
-
-    /// The whole path.
-    fn path(&self) -> Option<PathBuf> {
-        let (folder, name) = self.split()?;
-        self.whole.then(|| normalize(&folder.join(name)))
-    }
-}
-
-/// Calls that hand back the path they are given, in this form or another.
-const SAME_PATH: &[&str] = &[
-    "String",
-    "decodeURI",
-    "decodeURIComponent",
-    "fileURLToPath",
-    "normalize",
-    "pathToFileURL",
-    "realpathSync",
-];
-
-/// What a variable is first given, for those that hold a name or the start of one.
-struct Names<'m, 's> {
-    makers: &'m Makers<'s>,
-    module: &'m Path,
-    held: BTreeMap<SymbolId, Known>,
-}
-
-impl Names<'_, '_> {
-    fn of(&self, expr: &Expression<'_>, depth: u32) -> Option<Known> {
-        let depth = depth.checked_sub(1)?;
-        let of = |expr: &Expression<'_>| self.of(expr, depth);
-        let argument =
-            |arguments: &[Argument<'_>], at: usize| arguments.get(at)?.as_expression().and_then(of);
-        let dir = self.module.parent()?;
-        match expr.get_inner_expression() {
-            Expression::StringLiteral(text) => Some(Known::text(&text.value)),
-            Expression::TemplateLiteral(template) => {
-                let mut known = Known::text("");
-                for (at, quasi) in template.quasis.iter().enumerate() {
-                    known = known.then(Some(Known::text(quasi.value.cooked.as_ref()?)));
-                    if let Some(value) = template.expressions.get(at) {
-                        known = known.then(of(value));
-                    }
-                }
-                Some(known)
-            }
-            Expression::BinaryExpression(sum) if sum.operator.as_str() == "+" => {
-                Some(of(&sum.left)?.then(of(&sum.right)))
-            }
-            Expression::ConditionalExpression(either) => {
-                of(&either.consequent).or_else(|| of(&either.alternate))
-            }
-            Expression::LogicalExpression(both) if both.operator.is_and() => of(&both.right),
-            Expression::LogicalExpression(either) => of(&either.left).or_else(|| of(&either.right)),
-            Expression::Identifier(id) => match self.makers.symbol(id) {
-                Some(symbol) => self.held.get(&symbol).cloned(),
-                None if !self.makers.commonjs => None,
-                None if id.name == "__dirname" => Some(Known::place(dir)),
-                None => (id.name == "__filename").then(|| Known::place(self.module)),
-            },
-            Expression::StaticMemberExpression(member) => {
-                let own = matches!(&member.object, Expression::MetaProperty(meta) if meta.meta.name == "import");
-                match member.property.name.as_str() {
-                    "dirname" if own => Some(Known::place(dir)),
-                    "url" | "filename" if own => Some(Known::place(self.module)),
-                    "href" | "pathname" if !own => {
-                        of(&member.object).filter(|url| url.from.is_some())
-                    }
-                    _ => None,
-                }
-            }
-            Expression::NewExpression(new) if called(&new.callee) == Some("URL") => {
-                let base = argument(&new.arguments, 1)?;
-                let folder = if base.text.ends_with('/') {
-                    base.path()?
-                } else {
-                    base.path()?.parent()?.to_path_buf()
-                };
-                let name = argument(&new.arguments, 0).filter(|name| name.from.is_none());
-                Some(
-                    Known::place(&folder)
-                        .then(Some(Known::text("/")))
-                        .then(name),
-                )
-            }
-            Expression::CallExpression(call) => {
-                let first = || argument(&call.arguments, 0).filter(|known| known.from.is_some());
-                match called(&call.callee)? {
-                    "join" | "resolve" => {
-                        call.arguments
-                            .iter()
-                            .skip(1)
-                            .try_fold(first()?, |path, next| {
-                                let next = next.as_expression().and_then(of);
-                                // `resolve` starts over at an absolute path.
-                                let absolute =
-                                    next.as_ref().is_some_and(|next| next.text.starts_with('/'));
-                                (!absolute).then(|| path.then(Some(Known::text("/"))).then(next))
-                            })
-                    }
-                    "dirname" => Some(Known::place(first()?.path()?.parent()?)),
-                    "toString" => match call.callee.get_inner_expression() {
-                        Expression::StaticMemberExpression(member) => of(&member.object),
-                        _ => None,
-                    },
-                    name if SAME_PATH.contains(&name) => first(),
-                    _ => None,
-                }
-            }
-            _ => None,
-        }
-    }
-
-    fn hold(&mut self, symbol: Option<SymbolId>, value: &Expression<'_>) {
-        if let Some(symbol) = symbol
-            && let Some(known) = self.of(value, DEPTH)
-        {
-            self.held.entry(symbol).or_insert(known);
-        }
-    }
-}
-
-const DEPTH: u32 = 32;
-
-/// The last name of what is called: `join` for `join`, `path.join` and `(0, path.join)`.
-fn called<'e>(callee: &'e Expression<'_>) -> Option<&'e str> {
-    match callee.get_inner_expression() {
-        Expression::Identifier(id) => Some(id.name.as_str()),
-        Expression::StaticMemberExpression(member) => Some(member.property.name.as_str()),
-        Expression::SequenceExpression(sequence) => called(sequence.expressions.last()?),
-        _ => None,
-    }
-}
-
-impl<'a> Visit<'a> for Names<'_, '_> {
-    fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
-        if let (BindingPattern::BindingIdentifier(id), Some(init)) = (&it.id, &it.init) {
-            self.hold(id.symbol_id.get(), init);
-        }
-        walk::walk_variable_declarator(self, it);
-    }
-
-    fn visit_assignment_expression(&mut self, it: &AssignmentExpression<'a>) {
-        if let AssignmentTarget::AssignmentTargetIdentifier(id) = &it.left {
-            self.hold(self.makers.symbol(id), &it.right);
-        }
-        walk::walk_assignment_expression(self, it);
-    }
-}
-
 struct Calls<'p, 'm, 's> {
+    makers: &'m Makers<'s>,
     names: Names<'m, 's>,
+    module: &'p Path,
     package: &'p Path,
+    /// Whether only what `require` itself gets counts. A function that resolves the name it
+    /// is given does so for its caller, and mostly tries `./name` as one of several places.
+    only_loads: bool,
+    source: &'p str,
+    /// The functions that [`may_hide_an_import`] speaks of.
+    hidden: BTreeSet<SymbolId>,
     /// How many `try` blocks the walk is in.
     trying: usize,
+    /// How many functions the walk is in that wait to be called.
+    within: usize,
+    /// Where those start that don't.
+    at_once: BTreeSet<u32>,
+    /// How many paths from where the module is the walk is in.
+    placed: usize,
     looks: Looks,
 }
 
@@ -451,10 +515,13 @@ impl Calls<'_, '_, '_> {
                 path.parent()?.to_path_buf(),
                 path.file_name()?.to_str()?.to_string(),
             ),
-            None => known.split()?,
+            // `import.meta.url + x` is another name than the module's, and leads nowhere.
+            None => known
+                .split()
+                .filter(|(folder, name)| folder.join(name) != self.module)?,
         };
         let within = folder.strip_prefix(self.package).ok()?;
-        let around = |path: &Path| self.names.module.starts_with(path);
+        let around = |path: &Path| self.module.starts_with(path);
         let only_itself = match &whole {
             Some(path) => around(path),
             None => name.is_empty() && around(&folder),
@@ -486,13 +553,48 @@ impl Calls<'_, '_, '_> {
     }
 
     /// `./x`, which is beside the module for whatever finds a name as `require` does.
-    fn beside(&self, name: Known) -> Option<Known> {
-        let relative =
-            name.from.is_none() && (name.text.starts_with("./") || name.text.starts_with("../"));
-        relative.then(|| {
-            Known::place(self.names.module.parent().unwrap_or(self.package))
-                .then(Some(Known::text("/")))
-                .then(Some(name))
+    fn beside(&self, name: &Known) -> Option<Known> {
+        name.is_relative().then(|| {
+            Known::place(self.module.parent().unwrap_or(self.package))
+                .then_text("/")
+                .then(name)
+        })
+    }
+
+    /// Whether `callee` is `require.resolve` or `import.meta.resolve`.
+    fn resolves(&self, callee: &Expression<'_>) -> bool {
+        !self.only_loads
+            && matches!(callee.get_inner_expression(),
+            Expression::StaticMemberExpression(member) if member.property.name == "resolve"
+                && (self.makers.is_require(&member.object)
+                    || matches!(&member.object, Expression::MetaProperty(meta) if meta.meta.name == "import")))
+    }
+
+    fn ask(&self, call: &CallExpression<'_>, unused: bool) -> Option<Ask> {
+        // A second argument names another place to look from.
+        let [argument] = call.arguments.as_slice() else {
+            return None;
+        };
+        let argument = argument.as_expression()?;
+        let specifier = static_specifier(argument).filter(|name| is_bare(name))?;
+        let module = self.module.to_string_lossy();
+        (self.resolves(&call.callee)
+            && !nub_phantom_core::builtins::is_builtin(&specifier)
+            && installed(&module, package_of(&specifier)))
+        .then(|| Ask {
+            specifier,
+            line: line_col(self.source, call.span.start as usize).0,
+            call: snippet(
+                self.source,
+                call.span.start as usize,
+                call.span.end as usize,
+            )
+            .replace(OWN_REQUIRE, "require"),
+            argument: argument.span().start,
+            guarded: self.trying > 0,
+            first: self.within == 0,
+            unused,
+            answered: false,
         })
     }
 
@@ -500,54 +602,137 @@ impl Calls<'_, '_, '_> {
         let Some(argument) = arguments.first().and_then(Argument::as_expression) else {
             return;
         };
-        let makers = self.names.makers;
-        let known = self.names.of(argument, DEPTH);
-        let resolves = matches!(callee.get_inner_expression(),
-            Expression::StaticMemberExpression(member) if member.property.name == "resolve"
-                && (makers.is_require(&member.object)
-                    || matches!(&member.object, Expression::MetaProperty(meta) if meta.meta.name == "import")));
-        let requires = static_specifier(argument).is_none() && makers.is_require(callee);
-        if arguments.len() == 1 && (resolves || requires) {
-            let own = known.and_then(|known| match known.from {
-                Some(_) => Some(known),
-                None => self.beside(known),
-            });
-            match own {
-                Some(own) => self.look(&own, true),
-                None => self.looks.by_name |= requires,
+        let makers = self.makers;
+        let known = self.names.of(argument);
+        let hidden = matches!(callee.get_inner_expression(), Expression::Identifier(id)
+            if makers.symbol(id).is_some_and(|symbol| self.hidden.contains(&symbol)));
+        let resolves = self.resolves(callee);
+        let name = static_specifier(argument);
+        let fixed = name.is_some();
+        if let Some(name) = name.filter(|name| is_bare(name) && makers.is_require(callee)) {
+            self.looks.loads.insert(package_of(&name).to_string());
+        }
+        let requires = !fixed && makers.is_require(callee);
+        let given = fixed && makers.is_given_require(callee);
+        if arguments.len() == 1 && (resolves || requires || given || hidden) {
+            let own = known
+                .into_iter()
+                .filter_map(|known| match known.is_placed() {
+                    true => Some(known),
+                    false => self.beside(&known),
+                });
+            let own: Vec<_> = own.collect();
+            self.looks.by_name |= requires && own.is_empty();
+            for own in own {
+                self.look(&own, true);
             }
             return;
         }
-        let Some(path) = known.and_then(|known| known.path()) else {
+        if self.only_loads {
             return;
-        };
-        let own = match called(callee) {
-            Some("fork" | "Worker") => path == self.names.module,
-            Some("readdir" | "readdirSync" | "opendir" | "opendirSync") => {
-                self.names.module.starts_with(&path) && path.starts_with(self.package)
+        }
+        for path in known.iter().filter_map(Known::path) {
+            let own = match self.names.called(callee) {
+                Some("fork" | "Worker") => path == self.module,
+                Some("readdir" | "readdirSync" | "opendir" | "opendirSync") => {
+                    self.module.starts_with(&path) && path.starts_with(self.package)
+                }
+                _ => false,
+            };
+            if own && let Ok(within) = path.strip_prefix(self.package) {
+                let all = if path == self.module { "" } else { "*" };
+                let file = slash_path(&within.join(all));
+                self.looks.own_file.get_or_insert(file);
+            }
+        }
+    }
+
+    /// Whether what is in `kind` runs later than its module.
+    fn waits(&self, kind: AstKind<'_>) -> bool {
+        match kind {
+            AstKind::Function(_) | AstKind::ArrowFunctionExpression(_) => {
+                !self.at_once.contains(&kind.span().start)
             }
             _ => false,
-        };
-        if own && let Ok(within) = path.strip_prefix(self.package) {
-            let all = if path == self.names.module { "" } else { "*" };
-            let file = slash_path(&within.join(all));
-            self.looks.own_file.get_or_insert(file);
         }
     }
 }
 
 impl<'a> Visit<'a> for Calls<'_, '_, '_> {
+    fn visit_import_declaration(&mut self, it: &ImportDeclaration<'a>) {
+        let package = package_of(&it.source.value).to_string();
+        self.looks.loads.insert(package);
+    }
+
     fn visit_expression(&mut self, it: &Expression<'a>) {
-        if !matches!(it, Expression::Identifier(_))
-            && let Some(known) = self.names.of(it, DEPTH)
-            && known.from.is_some()
-        {
-            self.look(&known, false);
+        if self.only_loads {
+            return walk::walk_expression(self, it);
         }
+        if let Expression::ImportExpression(import) = it
+            && let Some(name) = static_specifier(&import.source)
+        {
+            self.looks.loads.insert(package_of(&name).to_string());
+        }
+        let mut placed = false;
+        if !matches!(it, Expression::Identifier(_)) {
+            for known in self.names.of(it).iter().filter(|known| known.is_placed()) {
+                self.look(known, false);
+                placed = true;
+            }
+        }
+        self.looks.manifest |=
+            self.placed == 0 && static_specifier(it).is_some_and(|text| text == "package.json");
+        self.placed += usize::from(placed);
         walk::walk_expression(self, it);
+        self.placed -= usize::from(placed);
+    }
+
+    fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
+        let made = match &it.init {
+            Some(Expression::NewExpression(made)) => Some((&made.callee, &made.arguments)),
+            Some(Expression::CallExpression(made)) => Some((&made.callee, &made.arguments)),
+            _ => None,
+        };
+        if let Some((Expression::Identifier(maker), arguments)) = made
+            && maker.name == "Function"
+            && let Some(body) = arguments.last().and_then(Argument::as_expression)
+            && static_specifier(body).is_some_and(|body| body.contains("return import("))
+            && let BindingPattern::BindingIdentifier(name) = &it.id
+        {
+            self.hidden.extend(name.symbol_id.get());
+        }
+        walk::walk_variable_declarator(self, it);
+    }
+
+    fn enter_node(&mut self, kind: AstKind<'a>) {
+        self.within += usize::from(self.waits(kind));
+    }
+
+    fn leave_node(&mut self, kind: AstKind<'a>) {
+        self.within -= usize::from(self.waits(kind));
+    }
+
+    /// A package that webpack bundled keeps each module in a function, by its path.
+    fn visit_object_property(&mut self, it: &ObjectProperty<'a>) {
+        if matches!(&it.key, PropertyKey::StringLiteral(key) if key.value.starts_with("./")) {
+            self.at_once.extend(starts_a_function(&it.value));
+        }
+        walk::walk_object_property(self, it);
+    }
+
+    fn visit_expression_statement(&mut self, it: &ExpressionStatement<'a>) {
+        if let Expression::CallExpression(call) = &it.expression
+            && let Some(ask) = self.ask(call, true)
+        {
+            self.looks.asks.push(ask);
+            return;
+        }
+        walk::walk_expression_statement(self, it);
     }
 
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+        self.at_once.extend(called_on_the_spot(it));
+        self.looks.asks.extend(self.ask(it, false));
         self.call(&it.callee, &it.arguments);
         walk::walk_call_expression(self, it);
     }
@@ -570,6 +755,27 @@ impl<'a> Visit<'a> for Calls<'_, '_, '_> {
     }
 }
 
+/// Where the function starts that `call` makes and calls: `(function () {})()`, or with
+/// `.call(this)`.
+pub fn called_on_the_spot(call: &CallExpression<'_>) -> Option<u32> {
+    match call.callee.get_inner_expression() {
+        Expression::StaticMemberExpression(member)
+            if matches!(member.property.name.as_str(), "call" | "apply") =>
+        {
+            starts_a_function(&member.object)
+        }
+        callee => starts_a_function(callee),
+    }
+}
+
+fn starts_a_function(expression: &Expression<'_>) -> Option<u32> {
+    match expression.get_inner_expression() {
+        Expression::FunctionExpression(function) => Some(function.span.start),
+        Expression::ArrowFunctionExpression(function) => Some(function.span.start),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -585,6 +791,20 @@ mod tests {
         ));
         assert!(!holds("import driver from 'driver'; driver()"));
         assert!(!holds("// needs 'driver'"));
+    }
+
+    #[test]
+    fn a_manifest_is_the_packages_own_when_the_path_starts_from_the_module() {
+        let package = Path::new("/packages/dep");
+        for (source, seeks) in [
+            ("findUp('package.json', { cwd })", true),
+            ("for (;;) read(path.join(dir, 'package.json'))", true),
+            ("read(path.join(__dirname, '..', 'package.json'))", false),
+            ("require('../package.json')", false),
+        ] {
+            let looks = looks(package, &package.join("lib/index.js"), source).unwrap();
+            assert_eq!(looks.manifest, seeks, "{source}");
+        }
     }
 
     #[test]
@@ -612,6 +832,36 @@ mod tests {
             ("require(ok ? `./l${x}` : other)", Some("lib/l*")),
             ("const load = require; load('./' + name)", Some("lib/*")),
             (
+                "const load = get(); function get() { return require; } load('./' + name)",
+                Some("lib/*"),
+            ),
+            (
+                "const get = () => require; get()('./' + name)",
+                Some("lib/*"),
+            ),
+            (
+                "let get = () => require; get = other; get()('./' + name)",
+                None,
+            ),
+            (
+                "const { l } = lists; load('./l' + l); function load(name) { return require(name); }",
+                Some("lib/l*"),
+            ),
+            (
+                "const load = (ok, name) => { let at; try { at = require.resolve(`${name}.cjs`); }\n\
+                 catch { at = name; } return require(at); }; load(true, `../rules/${x}`)",
+                Some("rules/*"),
+            ),
+            (
+                "const load = (name) => require(name); load(x); other('../rules/' + x)",
+                None,
+            ),
+            (
+                "const load = (name) => require(find(name)); find('../rules/' + x);\n\
+                 function find(name) { return cache[name] || require.resolve(name); }",
+                None,
+            ),
+            (
                 "const { createRequire } = require('module');\n\
                  const load = createRequire(__filename); load.resolve('./loader.js')",
                 Some("lib/loader.js"),
@@ -635,6 +885,46 @@ mod tests {
                 "export default readFileSync(new URL('../data/words.json', import.meta.url))",
                 Some("data/words.json"),
             ),
+            (
+                "readFileSync(new URL('w%6Frds.json', new URL('../data/.', import.meta.url)))",
+                Some("data/words.json"),
+            ),
+            ("path.join(__dirname, '/../data')", Some("data")),
+            // Under another name.
+            (
+                "import { join as j, dirname as d } from 'path';\n\
+                 import { fileURLToPath as f } from 'url';\n\
+                 readFileSync(j(d(f(import.meta.url)), '../data/words.json'))",
+                Some("data/words.json"),
+            ),
+            (
+                "const { resolve: re } = require('path'); re(__dirname, '../data')",
+                Some("data"),
+            ),
+            (
+                "const j = require('path').join; j(__dirname, '../data')",
+                Some("data"),
+            ),
+            // Any of the values it can have.
+            (
+                "path.join(__dirname, dev ? 'missing' : '../data')",
+                Some("data"),
+            ),
+            (
+                "let at = 'missing'; if (built) at = '../data'; path.join(__dirname, at)",
+                Some("data"),
+            ),
+            ("let at = __dirname; at += '/../data';", None),
+            (
+                "let at = __dirname; at += '/../data'; readFileSync(at + '/words.json')",
+                Some("data/words.json"),
+            ),
+            (
+                "function start() { at = root; }\n\
+                 const root = path.dirname(__dirname);\n\
+                 readFileSync(at + '/data/words.json'); var at;",
+                Some("data/words.json"),
+            ),
             ("require(path.join(__dirname, name))", Some("lib/*")),
             ("readdirSync(__dirname)", Some("lib/*")),
             ("new Worker(__filename)", Some("lib/index.js")),
@@ -648,9 +938,27 @@ mod tests {
             ),
             ("path.join(__dirname, '..')", None),
             ("path.join(__dirname, name)", None),
+            ("let at = __filename; at = at.slice(5); at + name", None),
             ("path.join(__dirname, 'words.json')", None),
             ("path.join(process.cwd(), 'data')", None),
+            ("path.resolve(__dirname, '/', '../data')", None),
             ("path.join(__dirname, '../node_modules/x')", None),
+            (
+                "(function (make) { make(require, exports); })(\
+                 function (require, exports) { exports.load = require('./loader'); });",
+                Some("lib/loader.js"),
+            ),
+            ("define(function (require) { require('./missing'); })", None),
+            ("define(function (require) { require('loader'); })", None),
+            // Through a function made from a string.
+            (
+                "const load = new Function('name', 'return import(name)'); load('./loader.js')",
+                Some("lib/loader.js"),
+            ),
+            (
+                "const load = new Function('n', 'return n'); load('./loader.js')",
+                None,
+            ),
             // What a bundler follows, or what is not there.
             ("require('./loader')", None),
             ("require.resolve('./missing')", None),

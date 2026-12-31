@@ -112,6 +112,8 @@ if (!validExisting) {
     writable: false,
   });
 
+  // A Node that was started from memory has a path that nothing can start.
+  if (process.execPath.startsWith("/memfd:")) process.execPath = `/proc/${process.pid}/exe`;
   if (needsChildProcess) {
     installCompiledChildren(process.execPath, startRealNode(process.execPath), getBuiltin);
   }
@@ -137,6 +139,21 @@ if (!validExisting) {
   }
 }
 
+// Has Node keep the program's compiled code for the next start, in a folder `key` of Nub's
+// cache. That is found as `node::discovery::cache_dir` finds it: the XDG variable when set,
+// else `~/.cache/nub`. Its Windows fallback for a system account is left out: that one only
+// picks a directory that can be written, and here a directory that can't be costs
+// milliseconds. Without a home the cache stays off, because Node's own default is a folder
+// under the temporary directory and a cache belongs to one user. Forward slashes are accepted
+// on Windows, so one join serves both.
+function keepCompiledCode(key, Module) {
+  const { XDG_CACHE_HOME, HOME, USERPROFILE } = process.env;
+  const home = HOME || USERPROFILE;
+  const caches = XDG_CACHE_HOME || (home && `${home}/.cache`);
+  // Reports a directory it can't use as a status, and the chunks then compile from source.
+  if (key && caches) Module.enableCompileCache(`${caches}/nub/${key}`);
+}
+
 // Node watches the evaluation of its own main module, and a program that a loader imports
 // isn't that. Unwatched, one that ends in an unsettled top-level await exits 0 rather than
 // 13, and one that throws under `--unhandled-rejections=warn` exits 0 rather than 1.
@@ -148,6 +165,7 @@ function watchEntry(entry, url, getBuiltin) {
   // The parsed `--no-warnings`, which is all that Node goes by. `NODE_NO_WARNINGS=1` only
   // removes its `warning` listener, and a `--require` preload can add one.
   const warningsEnabled = !process.noProcessWarnings;
+  const { exit } = process;
   let settled = false;
   const unsettled = () => {
     if (settled || process.exitCode || exitWasCalled()) return;
@@ -160,6 +178,13 @@ function watchEntry(entry, url, getBuiltin) {
         `Warning: Detected unsettled top-level await at ${url}\n`,
       );
     }
+    // The program's own listeners come after this one, and this round gives them 0. Node
+    // gives them 13, so they are called here, and the process ends before the round goes on.
+    const listeners = process.rawListeners("exit");
+    for (const listener of listeners.slice(listeners.indexOf(unsettled) + 1)) {
+      Reflect.apply(listener, process, [13]);
+    }
+    exit();
   };
   const done = () => {
     settled = true;
@@ -407,12 +432,15 @@ function withBootstrapFirst(flags) {
 // give that Node for itself: it is the script this process was started with.
 function startRealNode(realNode) {
   return (flags, line, options) => {
+    // Right before a child starts it, that child is still this Node. A shell isn't.
+    const inMemory = realNode === `/proc/${process.pid}/exe` && !options?.shell;
+    const node = inMemory ? "/proc/self/exe" : realNode;
     if (requireArg !== undefined || line[0] !== process.argv[1]) {
-      return [realNode, [...flags, ...line], options];
+      return [node, [...flags, ...line], options];
     }
     const env = { ...(options.env ?? process.env), __NUB_COMPILED_EXEC_ARGV: JSON.stringify(flags) };
     return [
-      realNode,
+      node,
       [...flags, "-e", shellWord(process._eval, options), "--", ...line],
       { ...options, env },
     ];

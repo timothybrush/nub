@@ -49,19 +49,33 @@ mod inline;
 mod kept_node;
 mod known_imports;
 mod launcher;
+mod libatomic;
 mod loaders;
+mod loads;
 mod main_file;
 mod metafile;
+mod module_parent;
+mod module_place;
 mod names;
 mod native;
 mod native_layout;
 mod one_spelling;
 mod own_files;
 mod own_folder;
+mod own_links;
+mod own_path;
+mod own_programs;
+mod own_shipment;
+mod own_uses;
 mod program_path;
+mod required_modules;
+mod scope;
 mod sea;
 mod unbundlable;
+mod uri_checks;
 mod version_info;
+
+use libatomic::Libatomic;
 
 pub use bundle::{BundleOptions, SourcemapMode};
 pub use icu::parse_locales as parse_icu_locales;
@@ -205,6 +219,10 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
     // behind the slowest step in the pipeline.
     let cwd = std::env::current_dir().context("resolving the current directory")?;
     let layout = assets::plan(entry_dir, &cwd, &opts.include, &opts.exclude)?;
+    opts.bundle.flags = assets::Flags {
+        included: layout.assets.iter().map(|it| it.source.clone()).collect(),
+        excludes: assets::Excludes::parse(&cwd, &opts.exclude)?,
+    };
 
     // The exact target Node must be known BEFORE bundling: it decides which
     // polyfills the preamble carries, and a static import cannot be tree-shaken
@@ -281,9 +299,9 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
                 eprintln!("{}", stopped_line(&output.path, color));
             }
         })?;
-        if let Some((headline, body)) = target_requirement(&facts.node_version, target) {
+        if let Some((headline, body)) = &facts.libatomic_warning {
             warn(
-                &headline,
+                headline,
                 &body.iter().map(String::as_str).collect::<Vec<_>>(),
             );
         }
@@ -398,17 +416,17 @@ fn build(
     let hide_console = opts.hide_console && windows;
     // A bundled CommonJS module's `__dirname` has to land where the extraction dir
     // actually puts that module's directory, which only the layout knows.
-    opts.bundle.module_mirror = bundle::ModuleMirror::new(
-        layout.anchor.clone(),
-        entry_dir.to_path_buf(),
-        !layout.assets.is_empty(),
-        Some(target.name_rules()),
-    );
-    opts.bundle.module_mirror.included = layout
-        .assets
-        .iter()
-        .map(|asset| asset.source.clone())
-        .collect();
+    let mirror = |layout: &assets::Layout| {
+        let mut mirror = bundle::ModuleMirror::new(
+            layout.anchor.clone(),
+            entry_dir.to_path_buf(),
+            !layout.assets.is_empty(),
+            Some(target.name_rules()),
+        );
+        mirror.included = layout.assets.iter().map(|it| it.source.clone()).collect();
+        mirror
+    };
+    opts.bundle.module_mirror = mirror(layout);
 
     let shape = if opts.smol { Shape::Smol } else { Shape::Embed };
     let (os, arch, musl) = dist_platform(&target);
@@ -443,12 +461,30 @@ fn build(
     //    branch dead-code-eliminates for the machine the artifact will run on,
     //    not the one it was built on.
     opts.bundle.auto_define = target_defines(&target);
-    opts.bundle.names_files = !opts.include.is_empty();
     // Native addons are embedded for the TARGET, and those same defines are what
     // make resolution pick the target's platform package rather than the host's.
     opts.bundle.native_target = Some(target);
     phase("bundling", &opts.entry);
-    let mut bundled = bundle::bundle_for_compile(entry_abs, &opts.bundle, cwd)?;
+    // The files the program names itself join the layout as `--include`d ones do, and its
+    // modules are bundled again to know where they are in it.
+    let with_named;
+    let (mut bundled, layout) = match bundle::bundle_or_name_files(entry_abs, &opts.bundle, cwd)? {
+        bundle::Bundled::Done(bundled) => (*bundled, layout),
+        bundle::Bundled::Names(own) => {
+            let files: Vec<PathBuf> = own.files().into_iter().collect();
+            with_named = layout.with(entry_dir, &files)?;
+            opts.bundle.module_mirror = mirror(&with_named);
+            let bundled = bundle::bundle_with_files(entry_abs, &opts.bundle, cwd, &own)?;
+            (bundled, &with_named)
+        }
+    };
+    let beside;
+    let layout = if bundled.starts_a_package {
+        beside = layout.starting_a_package();
+        &beside
+    } else {
+        layout
+    };
     // Written as soon as the bundle exists, not at the end: everything after this
     // point can fail on the network or on the target's launcher, and a report of
     // what the bundler produced is exactly what someone diagnosing a size problem
@@ -465,7 +501,7 @@ fn build(
     let mut shipped_sources: Vec<(String, String)> = bundled
         .shipped_sources
         .iter()
-        .map(|(at, source)| (layout.bundle_path(at), source.clone()))
+        .map(|(at, source)| (layout.native_path(at), source.clone()))
         .filter(|(at, source)| at != source)
         .collect();
     shipped_sources.sort_by_key(|(at, _)| std::cmp::Reverse(at.len()));
@@ -474,6 +510,7 @@ fn build(
         external_imports: &bundled.external_imports,
         shipped_sources: &shipped_sources,
         dynamic: bundled.dynamic_import_sites > 0,
+        computed_in_packages: bundled.computed_in_packages,
     };
     // Every static worker enters through a tiny generated module. When a resolver
     // hook is needed it imports that hook and only THEN dynamically imports the
@@ -547,13 +584,14 @@ fn build(
         bundled.assets.len() + bundled.native_files.len() + layout.assets.len() > 0;
     let sealed_module_graph = !shim_plan.needed() && !carries_verbatim_files;
 
-    // Can this payload run WITHOUT being written to disk? `sealed_module_graph` is
+    // Can this payload run WITHOUT being written to disk? A sealed graph is
     // necessary and not sufficient: a statically traced worker chunk and a
     // `--sourcemap=linked` map are both files the bundler itself parsed, so the
     // graph is sealed with either present, and neither can be reached from a
     // `data:` URL. See `compile::inline`.
     let no_extract_inputs = inline::Inputs {
-        sealed_module_graph,
+        resolves_at_run_time: shim_plan.needed(),
+        ships_files: carries_verbatim_files,
         opens_its_own_path: bundled.opens_its_own_path,
         worker_roots: bundled.worker_roots.len(),
         worker_wrappers: worker_wrappers.len() + usize::from(worker_scope.is_some()),
@@ -586,21 +624,58 @@ fn build(
     // computed `import()`, `--include`d files, a native addon, a module that opens its
     // own file, a linked source map) still extracts, and the eligibility pass that
     // decides is the one the inline shape already uses. So does a program with a stored
-    // option that a single executable doesn't honour: see `needs_a_started_node`.
+    // option that a single executable doesn't honour, see `needs_a_started_node`, one for a
+    // Node without room for it, see `sea::has_room`, and one whose Node links `libatomic`.
     let sea_capable = !opts.smol && sea::supports_blob_exec_argv(&gate_version);
-    let sea_decline = if !sea_capable {
+    let mut sea_decline = if !sea_capable {
         None
     } else if node_flags.iter().any(|flag| needs_a_started_node(flag)) {
         Some(inline::Decline::NodeOption)
     } else {
         inline::classify(&app_files, &no_extract_inputs, inline::Mode::Sea)?.err()
     };
+    // Embed bakes ONE exact version: the gate, where a range/major/alias already collapsed
+    // to the newest satisfying release, so the Node embedded is the one the bundle was
+    // stripped against. (`build_node_blob` → provisioning prints the `Using Node.js …
+    // (resolved from …)` line, the same surface nub run uses.)
+    let may_unpack = !sea_capable || sea_decline.is_some() || !inline::gives_up_rights(&app_files);
+    let embedded_node = |delivery| {
+        phase("runtime", "");
+        external::check_node_support(&gate_version, source, &shim_plan)?;
+        build_node_blob(
+            &gate_version,
+            &target,
+            cache_root,
+            source,
+            opts.icu.as_deref(),
+            may_unpack,
+            delivery,
+        )
+    };
+    // Fetched this early only here, because nothing but the Node tells whether it has room,
+    // or links a library that the machine may lack.
+    let mut early_node = None;
+    let only_node_tells = match target.os {
+        TargetOs::Darwin => true,
+        TargetOs::Linux => !target.musl,
+        TargetOs::Win32 => false,
+    };
+    if sea_capable && sea_decline.is_none() && only_node_tells {
+        let node = embedded_node(NodeDelivery::Verbatim)?;
+        if !sea::has_room(&target, &node.blob)? {
+            sea_decline = Some(inline::Decline::NodeHeader);
+        } else if node.libatomic == Libatomic::Brought {
+            sea_decline = Some(inline::Decline::NodeLibrary);
+        }
+        early_node = Some(node);
+    }
     let use_sea = sea_capable && sea_decline.is_none();
 
     // The lookup above was skipped for anything that COULD be a SEA, and a decline
     // is how that guess turns out wrong: the payload needs real paths after all, so
     // the launcher is back and its template has to be fetched now. Still ahead of
-    // the Node download, which is the step worth failing before.
+    // the Node download, which is the step worth failing before, unless that Node is
+    // what turned it down.
     let template = match template {
         _ if use_sea => Vec::new(),
         Some(template) => template,
@@ -638,6 +713,18 @@ fn build(
     };
     if !layout.assets.is_empty() {
         phase("embedding", &format!("{} files", layout.assets.len()));
+    }
+    // An extracted program has its manifest beside it: see [`assets::Layout::manifest`].
+    if !matches!(app_delivery, AppDelivery::Extracted(_))
+        && let Some(package) = &bundled.seeks_manifest
+        && let Some((path, _)) = assets::own_manifest(entry_dir)
+    {
+        let path = pathdiff::diff_paths(&path, bundle::working_dir()).unwrap_or(path);
+        note(&format!(
+            "note: {package} looks for the program's package.json when it runs.\n\
+             \x20\x20That file isn't in the program. To add it: --include {}",
+            bundle::slash_path(&path)
+        ));
     }
 
     // What did NOT get sealed into the bundle, collected for the closing block.
@@ -691,25 +778,23 @@ fn build(
         };
         (floor, newest, EmbeddedNode::default(), summary)
     } else {
-        // Embed bakes ONE exact version: the gate, where a range/major/alias
-        // already collapsed to the newest satisfying release, so the Node embedded
-        // is the one the bundle was stripped against. (`build_node_blob` →
-        // provisioning prints the `Using Node.js … (resolved from …)` line, the
-        // same surface nub run uses.)
+        let node = match early_node {
+            Some(node) if use_sea => node,
+            Some(node) => {
+                let bytes = || Ok(node.blob.clone());
+                let (blob, frames, license) =
+                    compressed_delivery(cache_root, &node.sha256, &node.license, &bytes)?;
+                EmbeddedNode {
+                    blob,
+                    frames,
+                    license,
+                    ..node
+                }
+            }
+            None if use_sea => embedded_node(NodeDelivery::Verbatim)?,
+            None => embedded_node(NodeDelivery::Compressed)?,
+        };
         let exact = gate_version;
-        external::check_node_support(&exact, source, &shim_plan)?;
-        let node = build_node_blob(
-            &exact,
-            &target,
-            cache_root,
-            source,
-            opts.icu.as_deref(),
-            if use_sea {
-                NodeDelivery::Verbatim
-            } else {
-                NodeDelivery::Compressed
-            },
-        )?;
         let summary = RuntimeSummary {
             fact: format!("Node {exact}, embedded"),
             provenance: source.to_string(),
@@ -771,6 +856,16 @@ fn build(
         .cloned()
         .collect();
     let app_sha = sha256_of_app(&app_files);
+    let links_libatomic = |file: &&nub_core::compile::AppFile<Vec<u8>>| {
+        target.os == TargetOs::Linux && !target.musl && libatomic::is_linked_by(&file.bytes)
+    };
+    let addon = app_files.iter().find(links_libatomic).map(|file| {
+        let package = file.name.rfind("node_modules/").unwrap_or(0);
+        &file.name[package..]
+    });
+    let embedded = (!opts.smol).then_some(node.libatomic);
+    let libatomic_warning = (addon.is_some() || needs_libatomic(embedded, &node_version, &target))
+        .then(|| libatomic_warning(&node_version, addon));
 
     // Compress AFTER `sha256_of_app` above: that hash is the extraction cache key
     // and must stay over the semantic content, not over whatever this zstd version
@@ -832,10 +927,14 @@ fn build(
                     } else {
                         APP_LEVEL
                     };
-                    compressor
-                        .set_compression_level(level)
-                        .and_then(|()| compressor.compress(&file.bytes))
-                        .with_context(|| format!("zstd-compressing {}", file.name))?
+                    if file.bytes.len() > 2 * PART {
+                        compress_in_parts(&file.bytes, level)
+                    } else {
+                        compressor
+                            .set_compression_level(level)
+                            .and_then(|()| compressor.compress(&file.bytes))
+                    }
+                    .with_context(|| format!("zstd-compressing {}", file.name))?
                 };
                 let file = nub_core::compile::AppFile {
                     name: file.name,
@@ -873,6 +972,8 @@ fn build(
         node_size: node.size,
         node_frames: node.frames,
         node_icu: node.icu,
+        node_brings_libatomic: node.libatomic == Libatomic::Brought,
+        unpacks_for_node: sea_decline == Some(inline::Decline::NodeLibrary),
         app_compressed: !inline_app,
         app_sha256: app_sha,
         app_dirs,
@@ -1021,41 +1122,53 @@ fn build(
         deferred: bundled.dynamic_import_sites,
         app_delivery,
         report: output.metafile.clone(),
-        node_version,
+        libatomic_warning,
         elapsed: started.elapsed(),
     };
     Ok((facts, runtime_summary))
 }
 
-/// What the machine that runs the artifact must have installed before its Node starts.
+/// Whether the artifact's Node starts only on a machine with a `libatomic.so.1` of its own.
 ///
-/// Said here because it can't always be said there: a single executable IS that Node, so
-/// the system's loader ends it before anything of ours runs. `version` is the floor
-/// under `--smol`, where a range that reaches an older line leaves the launcher a Node
-/// that starts.
-fn target_requirement(
+/// `version` is the floor under `--smol`, which has no `embedded` Node. A range that reaches
+/// an older line leaves the launcher a Node that starts.
+fn needs_libatomic(
+    embedded: Option<Libatomic>,
     version: &NodeVersion,
     target: &TargetPlatform,
-) -> Option<(String, Vec<String>)> {
-    if target.os != TargetOs::Linux || target.musl {
-        return None;
+) -> bool {
+    match embedded {
+        Some(libatomic) => libatomic == Libatomic::Needed,
+        None => {
+            target.os == TargetOs::Linux
+                && !target.musl
+                && nub_core::node::startup::links_libatomic(version)
+        }
     }
-    let needed = nub_core::node::startup::requirement(version)?;
+}
+
+/// Said here because it can't always be said there: a single executable IS its Node, so the
+/// system's loader ends it before anything of ours runs. An `addon` that links the library
+/// ends the program too, at the first function that the launcher's doesn't have.
+fn libatomic_warning(version: &NodeVersion, addon: Option<&str>) -> (String, Vec<String>) {
+    let needed = nub_core::node::startup::libatomic_requirement();
     let mut body = vec!["Install it on the machine that runs this executable:".to_string()];
     for (distributions, command) in needed.commands {
         body.push(format!("{distributions}: {command}"));
     }
-    body.push(format!(
-        "Or compile with --target {}, which doesn't need it.",
-        needed.other_line
-    ));
-    Some((
-        format!(
-            "Node {} needs {}, which most Linux images don't have",
-            version.0.major, needed.library
-        ),
-        body,
-    ))
+    let what = match addon {
+        Some(addon) => addon.to_string(),
+        None => {
+            body.push(format!(
+                "Or compile with --target {}, which doesn't need it.",
+                needed.other_line
+            ));
+            format!("Node {}", version.0.major)
+        }
+    };
+    let library = needed.library;
+    let headline = format!("{what} needs {library}, which most Linux images don't have");
+    (headline, body)
 }
 
 /// The runtime row, split where its two tiers are.
@@ -1606,14 +1719,9 @@ fn resolved_build_rows(
     rows.push((
         "app",
         match facts.app_delivery {
-            AppDelivery::Inline => vec![
-                ("run from the executable".to_string(), Ink::Plain),
-                ("  nothing is written to disk".to_string(), Ink::Muted),
-            ],
-            // Deliberately not "nothing is written to disk": a single-executable
-            // artifact unpacks nothing, but it still writes Node's compile cache,
-            // exactly as `node app.js` does. Claiming otherwise would be the one
-            // sentence in this block a reader could act on and be wrong about.
+            // Not that nothing is written to disk: the launcher keeps a Node it downloads
+            // there, and what it finds out about the ones on the machine.
+            AppDelivery::Inline => vec![("run from the executable".to_string(), Ink::Plain)],
             AppDelivery::Sea => vec![
                 ("run from the executable".to_string(), Ink::Plain),
                 ("  a single-executable application".to_string(), Ink::Muted),
@@ -1654,6 +1762,14 @@ fn mb(bytes: u64) -> String {
         format!("{:.1} MB", bytes as f64 / 1_000_000.0)
     } else {
         format!("{:.0} KB", bytes as f64 / 1_000.0)
+    }
+}
+
+/// [`mb`], for a size that can be a few bytes.
+fn file_size(bytes: u64) -> String {
+    match bytes {
+        0..1000 => format!("{bytes} B"),
+        _ => mb(bytes),
     }
 }
 
@@ -2060,7 +2176,7 @@ enum AppDelivery {
     /// one for an embedding build, the inline one for `--smol` — and from the
     /// Node version gate, which is neither.
     Extracted(&'static str),
-    /// Served from the executable's own bytes as `data:` URLs, writing nothing.
+    /// Served from the executable's own bytes as `data:` URLs.
     Inline,
     /// Served out of a Node single-executable blob.
     Sea,
@@ -2096,8 +2212,8 @@ struct BuildFacts {
     app_delivery: AppDelivery,
     /// Where `--metafile` wrote the build report, if it was asked for.
     report: Option<PathBuf>,
-    /// The version the bundle was stripped against: the floor under `--smol`.
-    node_version: NodeVersion,
+    /// Headline and body, for an artifact that needs the library from the machine.
+    libatomic_warning: Option<(String, Vec<String>)>,
     elapsed: std::time::Duration,
 }
 
@@ -2398,35 +2514,30 @@ fn load_version_info(
 /// entry's directory — the same boundary Node itself resolves against.
 fn nearest_package_metadata(entry_dir: &Path) -> std::collections::BTreeMap<String, String> {
     let mut out = std::collections::BTreeMap::new();
-    let mut dir = Some(entry_dir);
-    while let Some(current) = dir {
-        let manifest = current.join("package.json");
-        if let Ok(json) = nub_core::package_json::load::<serde_json::Value>(&manifest) {
-            let field = |name: &str| {
-                json.get(name)
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-            };
-            let mut set = |key: &str, value: Option<String>| {
-                if let Some(value) = value {
-                    out.insert(key.to_string(), value);
-                }
-            };
-            set("ProductName", field("name"));
-            set("InternalName", field("name"));
-            set(
-                "FileDescription",
-                field("description").or_else(|| field("name")),
-            );
-            set("FileVersion", field("version"));
-            set("ProductVersion", field("version"));
-            set("CompanyName", package_author(&json));
-            return out;
+    let Some((_, json)) = assets::own_manifest(entry_dir) else {
+        return out;
+    };
+    let field = |name: &str| {
+        json.get(name)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let mut set = |key: &str, value: Option<String>| {
+        if let Some(value) = value {
+            out.insert(key.to_string(), value);
         }
-        dir = current.parent();
-    }
+    };
+    set("ProductName", field("name"));
+    set("InternalName", field("name"));
+    set(
+        "FileDescription",
+        field("description").or_else(|| field("name")),
+    );
+    set("FileVersion", field("version"));
+    set("ProductVersion", field("version"));
+    set("CompanyName", package_author(&json));
     out
 }
 
@@ -2600,10 +2711,11 @@ fn node_flags(opts: &CompileOptions) -> Result<Vec<String>> {
     Ok(flags)
 }
 
-/// Whether only a Node started as usual honours this stored option. A single executable
-/// ignores `--import` and `--loader`, and reads an env file without setting its variables.
-/// The others act on the start that checks a build: they read a file that only the folder
-/// the program runs in has, or wait for a debugger.
+/// Whether only a Node started as usual honours this stored option. A single executable reads
+/// an env file without setting its variables, and gives `--import` and `--loader` to each child
+/// that runs a script, also in a folder where the file isn't. The others act on the start that
+/// checks a build: they read a file that only the folder the program runs in has, or wait for a
+/// debugger.
 fn needs_a_started_node(option: &str) -> bool {
     let name = option.split('=').next().unwrap_or(option).replace('_', "-");
     matches!(
@@ -2811,6 +2923,21 @@ fn assemble_app(
     worker_wrappers: &[(String, Vec<u8>)],
     target: &TargetPlatform,
 ) -> Result<AppFiles> {
+    // A package can ship because the program uses it and by `--include node_modules` too.
+    // The file the user asked for is the one to keep.
+    let included: BTreeSet<String> = layout
+        .assets
+        .iter()
+        .map(|asset| collision_key(&asset.rel, target.os))
+        .collect();
+    let native_files = bundled
+        .native_files
+        .iter()
+        .map(|f| (layout.native_path(&f.name), f))
+        .filter(|(name, _)| {
+            !name.starts_with("node_modules/")
+                || !included.contains(&collision_key(name, target.os))
+        });
     // Root support files are compiler/launcher-private bootstrap inputs. They
     // stay at the payload root even when the entry and ordinary bundle output
     // live under a nested layout prefix.
@@ -2829,8 +2956,8 @@ fn assemble_app(
         // write order is unchanged. They are separate only because an island is a
         // verbatim copy of an installed package and so is the one bundler output
         // that can carry an executable — `esbuild`'s Go binary, a vendored helper.
-        .chain(bundled.native_files.iter().map(|f| AppFile {
-            name: layout.bundle_path(&f.name),
+        .chain(native_files.map(|(name, f)| AppFile {
+            name,
             plain_size: Some(f.bytes.len() as u64),
             bytes: f.bytes.clone(),
             executable: f.executable,
@@ -2906,7 +3033,7 @@ fn assemble_app(
     {
         files.push(AppFile::plain(
             "package.json".to_string(),
-            b"{\"private\":true}\n".to_vec(),
+            layout.manifest.clone(),
         ));
         origins.push(Origin::Generated);
     }
@@ -3146,6 +3273,8 @@ struct EmbeddedNode {
     /// The locales `--icu` kept, comma-joined, or empty for an untrimmed Node.
     /// Reaches the manifest, where it gates the launcher's official-Node dedup.
     icu: String,
+    /// Reaches the manifest too, where it has the launcher bring its own library.
+    libatomic: Libatomic,
 }
 
 /// Provision the official Node for `target`, strip it per the target's policy,
@@ -3158,6 +3287,7 @@ fn build_node_blob(
     cache_root: &Path,
     resolved_from: &str,
     icu: Option<&[String]>,
+    may_unpack: bool,
     delivery: NodeDelivery,
 ) -> Result<EmbeddedNode> {
     let store = node_store_root(cache_root, target);
@@ -3171,6 +3301,7 @@ fn build_node_blob(
             version,
             &triple,
             icu,
+            may_unpack,
             &node_bin,
             strip.as_deref(),
         )
@@ -3184,14 +3315,7 @@ fn build_node_blob(
             // compress and nothing to decompress at start.
             NodeDelivery::Verbatim => (bytes()?, Vec::new(), license),
             NodeDelivery::Compressed => {
-                // The name says how it was compressed, since an earlier nub left other
-                // ones there.
-                let name = format!("{}.{}m.zst", record.sha256, NODE_PART >> 20);
-                let cached = cache_root.join("compile-node-blob").join(name);
-                let (blob, frames) = compressed_node(&cached, bytes)?;
-                let license = zstd::bulk::compress(&license, 19)
-                    .context("zstd-19 compressing Node LICENSE")?;
-                (blob, frames, license)
+                compressed_delivery(cache_root, &record.sha256, &license, bytes)?
             }
         };
         Ok(EmbeddedNode {
@@ -3203,6 +3327,7 @@ fn build_node_blob(
             frames,
             license,
             icu: icu.map(|l| l.join(",")).unwrap_or_default(),
+            libatomic: record.libatomic,
         })
     };
 
@@ -3231,14 +3356,20 @@ fn build_node_blob(
             node_bin.display()
         );
     }
-    let PreparedNode { bytes, notes } =
+    let PreparedNode { mut bytes, notes } =
         prepare_node_bytes(&node_bin, target, strip.as_deref(), icu)?;
+    // Last, because a tool that rewrites the file may move what this adds.
+    let libatomic = match target.format() {
+        ContainerFormat::Elf => libatomic::prepare(&mut bytes, may_unpack),
+        ContainerFormat::MachO | ContainerFormat::Pe => Libatomic::Unused,
+    };
     let hash = |bytes: &[u8]| blake3::hash(bytes).to_hex().to_string();
     let record = kept_node::Record {
         sha256: crate::cli::sha256_hex(&bytes),
         blake3: hash(&bytes),
         size: bytes.len() as u64,
         license_blake3: hash(&license),
+        libatomic,
         notes: notes.clone().unwrap_or_default(),
     };
     if notes.is_some()
@@ -3247,6 +3378,22 @@ fn build_node_blob(
         kept_node::keep(&dir, &record, &license, &bytes);
     }
     package(record, license, &|| Ok(bytes.clone()))
+}
+
+/// What [`NodeDelivery::Compressed`] makes of a Node with this hash and its license: the
+/// blob, the length of each frame in it, and the license.
+fn compressed_delivery(
+    cache_root: &Path,
+    sha256: &str,
+    license: &[u8],
+    bytes: &dyn Fn() -> Result<Vec<u8>>,
+) -> Result<(Vec<u8>, Vec<u64>, Vec<u8>)> {
+    // The name says how it was compressed, since an earlier nub left other ones there.
+    let name = format!("{sha256}.{}m.zst", PART >> 20);
+    let cached = cache_root.join("compile-node-blob").join(name);
+    let (blob, frames) = compressed_node(&cached, bytes)?;
+    let license = zstd::bulk::compress(license, 19).context("zstd-19 compressing Node LICENSE")?;
+    Ok((blob, frames, license))
 }
 
 /// The Node in `bytes`, compressed, and the length of each frame in it. Compressing it takes
@@ -3268,7 +3415,7 @@ fn compressed_node(
         "Compressing Node ({:.0} MB) with zstd-19 …",
         bytes.len() as f64 / 1_000_000.0
     ));
-    let blob = compress_node(bytes).context("zstd-19 compressing Node")?;
+    let blob = compress_in_parts(bytes, 19).context("zstd-19 compressing Node")?;
     let frames = frame_lengths(&blob).context("the compressed Node has no whole frames")?;
     // Through a temporary file that is on the disk before it gets the name, so that
     // neither a killed compile nor a power cut leaves a part of it to the next one.
@@ -3283,17 +3430,17 @@ fn compressed_node(
     Ok((blob, frames))
 }
 
-/// How much of Node each zstd frame holds. The launcher unpacks one frame per thread at a
-/// time and keeps what it holds in memory meanwhile. Smaller parts compress worse.
-const NODE_PART: usize = 8 << 20;
+/// How much of Node, or of another large file, each zstd frame holds. The launcher unpacks
+/// one frame of Node per thread at a time and keeps what it holds in memory meanwhile.
+/// Smaller parts compress worse.
+const PART: usize = 8 << 20;
 
-/// Zstd-19 over the Node binary in parts of [`NODE_PART`], each a frame of its own. The
-/// result does not depend on how many threads there are, so two machines still produce the
-/// same artifact.
-fn compress_node(bytes: &[u8]) -> std::io::Result<Vec<u8>> {
+/// `bytes` in parts of [`PART`], each a zstd frame of its own. The result does not depend on
+/// how many threads there are, so two machines still produce the same artifact.
+fn compress_in_parts(bytes: &[u8], level: i32) -> std::io::Result<Vec<u8>> {
     let frames: Vec<Vec<u8>> = bytes
-        .par_chunks(NODE_PART)
-        .map(|part| zstd::bulk::compress(part, 19))
+        .par_chunks(PART)
+        .map(|part| zstd::bulk::compress(part, level))
         .collect::<std::io::Result<_>>()?;
     Ok(frames.concat())
 }
@@ -3562,10 +3709,6 @@ fn prepare_node_bytes(
         return Ok(unchanged(original));
     }
 
-    if !needs_resign && strip.is_some() {
-        notes.push("Stripped the embedded Node".to_string());
-        note(notes.last().unwrap());
-    }
     Ok(PreparedNode {
         bytes: stripped,
         notes: Some(notes),
@@ -4457,6 +4600,15 @@ mod tests {
         d
     }
 
+    /// The launcher unpacks a file with one call, whatever number of frames it is made of.
+    #[test]
+    fn a_file_compressed_in_parts_is_whole_again() {
+        let file: Vec<u8> = (0..2 * PART as u32 + 1).map(|at| (at >> 9) as u8).collect();
+        let packed = compress_in_parts(&file, 1).unwrap();
+        assert_eq!(frame_lengths(&packed).unwrap().len(), 3);
+        assert!(zstd::bulk::decompress(&packed, file.len()).unwrap() == file);
+    }
+
     #[test]
     fn a_compressed_node_that_lost_its_content_is_made_again() {
         let cached = fresh_dir("node-blob").join("kept").join("node.zst");
@@ -4529,26 +4681,32 @@ mod tests {
     }
 
     #[test]
-    fn a_glibc_linux_target_is_told_what_its_node_needs() {
-        let told = |major, triple: &str| {
-            target_requirement(
-                &NodeVersion::new(major, 0, 0),
-                &TargetPlatform::parse(triple).unwrap(),
-            )
+    fn only_a_program_that_brings_no_libatomic_says_that_it_needs_one() {
+        let needs = |embedded, major, triple| {
+            let target = TargetPlatform::parse(triple).unwrap();
+            needs_libatomic(embedded, &NodeVersion::new(major, 0, 0), &target)
         };
         for triple in ["linux-x64", "linux-arm64"] {
-            let (headline, body) = told(26, triple).unwrap();
-            assert!(
-                headline.starts_with("Node 26 needs libatomic.so.1"),
-                "{headline}"
-            );
-            assert!(body.iter().any(|line| line.contains("libatomic1")));
-            assert!(body.last().unwrap().contains("--target 24"));
-            assert!(told(24, triple).is_none());
+            assert!(needs(Some(Libatomic::Needed), 26, triple));
+            assert!(!needs(Some(Libatomic::Brought), 26, triple));
+            assert!(needs(None, 26, triple), "--smol");
+            assert!(!needs(None, 24, triple), "--smol");
         }
         for triple in ["linux-x64-musl", "darwin-arm64", "win32-x64"] {
-            assert!(told(26, triple).is_none(), "{triple}");
+            assert!(!needs(None, 26, triple), "{triple}");
         }
+        let (headline, body) = libatomic_warning(&NodeVersion::new(26, 0, 0), None);
+        assert!(
+            headline.starts_with("Node 26 needs libatomic.so.1"),
+            "{headline}"
+        );
+        assert!(body.iter().any(|line| line.contains("libatomic1")));
+        for text in [body.last().unwrap(), inline::Decline::NodeLibrary.reason()] {
+            assert!(text.contains("--target 24"), "{text}");
+        }
+        let (headline, body) = libatomic_warning(&NodeVersion::new(26, 0, 0), Some("a.node"));
+        assert!(headline.starts_with("a.node needs"), "{headline}");
+        assert!(!body.iter().any(|line| line.contains("--target")));
     }
 
     /// `--icon` is checked before anything expensive runs, and by CONTENT rather
@@ -5368,7 +5526,7 @@ mod tests {
                 unbundled: Vec::new(),
                 bundled: Vec::new(),
                 allow_dynamic_import: Vec::new(),
-                names_files: false,
+                flags: Default::default(),
                 tsconfig: None,
                 loaders: Vec::new(),
                 native_target: None,
@@ -5397,6 +5555,8 @@ mod tests {
             node_size: 0,
             node_frames: Vec::new(),
             node_icu: String::new(),
+            node_brings_libatomic: false,
+            unpacks_for_node: false,
             app_compressed: false,
             app_sha256: "app".into(),
             app_dirs: Vec::new(),
@@ -5423,6 +5583,8 @@ mod tests {
             node_blake3: String::new(),
             node_size: 0,
             node_icu: String::new(),
+            node_brings_libatomic: false,
+            unpacks_for_node: false,
             app_compressed: false,
             ..manifest
         };
@@ -5858,12 +6020,12 @@ mod tests {
                 ("sharp".to_string(), "--external"),
             ],
             deferred: 3,
+            libatomic_warning: None,
             // Consistent with the rest of these facts rather than an arbitrary
             // pick: `--external` and a surviving computed import are exactly what
             // leaves the graph unsealed, and this build has both.
             app_delivery: AppDelivery::Extracted(inline::Decline::UnsealedGraph.reason()),
             report: Some(PathBuf::from("report.json")),
-            node_version: NodeVersion::new(26, 8, 1),
             elapsed: std::time::Duration::from_millis(8_880),
         }
     }
@@ -5984,7 +6146,7 @@ mod tests {
             deferred: 0,
             app_delivery: AppDelivery::Inline,
             report: None,
-            node_version: NodeVersion::new(24, 0, 0),
+            libatomic_warning: None,
             elapsed: std::time::Duration::from_millis(2_400),
         };
         assert_eq!(
@@ -6001,7 +6163,7 @@ mod tests {
                 "output=acme  3.4 MB  (app 2.5 MB · launcher 851 KB · signature 27 KB)".to_string(),
                 "runtime=Node >=22 <23, not embedded  (--target)".to_string(),
                 format!("platform={}", host.triple()),
-                "app=run from the executable  nothing is written to disk".to_string(),
+                "app=run from the executable".to_string(),
             ]
         );
     }
@@ -6513,6 +6675,9 @@ mod tests {
             root_support_files: Vec::new(),
             bootstrap_optional: false,
             dynamic_import_sites: 0,
+            computed_in_packages: false,
+            starts_a_package: false,
+            seeks_manifest: None,
             native_addons: Vec::new(),
             external_imports: Vec::new(),
             shipped_sources: Vec::new(),
@@ -6529,6 +6694,7 @@ mod tests {
                 source,
                 rel: "a\\..\\..\\escaped".into(),
             }],
+            manifest: b"{\"private\":true}\n".to_vec(),
         };
 
         let win = TargetPlatform::parse("win32-x64").unwrap();
@@ -6593,6 +6759,9 @@ mod tests {
             root_support_files: Vec::new(),
             bootstrap_optional: false,
             dynamic_import_sites: 0,
+            computed_in_packages: false,
+            starts_a_package: false,
+            seeks_manifest: None,
             native_addons: Vec::new(),
             external_imports: Vec::new(),
             shipped_sources: Vec::new(),
@@ -6609,6 +6778,7 @@ mod tests {
                 source,
                 rel: "package.json".into(),
             }],
+            manifest: b"{\"private\":true}\n".to_vec(),
         };
 
         let files = assemble_app(&bundled, &layout, &[], &target)
@@ -6650,6 +6820,9 @@ mod tests {
             }],
             bootstrap_optional: false,
             dynamic_import_sites: 0,
+            computed_in_packages: false,
+            starts_a_package: false,
+            seeks_manifest: None,
             native_addons: Vec::new(),
             external_imports: Vec::new(),
             shipped_sources: Vec::new(),
@@ -6665,6 +6838,7 @@ mod tests {
                 anchor: PathBuf::new(),
                 entry_prefix: "src/app".into(),
                 assets: Vec::new(),
+                manifest: b"{\"private\":true}\n".to_vec(),
             },
             &[],
             &target,
@@ -6724,6 +6898,9 @@ mod tests {
             }],
             bootstrap_optional: false,
             dynamic_import_sites: 0,
+            computed_in_packages: false,
+            starts_a_package: false,
+            seeks_manifest: None,
             native_addons: Vec::new(),
             external_imports: Vec::new(),
             shipped_sources: Vec::new(),
@@ -6740,6 +6917,7 @@ mod tests {
                 anchor: PathBuf::new(),
                 entry_prefix: String::new(),
                 assets: Vec::new(),
+                manifest: b"{\"private\":true}\n".to_vec(),
             },
             &[],
             &target,
@@ -6770,6 +6948,9 @@ mod tests {
             root_support_files: Vec::new(),
             bootstrap_optional: false,
             dynamic_import_sites: 0,
+            computed_in_packages: false,
+            starts_a_package: false,
+            seeks_manifest: None,
             native_addons: Vec::new(),
             external_imports: Vec::new(),
             shipped_sources: Vec::new(),
@@ -6789,6 +6970,7 @@ mod tests {
                 anchor: PathBuf::new(),
                 entry_prefix: String::new(),
                 assets: Vec::new(),
+                manifest: b"{\"private\":true}\n".to_vec(),
             },
             &wrappers,
             &target,
@@ -6823,6 +7005,9 @@ mod tests {
                 root_support_files: Vec::new(),
                 bootstrap_optional: false,
                 dynamic_import_sites: 0,
+                computed_in_packages: false,
+                starts_a_package: false,
+                seeks_manifest: None,
                 native_addons: Vec::new(),
                 external_imports: Vec::new(),
                 shipped_sources: Vec::new(),
@@ -6839,6 +7024,7 @@ mod tests {
                     source,
                     rel: rel.to_string(),
                 }],
+                manifest: b"{\"private\":true}\n".to_vec(),
             },
         )
     }

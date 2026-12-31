@@ -6,10 +6,12 @@
 //! - `import(`./locales/${lang}.js`)`, and `require` of the same. The folder and the
 //!   extension are fixed, so every file the value can name is on disk now. The call
 //!   becomes a lookup in a table with one literal import per file. A `require` can leave
-//!   the extension out, as in `require("./locales/" + lang)`.
-//! - `createRequire(import.meta.url)("./data.json")`, directly or through a variable.
-//!   The name is fixed; only the function calling it is a value. The call becomes a
-//!   plain `require`, which the bundler follows.
+//!   the extension out, as in `require("./locales/" + lang)`. The folder can be one of
+//!   an installed package, as in `require("dayjs/locale/" + lang)`.
+//! - `createRequire(import.meta.url)("./data.json")`, directly or through a variable, and
+//!   the same through another name for a CommonJS module's own `require`. The name is
+//!   fixed; only the function calling it is a value. The call becomes a plain `require`,
+//!   which the bundler follows.
 //! - `const load = (name) => import(name)`, when every use of `load` is a call with a
 //!   fixed name. It is written to keep a bundler for browsers away from the import. Each
 //!   call becomes the `import()` it stands for: see [`Wrapper`].
@@ -44,7 +46,7 @@ use oxc_ast::ast::{
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
-use oxc_semantic::{ScopeFlags, Scoping, SemanticBuilder, SymbolId};
+use oxc_semantic::{ScopeFlags, Scoping, SymbolId};
 use oxc_span::{GetSpan, SourceType};
 use rolldown::plugin::{
     HookTransformArgs, HookTransformOutput, HookTransformOutputMap, HookTransformReturn, HookUsage,
@@ -54,12 +56,13 @@ use rolldown_common::{ImportKind, ModuleType};
 use rolldown_utils::url::clean_url;
 use string_wizard::{Hires, MagicString, SourceMapOptions};
 
-use super::absent::owning_package;
+use super::absent::{owning_package, package_of};
 use super::assets::normalize;
 use super::bundle::{
     argument_is_one_static_string, dynamic_import_allowed, is_package_specifier,
     node_classifies_as_commonjs, slash_path, static_specifier,
 };
+use super::scope;
 
 /// Which calls to follow. See the module comment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -79,6 +82,8 @@ pub struct Left {
     /// The folder it names a file in.
     folder: PathBuf,
     files: Vec<PathBuf>,
+    /// The package whose folder that is, when the name starts with one.
+    package: Option<String>,
 }
 
 /// What a `require` binding made by `createRequire` is renamed to, so that the plain
@@ -128,9 +133,13 @@ impl KnownImports {
                 }
                 let folder = relative(&site.folder);
                 let mut body: Vec<&str> = self.why.iter().flat_map(|why| why.lines()).collect();
+                let what_now = match &site.package {
+                    Some(package) => format!("the package with --unbundled {package}"),
+                    None => format!("the folder with --include {folder}"),
+                };
                 let what_now = format!(
-                    "The program looks for them on disk when it runs. Fix that file, or ship the \
-                     folder with --include {folder}."
+                    "The program looks for them on disk when it runs. Fix that file, or ship \
+                     {what_now}."
                 );
                 body.push(&what_now);
                 super::warn(
@@ -184,7 +193,8 @@ impl Plugin for KnownImports {
         {
             return Ok(None);
         }
-        let found = self.find(id, args.code);
+        let mut found = self.find(id, args.code);
+        self.keep_what_resolves(&ctx, args.id, &mut found).await;
         if found.templates.is_empty() && found.fixed.is_empty() && found.wrappers.is_empty() {
             return Ok(None);
         }
@@ -266,8 +276,8 @@ enum Answer {
 /// The cheap reject: most modules hold none of the forms, and this pass parses.
 fn may_apply(code: &str) -> bool {
     code.contains("createRequire")
-        || computes_a_name(code, &["import("])
-        || (code.contains("./") && (computes_a_name(code, &["require("]) || hands_on_require(code)))
+        || computes_a_name(code, &["import(", "require("])
+        || hands_on_require(code)
 }
 
 /// Whether one of `calls` is given anything but a plain string.
@@ -278,10 +288,12 @@ pub(super) fn computes_a_name(code: &str, calls: &[&str]) -> bool {
     })
 }
 
-/// `load = require`, after which a call through `load` is a `require` too.
+/// `load = require`, after which a call through `load` is a `require` too, or a function
+/// that returns it.
 pub(super) fn hands_on_require(code: &str) -> bool {
     code.match_indices("require").any(|(at, name)| {
-        code[..at].trim_end().ends_with('=')
+        let before = code[..at].trim_end();
+        ["=", "=>", "return"].iter().any(|it| before.ends_with(it))
             && !code[at + name.len()..]
                 .trim_start()
                 .starts_with(|next: char| next == '(' || next == '.' || next.is_alphanumeric())
@@ -474,13 +486,14 @@ impl<'a> Visit<'a> for Wrappers<'_> {
     }
 }
 
-/// A relative specifier with at least one value in it, such as `./locales/${lang}.js`.
+/// A specifier with at least one value in it, such as `./locales/${lang}.js`.
 ///
 /// What it must have, and why:
 ///
-/// - It starts with `./` or `../`. Anything else names a package or an absolute path.
+/// - It starts with `./` or `../`, or with the whole name of a package.
 /// - It names a folder, or the start of a file name, before the first value. `./${x}.js`
-///   would take in every script beside the module, the module included.
+///   would take in every script beside the module, the module included, and `pkg/${x}.js`
+///   all of a package.
 /// - It ends in a fixed file extension, which an `import()` needs anyway. `.node` does not
 ///   count: a folder of addons is one per platform, and only one of them can ship. A
 ///   `require` tries the extensions itself, so without one it matches the files it would
@@ -490,27 +503,72 @@ impl<'a> Visit<'a> for Wrappers<'_> {
 /// Leaving them out would build a program that fails on a file that was there. Any other
 /// value stays within one name. `node_modules`, names starting with a dot, linked
 /// directories and `.d.ts` files never match.
+///
+/// `path.normalize` and `path.join` around the name of a `require` are read through, as in
+/// `require(path.normalize(`../fonts/${font}.json`))`. The call stays, and what it returns is
+/// looked up, so another function of that name costs files and changes nothing.
+///
+/// Where a package has `exports`, those say which names there are, and no extension is
+/// added to one: see [`Pattern::exported`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Pattern {
     /// The fixed text around the values: always one more entry than there are values.
     text: Vec<String>,
-    /// The extension is left to `require`.
+    /// The name ends in no extension.
     bare: bool,
+    /// The call is a `require`, which adds one to such a name.
+    required: bool,
+    /// The package it starts with.
+    package: Option<String>,
+}
+
+/// Names, each with the file or folder it stands for.
+type Files = BTreeMap<String, PathBuf>;
+
+/// What a call can load.
+#[derive(Debug)]
+struct Reached {
+    /// The part of the name before its last `/` that is fixed, on disk.
+    folder: PathBuf,
+    files: Files,
+    /// What a name can leave out. See [`Pattern::bare`].
+    endings: &'static [&'static str],
+    /// The names are what a package's `exports` has under any condition, so each has to be
+    /// resolved before it counts.
+    candidates: bool,
 }
 
 impl Pattern {
     fn of(expr: &Expression<'_>, required: bool) -> Option<Self> {
         let mut text = vec![String::new()];
-        flatten(expr, &mut text, 32)?;
+        match expr.get_inner_expression() {
+            Expression::CallExpression(call) if required && is_path_call(&call.callee) => {
+                for (i, part) in call.arguments.iter().enumerate() {
+                    if i > 0 && !text.last()?.ends_with('/') {
+                        text.last_mut()?.push('/');
+                    }
+                    flatten(part.as_expression()?, &mut text, 32)?;
+                }
+                // Without its `./`, the name is one of a package.
+                if let Some(rest) = text[0].strip_prefix("./") {
+                    text[0] = rest.to_string();
+                }
+            }
+            _ => flatten(expr, &mut text, 32)?,
+        }
         let (first, last) = (text.first()?, text.last()?);
+        let package = package_of(first)
+            .filter(|package| package.len() < first.len())
+            .map(str::to_string);
         if text.len() < 2
-            || !(first.starts_with("./") || first.starts_with("../"))
+            || !(first.starts_with("./") || first.starts_with("../") || package.is_some())
             // Characters an `import()` reads as part of a URL rather than of a name.
             || text.iter().any(|t| t.contains(['?', '#', '%', '\\']))
         {
             return None;
         }
-        let (folder, name) = first.rsplit_once('/')?;
+        let within = package.as_ref().map_or(0, String::len);
+        let (folder, name) = first[within..].rsplit_once('/')?;
         if name.is_empty()
             && folder
                 .split('/')
@@ -526,9 +584,14 @@ impl Pattern {
                     && extension != "node"
                     && extension.bytes().all(|b| b.is_ascii_alphanumeric())
             }
-            None => required && !last.ends_with('/'),
+            None => (required || package.is_some()) && !last.ends_with('/'),
         }
-        .then_some(Self { text, bare })
+        .then_some(Self {
+            text,
+            bare,
+            required,
+            package,
+        })
     }
 
     fn folder(&self) -> &str {
@@ -583,39 +646,136 @@ impl Pattern {
         self.text[0].ends_with('/') || self.text[1..].iter().any(|text| text.contains('/'))
     }
 
-    /// Every specifier this can evaluate to that names a file beside `importer`.
-    fn specifiers(&self, importer: &Path) -> BTreeSet<String> {
-        let mut found = BTreeSet::new();
-        if let Some(dir) = importer.parent() {
-            self.walk(&dir.join(self.folder()), self.folder(), &mut found);
+    /// Every name this can evaluate to that leads to a file when `importer` asks.
+    fn reached(&self, importer: &Path) -> Option<Reached> {
+        let mut base = importer.parent()?.to_path_buf();
+        if let Some(package) = &self.package {
+            base = base
+                .ancestors()
+                .map(|dir| dir.join("node_modules"))
+                .find(|modules| modules.join(package).is_dir())?;
+            let root = base.join(package);
+            let manifest =
+                nub_core::package_json::load::<serde_json::Value>(root.join("package.json"));
+            if let Ok(manifest) = manifest
+                && !manifest["exports"].is_null()
+            {
+                return Some(Reached {
+                    folder: base.join(self.folder()),
+                    files: self.exported(package, &root, &manifest["exports"]),
+                    endings: &[],
+                    candidates: true,
+                });
+            }
         }
-        found
+        let folder = base.join(self.folder());
+        let mut files = Files::new();
+        if self.required || !self.bare {
+            self.walk(&folder, self.folder(), &mut files);
+        }
+        (!files.is_empty()).then_some(Reached {
+            folder,
+            files,
+            endings: if self.bare { ENDINGS } else { &[] },
+            candidates: false,
+        })
     }
 
-    fn walk(&self, dir: &Path, at: &str, found: &mut BTreeSet<String>) {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let Ok(name) = entry.file_name().into_string() else {
+    /// The names that `exports` has for the files of a package, by the keys and, for one
+    /// with a `*`, by the files on disk that its targets stand for.
+    fn exported(&self, package: &str, root: &Path, exports: &serde_json::Value) -> Files {
+        fn targets<'v>(value: &'v serde_json::Value, found: &mut Vec<&'v str>) {
+            match value {
+                serde_json::Value::String(target) => found.push(target),
+                serde_json::Value::Array(any) => any.iter().for_each(|it| targets(it, found)),
+                serde_json::Value::Object(any) => any.values().for_each(|it| targets(it, found)),
+                _ => {}
+            }
+        }
+        let mut names = Files::new();
+        for (key, value) in exports.as_object().into_iter().flatten() {
+            let Some(key) = key.strip_prefix('.').map(|key| format!("{package}{key}")) else {
                 continue;
             };
-            if name.starts_with('.') || name == "node_modules" {
-                continue;
+            let mut found = Vec::new();
+            targets(value, &mut found);
+            for target in found {
+                let Some((before, _)) = key.split_once('*') else {
+                    names.insert(key.clone(), root.join(target));
+                    continue;
+                };
+                // What is known of the value that `*` stands for.
+                let value = match self.text[0].strip_prefix(before) {
+                    Some(value) => value,
+                    None if before.starts_with(&self.text[0]) => "",
+                    None => continue,
+                };
+                let Some((start, end)) = target.split_once('*') else {
+                    continue;
+                };
+                let known = format!("{start}{value}");
+                let Some((folder, _)) = known.rsplit_once('/') else {
+                    continue;
+                };
+                for (file, path) in files_under(&root.join(folder), folder) {
+                    let value = file.strip_prefix(start).and_then(|it| it.strip_suffix(end));
+                    names.extend(value.map(|value| (key.replace('*', value), path)));
+                }
             }
+        }
+        names.retain(|name, file| {
+            let file = file.to_string_lossy();
+            let loads = !self.bare
+                || file
+                    .rsplit_once('.')
+                    .is_some_and(|(_, extension)| SCRIPTS_AND_JSON.contains(&extension));
+            loads && !is_declaration(&file) && self.matches(name)
+        });
+        names
+    }
+
+    fn walk(&self, dir: &Path, at: &str, found: &mut Files) {
+        for (name, entry) in entries(dir) {
             let at = format!("{at}/{name}");
             if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
                 if self.bare && self.matches(&at) && main_leads_to_code(&entry.path()) {
-                    found.insert(at.clone());
+                    found.insert(at.clone(), entry.path());
                 }
                 if self.reaches_subfolders() {
                     self.walk(&entry.path(), &at, found);
                 }
             } else if entry.path().is_file() {
-                found.extend(written_as(&at).into_iter().filter(|at| self.reaches(at)));
+                let names = written_as(&at).into_iter().filter(|at| self.reaches(at));
+                found.extend(names.map(|name| (name, entry.path())));
             }
         }
     }
+}
+
+/// What can hold a file that a name leads to.
+fn entries(dir: &Path) -> impl Iterator<Item = (String, std::fs::DirEntry)> {
+    let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    entries.filter_map(|entry| {
+        let name = entry.file_name().into_string().ok()?;
+        (!name.starts_with('.') && name != "node_modules").then_some((name, entry))
+    })
+}
+
+/// Every file in `dir` and its folders, by a path that starts with `at` for `dir`.
+fn files_under(dir: &Path, at: &str) -> Files {
+    let mut files = Files::new();
+    let mut folders = vec![(dir.to_path_buf(), at.to_string())];
+    while let Some((dir, at)) = folders.pop() {
+        for (name, entry) in entries(&dir) {
+            let at = format!("{at}/{name}");
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                folders.push((entry.path(), at));
+            } else if entry.path().is_file() {
+                files.insert(at, entry.path());
+            }
+        }
+    }
+    files
 }
 
 /// Whether `require` of this folder loads what `main` says in its `package.json`. The
@@ -649,7 +809,7 @@ fn written_as(file: &str) -> Vec<String> {
     let mut names = vec![file.to_string()];
     for (source, outputs) in SOURCES {
         if let Some(stem) = file.strip_suffix(source) {
-            if stem.ends_with(".d") {
+            if is_declaration(file) {
                 return Vec::new();
             }
             names.extend(outputs.iter().map(|output| format!("{stem}{output}")));
@@ -657,6 +817,13 @@ fn written_as(file: &str) -> Vec<String> {
         }
     }
     names
+}
+
+/// Whether a file holds only types.
+fn is_declaration(file: &str) -> bool {
+    [".d.ts", ".d.mts", ".d.cts"]
+        .iter()
+        .any(|ending| file.ends_with(ending))
 }
 
 /// Split a template or a `+` chain into its fixed text, one value between each two.
@@ -690,6 +857,10 @@ fn flatten(expr: &Expression<'_>, text: &mut Vec<String>, depth: u32) -> Option<
     Some(())
 }
 
+fn is_path_call(callee: &Expression<'_>) -> bool {
+    matches!(super::own_path::called(callee), Some("normalize" | "join"))
+}
+
 fn starts_with_text(expr: &Expression<'_>, depth: u32) -> bool {
     match expr.get_inner_expression() {
         Expression::StringLiteral(_) | Expression::TemplateLiteral(_) => true,
@@ -698,7 +869,7 @@ fn starts_with_text(expr: &Expression<'_>, depth: u32) -> bool {
     }
 }
 
-/// A call through `createRequire` with a fixed name.
+/// A call with a fixed name through another name than the module's own `require`.
 #[derive(Debug)]
 struct Fixed {
     callee: (u32, u32),
@@ -714,11 +885,8 @@ struct Fixed {
 struct Template {
     call: (u32, u32),
     argument: (u32, u32),
-    files: BTreeSet<String>,
-    /// The part of the name before its last `/` that is fixed.
-    folder: String,
-    /// What the name can leave out. See [`Pattern::bare`].
-    endings: &'static [&'static str],
+    reached: Reached,
+    package: Option<String>,
     /// `None` for an `import()`.
     require: Option<TemplateRequire>,
 }
@@ -839,14 +1007,16 @@ impl Found {
                 }
             };
             let table: String = template
+                .reached
                 .files
-                .iter()
+                .keys()
                 .map(|file| {
                     let file = js_string(file);
                     format!("{file}:()=>{{return {load}({file})}},")
                 })
                 .collect();
             let endings: String = template
+                .reached
                 .endings
                 .iter()
                 .map(|ending| format!("??g(n+\"{ending}\")"))
@@ -968,15 +1138,15 @@ impl KnownImports {
             let Some(call) = &template.require else {
                 continue;
             };
+            let files = template.reached.files.values();
             left.push(Left {
                 line: source[..template.call.0 as usize].matches('\n').count() + 1,
-                folder: normalize(&dir.join(&template.folder)),
-                files: template
-                    .files
-                    .iter()
-                    .map(|file| normalize(&dir.join(file)))
+                folder: normalize(&template.reached.folder),
+                files: files
                     .filter(|file| file.is_file())
+                    .map(|file| normalize(file))
                     .collect(),
+                package: template.package.clone(),
             });
             if call.of_the_module && dir != self.root {
                 edits.push((
@@ -991,6 +1161,38 @@ impl KnownImports {
             all.insert(id.to_string(), left);
         }
         edits
+    }
+
+    /// Take out what only looked as if it could be loaded.
+    async fn keep_what_resolves(
+        &self,
+        ctx: &SharedTransformPluginContext,
+        importer: &str,
+        found: &mut Found,
+    ) {
+        for template in &mut found.templates {
+            if !template.reached.candidates {
+                continue;
+            }
+            let import_kind = match template.require {
+                Some(_) => ImportKind::Require,
+                None => ImportKind::DynamicImport,
+            };
+            let mut kept = Files::new();
+            for (name, file) in std::mem::take(&mut template.reached.files) {
+                let options = PluginContextResolveOptions {
+                    import_kind,
+                    ..Default::default()
+                };
+                if let Ok(Ok(_)) = ctx.resolve(&name, Some(importer), Some(options)).await {
+                    kept.insert(name, file);
+                }
+            }
+            template.reached.files = kept;
+        }
+        found
+            .templates
+            .retain(|template| !template.reached.files.is_empty());
     }
 
     /// Whether every name a wrapper is called with leads somewhere. A name that doesn't is
@@ -1031,7 +1233,7 @@ impl KnownImports {
             return Found::default();
         }
         let program = &parsed.program;
-        let semantic = SemanticBuilder::new().build(program).semantic;
+        let semantic = scope::names(program);
         let scoping = semantic.scoping();
 
         let mut makers = Makers::imported(program, scoping, path);
@@ -1055,6 +1257,13 @@ impl KnownImports {
         calls.visit_program(program);
         let kept = calls.imports_kept;
         let mut found = calls.found;
+        found.templates.retain(|template| {
+            let mut names = template.reached.files.keys();
+            !names.any(|name| {
+                let mut external = self.external.iter();
+                external.any(|package| is_package_specifier(name, package))
+            })
+        });
         if !kept {
             found.wrappers = Wrappers::find(program, scoping);
         }
@@ -1088,6 +1297,10 @@ pub(super) struct Makers<'s> {
     made: BTreeMap<SymbolId, Made>,
     /// Variables that only ever hold the `require` CommonJS gives a module.
     aliases: BTreeSet<SymbolId>,
+    /// Functions that do nothing but return it.
+    returning: BTreeSet<SymbolId>,
+    /// Variables that hold what a call returned, and the function called.
+    returned: Vec<(SymbolId, SymbolId)>,
     /// Variables declared with no value.
     unset: BTreeSet<SymbolId>,
 }
@@ -1096,11 +1309,13 @@ impl<'s> Makers<'s> {
     pub(super) fn imported(program: &Program<'_>, scoping: &'s Scoping, path: &str) -> Self {
         let mut makers = Self {
             scoping,
-            commonjs: node_classifies_as_commonjs(path, ModuleSyntax::of(program)),
+            commonjs: node_classifies_as_commonjs(path, ModuleSyntax::of(program), false),
             create_require: BTreeMap::new(),
             module: BTreeSet::new(),
             made: BTreeMap::new(),
             aliases: BTreeSet::new(),
+            returning: BTreeSet::new(),
+            returned: Vec::new(),
             unset: BTreeSet::new(),
         };
         for statement in &program.body {
@@ -1179,10 +1394,66 @@ impl<'s> Makers<'s> {
                 if id.name == "require" && self.symbol(id).is_none())
     }
 
+    /// A function that does nothing but return the `require` CommonJS gives the module.
+    fn only_returns_require(&self, function: &Expression<'_>) -> bool {
+        match function.get_inner_expression() {
+            Expression::FunctionExpression(it) => self.is_returning(it),
+            Expression::ArrowFunctionExpression(it) => {
+                let result = it.get_expression().or_else(|| only_return(&it.body));
+                !it.r#async && result.is_some_and(|result| self.is_plain_require(result))
+            }
+            _ => false,
+        }
+    }
+
+    fn is_returning(&self, function: &Function<'_>) -> bool {
+        !function.r#async
+            && !function.generator
+            && function
+                .body
+                .as_deref()
+                .and_then(only_return)
+                .is_some_and(|result| self.is_plain_require(result))
+    }
+
+    /// The function that `expr` is a call of, when that has a name.
+    fn called(&self, expr: &Expression<'_>) -> Option<SymbolId> {
+        match expr.get_inner_expression() {
+            Expression::CallExpression(call) if !call.optional => {
+                match call.callee.get_inner_expression() {
+                    Expression::Identifier(id) => self.symbol(id),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether `symbol` means what it is declared as wherever it is used.
+    fn is_settled(&self, symbol: SymbolId) -> bool {
+        !self.scoping.symbol_is_mutated(symbol)
+            && self.scoping.symbol_redeclarations(symbol).is_empty()
+    }
+
+    /// `load()`, where `load` does nothing but return `require`.
+    fn returns_require(&self, expr: &Expression<'_>) -> bool {
+        self.called(expr)
+            .is_some_and(|function| self.returning.contains(&function))
+    }
+
+    /// A `require` that a function in the module is given: `function (require, exports) {`.
+    pub(super) fn is_given_require(&self, expr: &Expression<'_>) -> bool {
+        matches!(expr.get_inner_expression(), Expression::Identifier(id)
+        if id.name == "require" && self.symbol(id).is_some_and(|symbol| {
+            self.scoping.symbol_scope_id(symbol) != self.scoping.root_scope_id()
+        }))
+    }
+
     /// This module's `require`, by its own name, held in a variable, or made on the spot.
     pub(super) fn is_require(&self, expr: &Expression<'_>) -> bool {
         self.is_plain_require(expr)
             || self.makes_require(expr)
+            || self.returns_require(expr)
             || matches!(expr.get_inner_expression(), Expression::Identifier(id)
             if id.name == OWN_REQUIRE
                 || self.symbol(id).is_some_and(|symbol| {
@@ -1262,6 +1533,27 @@ fn is_module_builtin(name: &str) -> bool {
 }
 
 impl<'a> Visit<'a> for Makers<'_> {
+    fn visit_program(&mut self, it: &Program<'a>) {
+        walk::walk_program(self, it);
+        // A function can be called above where it is written.
+        for (variable, function) in std::mem::take(&mut self.returned) {
+            if self.returning.contains(&function) {
+                self.aliases.insert(variable);
+            }
+        }
+    }
+
+    fn visit_function(&mut self, it: &Function<'a>, flags: ScopeFlags) {
+        if it.is_declaration()
+            && self.is_returning(it)
+            && let Some(symbol) = it.id.as_ref().and_then(|id| id.symbol_id.get())
+            && self.is_settled(symbol)
+        {
+            self.returning.insert(symbol);
+        }
+        walk::walk_function(self, it, flags);
+    }
+
     fn visit_assignment_expression(&mut self, it: &AssignmentExpression<'a>) {
         if it.operator == AssignmentOperator::Assign
             && let AssignmentTarget::AssignmentTargetIdentifier(id) = &it.left
@@ -1302,6 +1594,13 @@ impl<'a> Visit<'a> for Makers<'_> {
                                 maker: self.maker(init),
                             };
                             self.made.insert(symbol, made);
+                        } else if self.is_settled(symbol) {
+                            if self.only_returns_require(init) {
+                                self.returning.insert(symbol);
+                            }
+                            let function = self.called(init);
+                            self.returned
+                                .extend(function.map(|function| (symbol, function)));
                         }
                     }
                 }
@@ -1414,7 +1713,8 @@ impl Calls<'_, '_> {
                     }
                 }
             }
-            callee if self.makers.makes_require(callee) => {
+            callee if self.makers.makes_require(callee) || self.makers.returns_require(callee) => {
+                own = self.makers.returns_require(callee);
                 let Expression::CallExpression(maker) = callee else {
                     return None;
                 };
@@ -1445,23 +1745,20 @@ impl<'a> Visit<'a> for Calls<'_, '_> {
             && !self.imports_kept
             && import.phase.is_none()
             && let Some(pattern) = Pattern::of(&import.source, false)
+            && let Some(reached) = pattern.reached(self.path)
             && import
                 .options
                 .as_ref()
                 .is_none_or(|options| pattern.extension() == "json" && says_json(options))
         {
-            let files = pattern.specifiers(self.path);
-            if !files.is_empty() {
-                let argument = import.source.span();
-                self.found.templates.push(Template {
-                    call: (import.span.start, import.span.end),
-                    argument: (argument.start, argument.end),
-                    files,
-                    folder: pattern.folder().to_string(),
-                    endings: &[],
-                    require: None,
-                });
-            }
+            let argument = import.source.span();
+            self.found.templates.push(Template {
+                call: (import.span.start, import.span.end),
+                argument: (argument.start, argument.end),
+                reached,
+                package: pattern.package,
+                require: None,
+            });
         }
         walk::walk_expression(self, expr);
     }
@@ -1473,7 +1770,9 @@ impl<'a> Visit<'a> for Calls<'_, '_> {
             let callee = call.callee.span();
             let callee = (callee.start, callee.end);
             if let Some(specifier) = static_specifier(argument) {
-                if !own && !nub_phantom_core::builtins::is_builtin(&specifier) {
+                if !self.makers.is_plain_require(&call.callee)
+                    && !nub_phantom_core::builtins::is_builtin(&specifier)
+                {
                     self.found.fixed.push(Fixed {
                         callee,
                         argument: argument.span().start,
@@ -1482,23 +1781,21 @@ impl<'a> Visit<'a> for Calls<'_, '_> {
                         through,
                     });
                 }
-            } else if let Some(pattern) = Pattern::of(argument, true) {
-                let files = pattern.specifiers(self.path);
-                if !files.is_empty() {
-                    let argument = argument.span();
-                    self.found.templates.push(Template {
-                        call: (call.span.start, call.span.end),
-                        argument: (argument.start, argument.end),
-                        files,
-                        folder: pattern.folder().to_string(),
-                        endings: if pattern.bare { ENDINGS } else { &[] },
-                        require: Some(TemplateRequire {
-                            callee,
-                            of_the_module: own,
-                            through,
-                        }),
-                    });
-                }
+            } else if let Some(pattern) = Pattern::of(argument, true)
+                && let Some(reached) = pattern.reached(self.path)
+            {
+                let argument = argument.span();
+                self.found.templates.push(Template {
+                    call: (call.span.start, call.span.end),
+                    argument: (argument.start, argument.end),
+                    reached,
+                    package: pattern.package,
+                    require: Some(TemplateRequire {
+                        callee,
+                        of_the_module: own,
+                        through,
+                    }),
+                });
             }
         }
         walk::walk_call_expression(self, call);
